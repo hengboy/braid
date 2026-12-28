@@ -31,6 +31,8 @@ use braid_core::ports::{
     WorktreeRenameRequest, WorktreeReopenOutcome, WorktreeReopenRequest, WorktreeRequest,
 };
 use braid_core::worktree_naming::{placeholder_branch_name, worktree_directory_name};
+use braid_protocol::domain::ToolFileChange;
+use braid_protocol::http::DiffFileSummary;
 
 /// Configuration for the managed worktree root.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -308,7 +310,7 @@ impl GitWorkspace {
             })?,
         };
         // Thread worktrees use the deterministic placeholder branch until a readable name is
-        // generated; Agent Team run worktrees use the distinct `braid/agent-team-*` namespace so
+        // generated; Agent Team worker worktrees use the distinct `braid/agent-team-*` namespace so
         // they never collide with thread worktrees.
         let (branch_name, directory_base) = managed_worktree_names(&request.thread_id)?;
         let common = common_dir(&repository_root)?;
@@ -2055,6 +2057,41 @@ impl GitWorkspacePort for GitWorkspace {
         Ok(self.merge_agent_team_worktree_inner(request).await?)
     }
 
+    fn agent_team_review_mount_path(
+        &self,
+        repository_root: &Path,
+        worker_id: &str,
+    ) -> Result<PathBuf, PortError> {
+        Ok(GitWorkspace::agent_team_review_mount_path(
+            repository_root,
+            worker_id,
+        )?)
+    }
+
+    async fn agent_team_worktree_changed_files(
+        &self,
+        project_root: &Path,
+        worktree_path: &Path,
+        base_ref: Option<&str>,
+    ) -> Result<Vec<ToolFileChange>, PortError> {
+        Ok(
+            GitWorkspace::agent_team_worktree_changed_files(project_root, worktree_path, base_ref)
+                .await?,
+        )
+    }
+
+    async fn agent_team_worktree_diff_stat(
+        &self,
+        project_root: &Path,
+        worktree_path: &Path,
+        base_ref: Option<&str>,
+    ) -> Result<String, PortError> {
+        Ok(
+            GitWorkspace::agent_team_worktree_diff_stat(project_root, worktree_path, base_ref)
+                .await?,
+        )
+    }
+
     async fn finish_worktree(
         &self,
         request: WorktreeFinishRequest,
@@ -2843,10 +2880,14 @@ fn looks_like_conflict(message: &str) -> bool {
 }
 
 /// Derive the branch and managed directory name for one worktree request identifier.
+///
+/// A request id built from `AGENT_TEAM_WORKTREE_ID_PREFIX` and a worker id selects the Agent Team
+/// worker namespace (`braid/agent-team-<worker_id>`); every other id keeps the thread placeholder
+/// naming.
 fn managed_worktree_names(request_id: &str) -> Result<(String, String), GitError> {
     let branch_name =
         match request_id.strip_prefix(braid_core::ports::AGENT_TEAM_WORKTREE_ID_PREFIX) {
-            Some(run_id) => format!("braid/agent-team-{}", thread_ref_component(run_id)?),
+            Some(worker_id) => GitWorkspace::agent_team_worktree_branch_name(worker_id)?,
             None => {
                 let _ = thread_ref_component(request_id)?;
                 placeholder_branch_name(request_id)
@@ -2854,6 +2895,236 @@ fn managed_worktree_names(request_id: &str) -> Result<(String, String), GitError
         };
     let directory_base = worktree_directory_name(&branch_name);
     Ok((branch_name, directory_base))
+}
+
+impl GitWorkspace {
+    /// Deterministic branch name for one Agent Team worker's isolated worktree.
+    ///
+    /// The worker id is validated as a Git-ref-safe component instead of being sanitized, so every
+    /// derived branch maps back to exactly one worker.
+    pub fn agent_team_worktree_branch_name(worker_id: &str) -> Result<String, GitError> {
+        let worker_id = thread_ref_component(worker_id)?;
+        Ok(format!("braid/agent-team-{worker_id}"))
+    }
+
+    /// Resolve the existing worktree path of an Agent Team worker for read-only review mounting.
+    ///
+    /// The lookup is read-only: it lists registrations through `git worktree list --porcelain` and
+    /// returns the checkout mounted on the worker's branch, without creating, merging, unlocking or
+    /// otherwise mutating any checkout. An absent worker worktree is reported as not found so the
+    /// runtime can fall back or fail the review mount explicitly.
+    pub fn agent_team_review_mount_path(
+        repository_root: &Path,
+        worker_id: &str,
+    ) -> Result<PathBuf, GitError> {
+        let branch = Self::agent_team_worktree_branch_name(worker_id)?;
+        let repository_root = repository_root.canonicalize().map_err(|error| {
+            GitError::git_unavailable(format!(
+                "repository root is not usable: {} ({error})",
+                repository_root.display()
+            ))
+        })?;
+        if !crate::is_repository(&repository_root) {
+            return Err(GitError::git_unavailable(format!(
+                "project root is not a Git repository: {}",
+                repository_root.display()
+            )));
+        }
+        let mounted = worktree_path_for_branch(&repository_root, &branch)?.ok_or_else(|| {
+            GitError::not_found(format!(
+                "no mounted Agent Team worktree for worker `{worker_id}` on branch `{branch}`"
+            ))
+        })?;
+        let canonical = mounted.canonicalize().map_err(|error| {
+            GitError::not_found(format!(
+                "Agent Team worktree path is not usable: {} ({error})",
+                mounted.display()
+            ))
+        })?;
+        let common = common_dir(&repository_root)?;
+        let main_root = main_checkout_root(&common)?;
+        if canonical == main_root || !is_linked_worktree_of(&canonical, &common) {
+            return Err(GitError::invalid_state(format!(
+                "branch `{branch}` is not mounted in a linked worktree: {}",
+                canonical.display()
+            )));
+        }
+        Ok(canonical)
+    }
+
+    /// Build deterministic per-file changed-file evidence for a worker worktree against a base.
+    ///
+    /// The comparison covers committed, staged, working-tree and untracked changes through the
+    /// shared diff engine, with files sorted by path so the persisted `changed_files` vector is
+    /// stable across reads.
+    pub async fn agent_team_worktree_changed_files(
+        project_root: &Path,
+        worktree_path: &Path,
+        base_ref: Option<&str>,
+    ) -> Result<Vec<ToolFileChange>, GitError> {
+        let page = agent_team_worktree_diff_page(project_root, worktree_path, base_ref).await?;
+        let mut changed: Vec<ToolFileChange> = page
+            .files
+            .into_iter()
+            .map(|file| ToolFileChange {
+                path: file.path,
+                additions: Some(file.additions),
+                deletions: Some(file.deletions),
+                diff: None,
+                is_new: None,
+                edit_count: None,
+            })
+            .collect();
+        changed.sort_by(|left, right| left.path.cmp(&right.path));
+        Ok(changed)
+    }
+
+    /// Summarize a worker worktree diff as deterministic `git diff --stat` text against a base.
+    ///
+    /// The rendering uses the same diff engine as the review surface, including untracked files and
+    /// initialized submodule changes, and ignores terminal width, color and locale configuration so
+    /// the injected reviewer context is identical for the same repository state.
+    pub async fn agent_team_worktree_diff_stat(
+        project_root: &Path,
+        worktree_path: &Path,
+        base_ref: Option<&str>,
+    ) -> Result<String, GitError> {
+        let page = agent_team_worktree_diff_page(project_root, worktree_path, base_ref).await?;
+        Ok(render_worktree_diff_stat(
+            &page.files,
+            page.total_additions.unwrap_or(0),
+            page.total_deletions.unwrap_or(0),
+        ))
+    }
+}
+
+async fn agent_team_worktree_diff_page(
+    project_root: &Path,
+    worktree_path: &Path,
+    base_ref: Option<&str>,
+) -> Result<braid_protocol::http::PaginatedDiffResponse, GitError> {
+    worktree_diff(WorktreeDiffRequest {
+        project_root: project_root.to_path_buf(),
+        worktree_path: worktree_path.to_path_buf(),
+        base_ref: base_ref.map(str::to_owned),
+        file_path: None,
+        limit: None,
+        cursor: 0,
+        include_patches: false,
+    })
+    .await
+}
+
+/// Find the path of the linked worktree currently checked out on one local branch.
+fn worktree_path_for_branch(
+    repository_root: &Path,
+    branch: &str,
+) -> Result<Option<PathBuf>, GitError> {
+    let listing = git_text(repository_root, &args(&["worktree", "list", "--porcelain"]))?;
+    let expected = format!("refs/heads/{branch}");
+    for block in listing.split("\n\n") {
+        let mut path: Option<PathBuf> = None;
+        let mut block_branch: Option<&str> = None;
+        for line in block.lines() {
+            if let Some(listed) = line.strip_prefix("worktree ") {
+                path = Some(PathBuf::from(listed));
+            } else if let Some(listed) = line.strip_prefix("branch ") {
+                block_branch = Some(listed.trim());
+            }
+        }
+        if block_branch == Some(expected.as_str()) {
+            return Ok(path);
+        }
+    }
+    Ok(None)
+}
+
+/// Render a deterministic `git diff --stat`-shaped summary for sorted diff file summaries.
+fn render_worktree_diff_stat(
+    files: &[DiffFileSummary],
+    total_additions: u32,
+    total_deletions: u32,
+) -> String {
+    if files.is_empty() {
+        return String::new();
+    }
+    let path_width = files
+        .iter()
+        .map(|file| file.path.chars().count())
+        .max()
+        .unwrap_or(0);
+    let max_file_changes = files
+        .iter()
+        .map(|file| file.additions.saturating_add(file.deletions))
+        .max()
+        .unwrap_or(0);
+    let count_width = decimal_width(max_file_changes);
+    const DEFAULT_STAT_WIDTH: usize = 80;
+    let fixed = 1 + path_width + 3 + count_width + 1;
+    let graph_width = DEFAULT_STAT_WIDTH.saturating_sub(fixed).max(1);
+    let mut lines = Vec::with_capacity(files.len() + 1);
+    for file in files {
+        let changes = file.additions.saturating_add(file.deletions);
+        let (plus, minus) = if max_file_changes as usize <= graph_width {
+            (file.additions as usize, file.deletions as usize)
+        } else {
+            let scaled = |count: u32| -> usize {
+                if count == 0 {
+                    0
+                } else {
+                    let numerator = u64::from(count) * graph_width as u64;
+                    let denominator = u64::from(max_file_changes);
+                    (numerator.div_ceil(denominator) as usize).max(1)
+                }
+            };
+            (scaled(file.additions), scaled(file.deletions))
+        };
+        let graph = format!("{}{}", "+".repeat(plus), "-".repeat(minus));
+        lines.push(format!(
+            " {:<path_width$} | {:>count_width$} {}",
+            file.path, changes, graph
+        ));
+    }
+    let mut summary = format!(
+        " {} {} changed",
+        files.len(),
+        if files.len() == 1 { "file" } else { "files" }
+    );
+    let mut details = Vec::new();
+    if total_additions > 0 {
+        details.push(format!(
+            "{} insertion{}(+)",
+            total_additions,
+            if total_additions == 1 { "" } else { "s" }
+        ));
+    }
+    if total_deletions > 0 {
+        details.push(format!(
+            "{} deletion{}(-)",
+            total_deletions,
+            if total_deletions == 1 { "" } else { "s" }
+        ));
+    }
+    if !details.is_empty() {
+        summary.push_str(", ");
+        summary.push_str(&details.join(", "));
+    }
+    lines.push(summary);
+    lines.join("\n")
+}
+
+fn decimal_width(value: u32) -> usize {
+    if value == 0 {
+        1
+    } else {
+        let mut digits = 0usize;
+        let mut remaining = value;
+        while remaining > 0 {
+            digits += 1;
+            remaining /= 10;
+        }
+        digits
+    }
 }
 
 /// The diff result of one child worktree, read through the shared diff engine.
@@ -2896,26 +3167,26 @@ pub async fn worktree_diff(
         .await
 }
 
-/// Validate a raw thread id and return it as the ref component shared by every derived name.
+/// Validate a raw worktree identifier and return it as the ref component shared by every derived name.
 ///
 /// The id is embedded verbatim in both the branch and the managed directory, so it must already
 /// be a safe Git-ref and path component: a value that needs sanitizing, truncation or a digest is
 /// rejected instead of silently renamed.
-fn thread_ref_component(thread_id: &str) -> Result<&str, GitError> {
-    let valid = !thread_id.is_empty()
-        && thread_id.len() <= 128
-        && !thread_id.starts_with('-')
-        && !thread_id.starts_with('.')
-        && !thread_id.ends_with('.')
-        && !thread_id.ends_with(".lock")
-        && !thread_id.contains("..")
-        && thread_id.chars().all(|character| {
+fn thread_ref_component(id: &str) -> Result<&str, GitError> {
+    let valid = !id.is_empty()
+        && id.len() <= 128
+        && !id.starts_with('-')
+        && !id.starts_with('.')
+        && !id.ends_with('.')
+        && !id.ends_with(".lock")
+        && !id.contains("..")
+        && id.chars().all(|character| {
             character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.')
         });
     if !valid {
         return Err(GitError::validation(format!(
-            "invalid thread id for a managed worktree name: {thread_id:?}"
+            "invalid id for a managed worktree name: {id:?}"
         )));
     }
-    Ok(thread_id)
+    Ok(id)
 }

@@ -32,7 +32,7 @@ function contributions(
     composer_mentions: [],
     commands: [],
     mcp_servers: [],
-    roles: [],
+    agents: [],
     skills: [],
     ...overrides,
   };

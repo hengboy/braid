@@ -2636,7 +2636,7 @@ function pluginSummary(overrides: Partial<PluginSummary> = {}): PluginSummary {
       composer_mentions: [],
       commands: [],
       mcp_servers: [],
-      roles: [],
+      agents: [],
       skills: [],
     },
     source: { kind: "catalog", location: "braid.workspace-notes" },

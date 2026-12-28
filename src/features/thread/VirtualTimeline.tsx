@@ -1,6 +1,6 @@
 import type {
   Activity,
-  AgentTeamRunSummary,
+  AgentTeamWorkerSummary,
   Approval,
   ApprovalDecision,
   AttachmentInfo,
@@ -44,7 +44,10 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { type Translate, useI18n, useT } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
-import { AgentTeamRunRow } from "./AgentTeamRunRow";
+import {
+  type AgentTeamWorkerRelayRequest,
+  AgentTeamWorkerRow,
+} from "./AgentTeamWorkerRow";
 import {
   buildSessionChangedFilesIndex,
   latestImplementationTurn,
@@ -97,12 +100,25 @@ export type VirtualTimelineProps = {
   subagents?: SubagentSummary[];
   /** Opens a child subagent run trace in the right-pane tab. */
   onOpenSubagent?: (subagentId: string) => void;
-  /** Agent Team child runs attached to this thread. */
-  agentTeamRuns?: readonly AgentTeamRunSummary[];
-  /** Opens an Agent Team child run trace in the right-pane tab. */
-  onOpenAgentTeamRun?: (runId: string, title?: string) => void;
-  /** Opens an Agent Team child run's worktree diff tab. */
-  onOpenAgentTeamDiff?: (runId: string, title?: string) => void;
+  /** Agent Workers attached to this thread. */
+  agentTeamWorkers?: readonly AgentTeamWorkerSummary[];
+  /** Whether the Agent Team plugin is active; false disables relay actions. */
+  agentTeamPluginActive?: boolean;
+  /** Opens an Agent Worker conversation in the right-pane tab. */
+  onOpenAgentTeamWorker?: (workerId: string, title?: string) => void;
+  /** Opens an Agent Worker's isolated worktree diff tab. */
+  onOpenAgentTeamDiff?: (workerId: string, title?: string) => void;
+  /** Prefills the composer from a one-click relay action. */
+  onPrefillComposer?: (request: AgentTeamWorkerRelayRequest) => void;
+  /** Pins or unpins a worker report artifact as handoff context. */
+  onSetWorkerArtifactPinned?: (
+    artifact: import("./session-artifacts").SessionArtifact,
+    pinned: boolean,
+  ) => void;
+  /** Report artifacts keyed by worker id, used by the scout Pin relay. */
+  workerArtifacts?: Readonly<
+    Record<string, import("./session-artifacts").SessionArtifact | undefined>
+  >;
   /** Focuses the sticky pending question panel above the composer. */
   onFocusPendingQuestion?: () => void;
   /** Opens the review tab, optionally focused on one changed path. */
@@ -160,7 +176,7 @@ const EMPTY_APPROVALS: Approval[] = [];
 const EMPTY_ATTACHMENTS: AttachmentInfo[] = [];
 const EMPTY_ACTIVITIES: Activity[] = [];
 const EMPTY_SUBAGENTS: SubagentSummary[] = [];
-const EMPTY_AGENT_TEAM_RUNS: readonly AgentTeamRunSummary[] = [];
+const EMPTY_AGENT_TEAM_WORKERS: readonly AgentTeamWorkerSummary[] = [];
 
 type RolledBackGroup = { type: "rolled-back"; turns: Turn[] };
 type TurnRow = {
@@ -174,7 +190,7 @@ type TurnRow = {
   pendingQuestions: Approval[];
 };
 type TimelineRow =
-  | { type: "agent_team"; run: AgentTeamRunSummary }
+  | { type: "agent_team"; worker: AgentTeamWorkerSummary }
   | TurnRow
   | { type: "activity"; activity: Activity }
   | { type: "approval"; approval: Approval }
@@ -189,7 +205,7 @@ type TimelineRow =
 
 function turnKey(row: TimelineRow): string {
   if (row.type === "agent_team") {
-    return `agent-team-${row.run.run_id}`;
+    return `agent-team-worker-${row.worker.worker_id}`;
   }
   if (row.type === "turn") {
     return `turn-${row.turn.turn_id}`;
@@ -721,13 +737,39 @@ function TurnWaitNotice({ wait }: { wait: TurnWaitSummary }) {
   );
 }
 
-/** Separator shown instead of a user bubble for a host-directed background task wake. */
-function DirectedWakeNotice() {
+/**
+ * Separator shown instead of a user bubble for a host-directed wake turn.
+ * Agent Team auto-feedback carries its own identity instead of being mislabelled
+ * as a background task completion.
+ */
+function DirectedWakeNotice({
+  source,
+}: {
+  source?: import("@braid/protocol-ts").DirectedWakeSource | null;
+}) {
   const t = useT();
+  if (source === "agent_team_feedback") {
+    return (
+      <div
+        role="status"
+        data-directed-wake="agent_team_feedback"
+        data-wake-source="agent_team_feedback"
+        className="flex flex-wrap items-center gap-2 rounded-md border border-accent/40 bg-accent/10 px-2 py-1 text-xs text-accent"
+      >
+        <span className="flex items-center gap-1 font-medium">
+          <TriangleAlert aria-hidden="true" className="size-3.5 shrink-0" />
+          {t(
+            "Agent Worker finished · results were returned to the main session automatically",
+          )}
+        </span>
+      </div>
+    );
+  }
   return (
     <div
       role="status"
       data-directed-wake="true"
+      data-wake-source={source ?? "background_task"}
       className="flex flex-wrap items-center gap-2 rounded-md border border-warning/60 bg-warning-surface px-2 py-1 text-xs text-warning"
     >
       <span className="flex items-center gap-1 font-medium">
@@ -797,9 +839,13 @@ export function VirtualTimeline({
   activities = EMPTY_ACTIVITIES,
   subagents = EMPTY_SUBAGENTS,
   subagentItemsByRun = {},
-  agentTeamRuns = EMPTY_AGENT_TEAM_RUNS,
-  onOpenAgentTeamRun,
+  agentTeamWorkers = EMPTY_AGENT_TEAM_WORKERS,
+  agentTeamPluginActive = true,
+  onOpenAgentTeamWorker,
   onOpenAgentTeamDiff,
+  onPrefillComposer,
+  onSetWorkerArtifactPinned,
+  workerArtifacts,
   projectRootPath = null,
   threadTitle,
   onOpenSubagent,
@@ -923,14 +969,14 @@ export function VirtualTimeline({
   // keeps its identity so untouched timeline rows and measurements survive.
   const agentTeamRows = useMemo<TimelineRow[]>(
     () =>
-      [...agentTeamRuns]
+      [...agentTeamWorkers]
         .sort(
           (left, right) =>
             left.created_at - right.created_at ||
-            left.run_id.localeCompare(right.run_id),
+            left.worker_id.localeCompare(right.worker_id),
         )
-        .map((run) => ({ type: "agent_team" as const, run })),
-    [agentTeamRuns],
+        .map((worker) => ({ type: "agent_team" as const, worker })),
+    [agentTeamWorkers],
   );
   const rows = useMemo(() => {
     const hotRow = buildHotRow(
@@ -1509,8 +1555,9 @@ export function VirtualTimeline({
       <div data-turn-id={turn.turn_id} className="flex flex-col gap-3 py-3">
         {turn.origin === "background_wake" ? null : (
           <div data-prompt-turn-id={turn.turn_id} className="flex flex-col">
-            {turn.origin === "directed_wake" ? (
-              <DirectedWakeNotice />
+            {turn.origin === "directed_wake" ||
+            turn.wake_source === "agent_team_feedback" ? (
+              <DirectedWakeNotice source={turn.wake_source} />
             ) : (
               <MessageBubble
                 author="user"
@@ -1617,12 +1664,19 @@ export function VirtualTimeline({
     if (row.type === "agent_team") {
       return (
         <div className="py-1">
-          <AgentTeamRunRow
-            run={row.run}
+          <AgentTeamWorkerRow
+            worker={row.worker}
             approvals={approvals}
-            onOpenTrace={onOpenAgentTeamRun}
+            relatedWorkers={agentTeamWorkers}
+            artifact={workerArtifacts?.[row.worker.worker_id]}
+            pluginEnabled={agentTeamPluginActive}
+            onOpenWorker={onOpenAgentTeamWorker}
             onOpenDiff={onOpenAgentTeamDiff}
-            onCommand={onCommand ?? (() => undefined)}
+            onPrefillComposer={onPrefillComposer}
+            onSetArtifactPinned={onSetWorkerArtifactPinned}
+            onCommand={onCommand}
+            onOpenFile={onOpenFile}
+            onOpenDiffPath={onOpenDiff}
           />
         </div>
       );

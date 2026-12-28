@@ -674,8 +674,12 @@ fn is_summary_event(event: &ServerEvent) -> bool {
             | ServerEvent::TurnUpdated { .. }
             | ServerEvent::TurnInterrupted { .. }
             | ServerEvent::BackgroundTaskUpdated { .. }
+            | ServerEvent::AgentTeamWorkerUpdated { .. }
             | ServerEvent::AgentTeamGuardrailBlocked { .. }
             | ServerEvent::AgentTeamPolicyUpdated { .. }
+            | ServerEvent::AgentTeamPlaybookRunUpdated { .. }
+            | ServerEvent::ThreadArtifactUpdated { .. }
+            | ServerEvent::ThreadArtifactDeleted { .. }
             | ServerEvent::RemoteHostsUpdated { .. }
             | ServerEvent::PluginsChanged { .. }
             | ServerEvent::ProvidersUpdated { .. }

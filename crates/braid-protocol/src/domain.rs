@@ -6,7 +6,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use ts_rs::TS;
 
-use crate::agent_team::{AgentTeamPolicy, AgentTeamRunItem, AgentTeamRunSummary};
+use crate::agent_team::{
+    AgentTeamPlaybookRun, AgentTeamPolicy, AgentTeamWorkerHotSnapshot, AgentTeamWorkerItem,
+    AgentTeamWorkerSummary, AgentTeamWorkerTurn, AgentTeamWorkerTurnDelta, ThreadArtifact,
+};
 use crate::browser::{
     BrowserActionKind, BrowserApproval, BrowserDownload, BrowserDownloadProgress, BrowserSession,
     BrowserSpace, BrowserSubagentRun, BrowserSubagentStep, ControlLease,
@@ -491,6 +494,15 @@ wire_enum! {
     }
 }
 
+wire_enum! {
+    /// What produced a host-directed wake turn.
+    #[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
+    DirectedWakeSource {
+        BackgroundTask => "background_task",
+        AgentTeamFeedback => "agent_team_feedback",
+    }
+}
+
 /// Bounded projection of the background wait a live turn is currently blocked on.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
 #[serde(default)]
@@ -527,6 +539,10 @@ pub struct Turn {
     #[serde(default)]
     #[ts(optional = nullable)]
     pub wake_of_turn_id: Option<String>,
+    /// Source of a host-directed wake turn, distinguishing background tasks from Agent Team feedback.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub wake_source: Option<DirectedWakeSource>,
     pub usage: Option<TurnUsage>,
     pub error_code: Option<String>,
     /// Human-readable failure message recorded when the turn failed.
@@ -607,10 +623,10 @@ pub struct Approval {
     #[serde(default)]
     #[ts(optional = nullable)]
     pub subagent_id: Option<String>,
-    /// Agent Team child run the approval belongs to, when a agent_team worker raised it.
+    /// Agent Team worker the approval belongs to, when an Agent Worker raised it.
     #[serde(default)]
     #[ts(optional = nullable)]
-    pub agent_team_run_id: Option<String>,
+    pub agent_team_worker_id: Option<String>,
     pub kind: ApprovalKind,
     pub status: ApprovalStatus,
     pub request: ApprovalRequest,
@@ -1719,19 +1735,38 @@ pub enum ServerEvent {
         label: Option<String>,
         timestamp_ms: i64,
     },
-    AgentTeamRunUpdated {
-        run: AgentTeamRunSummary,
+    AgentTeamWorkerUpdated {
+        worker: AgentTeamWorkerSummary,
     },
-    AgentTeamRunItemAppended {
-        item: AgentTeamRunItem,
+    AgentTeamWorkerItemAppended {
+        item: AgentTeamWorkerItem,
     },
     AgentTeamGuardrailBlocked {
-        run_id: String,
+        worker_id: String,
         reason: String,
         detail: String,
     },
     AgentTeamPolicyUpdated {
         policy: AgentTeamPolicy,
+    },
+    AgentTeamWorkerTurnUpdated {
+        turn: AgentTeamWorkerTurn,
+    },
+    AgentTeamWorkerTurnDelta {
+        delta: AgentTeamWorkerTurnDelta,
+    },
+    AgentTeamWorkerHotSnapshot {
+        snapshot: AgentTeamWorkerHotSnapshot,
+    },
+    AgentTeamPlaybookRunUpdated {
+        run: AgentTeamPlaybookRun,
+    },
+    ThreadArtifactUpdated {
+        artifact: ThreadArtifact,
+    },
+    ThreadArtifactDeleted {
+        thread_id: String,
+        artifact_id: String,
     },
     /// The host's installed plugin set, settings or catalog state changed.
     PluginsChanged {
@@ -1793,10 +1828,16 @@ const KNOWN_SERVER_EVENT_TAGS: &[&str] = &[
     "browser_subagent_updated",
     "browser_subagent_step_recorded",
     "browser_agent_cursor",
-    "agent_team_run_updated",
-    "agent_team_run_item_appended",
+    "agent_team_worker_updated",
+    "agent_team_worker_item_appended",
     "agent_team_guardrail_blocked",
     "agent_team_policy_updated",
+    "agent_team_worker_turn_updated",
+    "agent_team_worker_turn_delta",
+    "agent_team_worker_hot_snapshot",
+    "agent_team_playbook_run_updated",
+    "thread_artifact_updated",
+    "thread_artifact_deleted",
     "plugins_changed",
 ];
 
@@ -1991,19 +2032,38 @@ enum KnownServerEvent {
         label: Option<String>,
         timestamp_ms: i64,
     },
-    AgentTeamRunUpdated {
-        run: AgentTeamRunSummary,
+    AgentTeamWorkerUpdated {
+        worker: AgentTeamWorkerSummary,
     },
-    AgentTeamRunItemAppended {
-        item: AgentTeamRunItem,
+    AgentTeamWorkerItemAppended {
+        item: AgentTeamWorkerItem,
     },
     AgentTeamGuardrailBlocked {
-        run_id: String,
+        worker_id: String,
         reason: String,
         detail: String,
     },
     AgentTeamPolicyUpdated {
         policy: AgentTeamPolicy,
+    },
+    AgentTeamWorkerTurnUpdated {
+        turn: AgentTeamWorkerTurn,
+    },
+    AgentTeamWorkerTurnDelta {
+        delta: AgentTeamWorkerTurnDelta,
+    },
+    AgentTeamWorkerHotSnapshot {
+        snapshot: AgentTeamWorkerHotSnapshot,
+    },
+    AgentTeamPlaybookRunUpdated {
+        run: AgentTeamPlaybookRun,
+    },
+    ThreadArtifactUpdated {
+        artifact: ThreadArtifact,
+    },
+    ThreadArtifactDeleted {
+        thread_id: String,
+        artifact_id: String,
     },
     PluginsChanged {
         #[serde(default)]
@@ -2222,22 +2282,46 @@ impl From<KnownServerEvent> for ServerEvent {
                 label,
                 timestamp_ms,
             },
-            KnownServerEvent::AgentTeamRunUpdated { run } => Self::AgentTeamRunUpdated { run },
-            KnownServerEvent::AgentTeamRunItemAppended { item } => {
-                Self::AgentTeamRunItemAppended { item }
+            KnownServerEvent::AgentTeamWorkerUpdated { worker } => {
+                Self::AgentTeamWorkerUpdated { worker }
+            }
+            KnownServerEvent::AgentTeamWorkerItemAppended { item } => {
+                Self::AgentTeamWorkerItemAppended { item }
             }
             KnownServerEvent::AgentTeamGuardrailBlocked {
-                run_id,
+                worker_id,
                 reason,
                 detail,
             } => Self::AgentTeamGuardrailBlocked {
-                run_id,
+                worker_id,
                 reason,
                 detail,
             },
             KnownServerEvent::AgentTeamPolicyUpdated { policy } => {
                 Self::AgentTeamPolicyUpdated { policy }
             }
+            KnownServerEvent::AgentTeamWorkerTurnUpdated { turn } => {
+                Self::AgentTeamWorkerTurnUpdated { turn }
+            }
+            KnownServerEvent::AgentTeamWorkerTurnDelta { delta } => {
+                Self::AgentTeamWorkerTurnDelta { delta }
+            }
+            KnownServerEvent::AgentTeamWorkerHotSnapshot { snapshot } => {
+                Self::AgentTeamWorkerHotSnapshot { snapshot }
+            }
+            KnownServerEvent::AgentTeamPlaybookRunUpdated { run } => {
+                Self::AgentTeamPlaybookRunUpdated { run }
+            }
+            KnownServerEvent::ThreadArtifactUpdated { artifact } => {
+                Self::ThreadArtifactUpdated { artifact }
+            }
+            KnownServerEvent::ThreadArtifactDeleted {
+                thread_id,
+                artifact_id,
+            } => Self::ThreadArtifactDeleted {
+                thread_id,
+                artifact_id,
+            },
             KnownServerEvent::PluginsChanged { revision, reason } => {
                 Self::PluginsChanged { revision, reason }
             }

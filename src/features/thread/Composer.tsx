@@ -6,10 +6,12 @@ import {
 import type {
   AgentExtensionEntry,
   AgentExtensionList,
-  AgentTeamRoleListResult,
-  AgentTeamRoleProfile,
-  AgentTeamRunSpawnTarget,
-  AgentTeamRunSummary,
+  AgentTeamAgentListResult,
+  AgentTeamAgentProfile,
+  AgentTeamPlaybookDefinition,
+  AgentTeamPlaybookListResult,
+  AgentTeamWorkerSpawnTarget,
+  AgentTeamWorkerSummary,
   AttachmentInfo,
   DeliveryIntent,
   DispatchMode,
@@ -20,6 +22,7 @@ import type {
   Project,
   ProjectBranchesResponse,
   Thread,
+  ThreadArtifact,
   Workspace,
 } from "@braid/protocol-ts";
 import {
@@ -67,16 +70,22 @@ import {
   useProviderQuotas,
 } from "../provider-quota";
 import {
+  type AgentTeamDispatchPlan,
   agentTeamStatusMeta,
-  agentTeamTargetsForMessage,
+  buildAgentTeamDispatch,
+  parseAgentTeamMentions,
+  stripLeadingAgentTeamMention,
+  workerIdForShortId,
 } from "./agent-team-runs";
 import {
   type ComposerMention,
   type ComposerPill,
+  claimMentionToken,
   composeExtensionMessage,
   extensionToken,
   filterAgentExtensions,
   insertExtensionToken,
+  isValidAgentTeamMentionId,
   matchExtensionTrigger,
   removeExtensionTokens,
 } from "./agentExtensions";
@@ -94,6 +103,13 @@ import {
   ComposerFrostLayer,
   ComposerSeasonalEffect,
 } from "./ComposerSeasonalEffect";
+import {
+  ComposerTaskPacketDrawer,
+  type ComposerTaskPacketTarget,
+  type ComposerTaskPacketValue,
+  defaultComposerTaskPacketValue,
+  emptyComposerTaskPacketValue,
+} from "./ComposerTaskPacketDrawer";
 import type { ResolvedComposerDefaults } from "./composerDefaults";
 import { continueListPrefix } from "./composerListContinuation";
 import {
@@ -129,8 +145,12 @@ export type ComposerDraft = {
   worktreeBaseBranch?: string;
   /** Starts the new conversation in the main checkout instead of `auto`. */
   mainCheckout?: boolean;
-  /** Agent Team spawn targets extracted from `@role:` mentions. */
-  agentTeamTargets?: AgentTeamRunSpawnTarget[];
+  /** Agent Team spawn targets extracted from a line-start `@<agent>` mention. */
+  agentTeamTargets?: AgentTeamWorkerSpawnTarget[];
+  /** Structured quick-dispatch plan for a line-start Agent Team mention. */
+  agentTeamDispatch?: AgentTeamDispatchPlan;
+  /** Whether Agent Team mention interception is enabled (plugin active). */
+  agentTeamEnabled?: boolean;
 };
 
 /**
@@ -241,13 +261,17 @@ export type ComposerProps = {
    * project. Absent, or a capability bit of false, keeps the `@` menu hidden.
    */
   onLoadAgentExtensions?: (providerId: string) => Promise<AgentExtensionList>;
-  /** Effective Agent Team role profiles offered by `@role:` mentions. */
-  agentTeamRoles?: readonly AgentTeamRoleProfile[];
-  /** Existing Agent Team child runs offered under Agents in the `@` menu. */
-  agentTeamRuns?: readonly AgentTeamRunSummary[];
+  /** Effective Agent Team agent profiles offered by `@<agent_id>` mentions. */
+  agentTeamAgents?: readonly AgentTeamAgentProfile[];
+  /** Agent Team playbooks offered by `@<playbook_id>` mentions. */
+  agentTeamPlaybooks?: readonly AgentTeamPlaybookDefinition[];
+  /** Existing Agent Workers offered under Agent Workers in the `@` menu. */
+  agentTeamWorkers?: readonly AgentTeamWorkerSummary[];
+  /** Persisted thread artifacts; pinned rows appear under Artifacts & Files. */
+  threadArtifacts?: readonly ThreadArtifact[];
   /**
-   * Bounded workspace/project file search for the Files group in the `@` menu.
-   * Absent hides file references.
+   * Bounded workspace/project file search for the Artifacts & Files group in
+   * the `@` menu. Absent hides file references.
    */
   onSearchFiles?: (query: string) => Promise<FileSearchResponse>;
   /**
@@ -255,13 +279,17 @@ export type ComposerProps = {
    * menu and inserted verbatim into the draft.
    */
   pluginMentions?: readonly string[];
-  /** Loads the effective Agent Team roles when the caller has no ready list. */
-  onLoadAgentTeamRoles?: () => Promise<
-    readonly AgentTeamRoleProfile[] | AgentTeamRoleListResult
+  /** Loads Agent Team agents when the caller has no ready list. */
+  onLoadAgentTeamAgents?: () => Promise<
+    readonly AgentTeamAgentProfile[] | AgentTeamAgentListResult
+  >;
+  /** Loads Agent Team playbooks when the caller has no ready list. */
+  onLoadAgentTeamPlaybooks?: () => Promise<
+    readonly AgentTeamPlaybookDefinition[] | AgentTeamPlaybookListResult
   >;
   /**
-   * Explicit switch for agent-team `@role` mentions; false hides the
-   * Agent Team section and stops mention targets from spawning runs.
+   * Explicit switch for Agent Team mentions; false hides Team Agents,
+   * Playbooks and Agent Workers and stops line-start interception.
    */
   agentTeamMenuEnabled?: boolean;
   /** Omits the top host, project and branch strip in a thread detail view. */
@@ -618,11 +646,14 @@ export function Composer({
   quotaHostId,
   onOpenUsage,
   onLoadAgentExtensions,
-  agentTeamRoles,
-  agentTeamRuns = [],
+  agentTeamAgents,
+  agentTeamPlaybooks,
+  agentTeamWorkers = [],
+  threadArtifacts = [],
   onSearchFiles,
   pluginMentions = [],
-  onLoadAgentTeamRoles,
+  onLoadAgentTeamAgents,
+  onLoadAgentTeamPlaybooks,
   agentTeamMenuEnabled: agentTeamMenuEnabledProp = true,
   hideContextBar = false,
   defaults,
@@ -701,10 +732,18 @@ export function Composer({
   const [selectedMentions, setSelectedMentions] = useState<ComposerMention[]>(
     initialInput?.selectedMentions ?? [],
   );
-  const [loadedAgentTeamRoles, setLoadedAgentTeamRoles] = useState<
-    AgentTeamRoleProfile[] | null
+  const [loadedAgentTeamAgents, setLoadedAgentTeamAgents] = useState<
+    AgentTeamAgentProfile[] | null
   >(null);
-  const [agentTeamRolesLoading, setAgentTeamRolesLoading] = useState(false);
+  const [loadedAgentTeamPlaybooks, setLoadedAgentTeamPlaybooks] = useState<
+    AgentTeamPlaybookDefinition[] | null
+  >(null);
+  const [agentTeamAgentsLoading, setAgentTeamAgentsLoading] = useState(false);
+  const [agentTeamPlaybooksLoading, setAgentTeamPlaybooksLoading] =
+    useState(false);
+  const [taskPacketOpen, setTaskPacketOpen] = useState(false);
+  const [taskPacketValue, setTaskPacketValue] =
+    useState<ComposerTaskPacketValue>(emptyComposerTaskPacketValue);
   const [modelOpen, setModelOpen] = useState(false);
   const [permissionsOpen, setPermissionsOpen] = useState(false);
   const [menu, setMenu] = useState<ContextMenu>(null);
@@ -750,7 +789,8 @@ export function Composer({
   // The provider whose extension list is already requested or loaded.
   const extensionRequestRef = useRef<string | null>(null);
   const fileSearchRequestRef = useRef(0);
-  const agentTeamRolesRequestedRef = useRef(false);
+  const agentTeamAgentsRequestedRef = useRef(false);
+  const agentTeamPlaybooksRequestedRef = useRef(false);
   const providerIdRef = useRef(providerId);
   providerIdRef.current = providerId;
   // Whether the operator changed the posture in this composer, so a later resolved
@@ -834,43 +874,116 @@ export function Composer({
   const extensionsSupported =
     Boolean(onLoadAgentExtensions) &&
     capabilities?.supports_agent_extensions === true;
-  const agentTeamMenuEnabled =
-    agentTeamMenuEnabledProp !== false &&
-    (agentTeamRoles !== undefined || onLoadAgentTeamRoles !== undefined);
-  const effectiveAgentTeamRoles = agentTeamRoles ?? loadedAgentTeamRoles ?? [];
+  const agentTeamMenuEnabled = agentTeamMenuEnabledProp !== false;
+  const effectiveAgentTeamAgents = agentTeamMenuEnabled
+    ? (agentTeamAgents ?? loadedAgentTeamAgents ?? [])
+    : [];
+  const effectiveAgentTeamPlaybooks = agentTeamMenuEnabled
+    ? (agentTeamPlaybooks ?? loadedAgentTeamPlaybooks ?? [])
+    : [];
+  const effectiveAgentTeamWorkers = agentTeamMenuEnabled
+    ? agentTeamWorkers
+    : [];
+  const pinnedArtifacts = threadArtifacts.filter((artifact) => artifact.pinned);
   const hasPluginMentions = pluginMentions.some((raw) => {
     const token = raw.trim();
-    return token.startsWith("@") && token.length > 1;
+    return (
+      token.startsWith("@") &&
+      token.length > 1 &&
+      isValidAgentTeamMentionId(token.slice(1))
+    );
   });
-  const hasAgentRuns = agentTeamRuns.length > 0;
+  const hasAgentRuns = effectiveAgentTeamWorkers.length > 0;
   const hasFileSearch = Boolean(onSearchFiles);
+  const hasPinnedArtifacts = pinnedArtifacts.length > 0;
+  const hasAgentTeamMentions =
+    effectiveAgentTeamAgents.length > 0 ||
+    effectiveAgentTeamPlaybooks.length > 0 ||
+    effectiveAgentTeamWorkers.length > 0;
   const hasNonExtensionMentions =
-    agentTeamMenuEnabled || hasPluginMentions || hasAgentRuns || hasFileSearch;
+    hasAgentTeamMentions ||
+    hasPluginMentions ||
+    hasFileSearch ||
+    hasPinnedArtifacts;
   const extensionMenuAvailable = extensionsSupported || hasNonExtensionMentions;
-  // The orchestrator role leads the role list so the workflow coordinator is
-  // the first delegation option, followed by the standard specialist roles.
-  const rolePriority = (roleId: string): number => {
-    switch (roleId) {
-      case "orchestrator":
-        return 0;
+  const agentPriority = (agentId: string): number => {
+    switch (agentId) {
       case "scout":
-        return 1;
+        return 0;
       case "implementer":
-        return 2;
+        return 1;
       case "reviewer":
+        return 2;
+      case "orchestrator":
         return 3;
       default:
         return 4;
     }
   };
-  const orderedAgentTeamRoles = [...effectiveAgentTeamRoles]
-    .map((role, index) => ({ role, index }))
+  const orderedAgentTeamAgents = effectiveAgentTeamAgents
+    .map((agent, index) => ({ agent, index }))
     .sort(
       (left, right) =>
-        rolePriority(left.role.role_id) - rolePriority(right.role.role_id) ||
-        left.index - right.index,
+        agentPriority(left.agent.agent_id) -
+          agentPriority(right.agent.agent_id) || left.index - right.index,
     )
-    .map((entry) => entry.role);
+    .map((entry) => entry.agent);
+
+  useEffect(() => {
+    if (
+      !agentTeamMenuEnabled ||
+      agentTeamAgents !== undefined ||
+      !onLoadAgentTeamAgents ||
+      agentTeamAgentsRequestedRef.current
+    ) {
+      return;
+    }
+    agentTeamAgentsRequestedRef.current = true;
+    setAgentTeamAgentsLoading(true);
+    void onLoadAgentTeamAgents()
+      .then((result) => {
+        setLoadedAgentTeamAgents(
+          Array.isArray(result)
+            ? [...result]
+            : [...(result as AgentTeamAgentListResult).agents],
+        );
+      })
+      .catch(() => {
+        agentTeamAgentsRequestedRef.current = false;
+        setLoadedAgentTeamAgents([]);
+      })
+      .finally(() => {
+        setAgentTeamAgentsLoading(false);
+      });
+  }, [agentTeamAgents, agentTeamMenuEnabled, onLoadAgentTeamAgents]);
+
+  useEffect(() => {
+    if (
+      !agentTeamMenuEnabled ||
+      agentTeamPlaybooks !== undefined ||
+      !onLoadAgentTeamPlaybooks ||
+      agentTeamPlaybooksRequestedRef.current
+    ) {
+      return;
+    }
+    agentTeamPlaybooksRequestedRef.current = true;
+    setAgentTeamPlaybooksLoading(true);
+    void onLoadAgentTeamPlaybooks()
+      .then((result) => {
+        setLoadedAgentTeamPlaybooks(
+          Array.isArray(result)
+            ? [...result]
+            : [...(result as AgentTeamPlaybookListResult).playbooks],
+        );
+      })
+      .catch(() => {
+        agentTeamPlaybooksRequestedRef.current = false;
+        setLoadedAgentTeamPlaybooks([]);
+      })
+      .finally(() => {
+        setAgentTeamPlaybooksLoading(false);
+      });
+  }, [agentTeamMenuEnabled, agentTeamPlaybooks, onLoadAgentTeamPlaybooks]);
 
   // Column traversal focuses the first option of the requested column after the
   // state update has rendered that column.
@@ -994,27 +1107,144 @@ export function Composer({
     ? filterAgentExtensions(extensionEntries, extensionQuery)
     : [];
   const normalizedPillQuery = extensionQuery.trim().toLowerCase();
+  const kindSearchTerms = (kind: ComposerPill["kind"]): string => {
+    switch (kind) {
+      case "team_agent":
+        return "team agent team agents";
+      case "playbook":
+        return "playbook playbooks";
+      case "worker":
+        return "agent worker agent workers worker";
+      case "artifact":
+        return "artifact artifacts";
+      case "file":
+        return "file files";
+      case "mention":
+        return "mention mentions";
+      default:
+        return kind;
+    }
+  };
   const matchesPill = (pill: ComposerPill): boolean =>
     normalizedPillQuery.length === 0 ||
-    `${pill.kind} ${pill.kind}:${pill.name} ${pill.name} ${pill.token ?? ""} ${pill.description ?? ""}`
+    `${kindSearchTerms(pill.kind)} ${pill.kind}:${pill.name} ${pill.label ?? ""} ${pill.name} ${pill.token ?? ""} ${pill.description ?? ""}`
       .toLowerCase()
       .includes(normalizedPillQuery);
-  const rolePills: ComposerPill[] = agentTeamMenuEnabled
-    ? orderedAgentTeamRoles.map((role) => ({
-        kind: "role",
-        name: role.role_id,
-        provider: role.provider,
-        description:
-          role.role_id === "orchestrator"
-            ? `${t("Workflow orchestrator")} · ${role.display_name} · ${role.provider}/${role.model}`
-            : `${role.display_name} · ${role.provider}/${role.model}`,
-      }))
-    : [];
-  const existingMentionTokens = new Set<string>(
-    agentTeamMenuEnabled
-      ? orderedAgentTeamRoles.map((role) => `@role:${role.role_id}`)
-      : [],
-  );
+
+  const claimedMentionTokens = new Set<string>();
+  const agentIdSet = new Set<string>();
+  const teamAgentPills: ComposerPill[] = [];
+  for (const agent of orderedAgentTeamAgents) {
+    const id = agent.agent_id.trim();
+    if (!isValidAgentTeamMentionId(id) || agentIdSet.has(id)) {
+      continue;
+    }
+    const token = `@${id}`;
+    if (!claimMentionToken(claimedMentionTokens, token)) {
+      continue;
+    }
+    agentIdSet.add(id);
+    const detail =
+      id === "orchestrator"
+        ? `${t("Workflow orchestrator")} · ${agent.display_name} · ${agent.provider}/${agent.model}`
+        : `${agent.display_name} · ${agent.provider}/${agent.model}`;
+    teamAgentPills.push({
+      kind: "team_agent",
+      name: id,
+      label: token,
+      token,
+      provider: agent.provider,
+      description: detail,
+    });
+  }
+
+  const playbookIdSet = new Set<string>();
+  const playbookPills: ComposerPill[] = [];
+  for (const playbook of effectiveAgentTeamPlaybooks) {
+    const id = playbook.playbook_id.trim();
+    if (!isValidAgentTeamMentionId(id) || playbookIdSet.has(id)) {
+      continue;
+    }
+    const token = `@${id}`;
+    if (!claimMentionToken(claimedMentionTokens, token)) {
+      continue;
+    }
+    playbookIdSet.add(id);
+    playbookPills.push({
+      kind: "playbook",
+      name: id,
+      label: token,
+      token,
+      description: `${playbook.display_name || id} · ${playbook.description}`,
+    });
+  }
+
+  const seenWorkerShortIds = new Set<string>();
+  const workerPills: ComposerPill[] = [];
+  for (const worker of effectiveAgentTeamWorkers) {
+    const shortId = worker.short_id.trim();
+    if (shortId.length === 0 || seenWorkerShortIds.has(shortId)) {
+      continue;
+    }
+    const token = `@worker:${shortId}`;
+    if (!claimMentionToken(claimedMentionTokens, token)) {
+      continue;
+    }
+    seenWorkerShortIds.add(shortId);
+    const agentLabel = `@${worker.agent_id?.trim() || "worker"}`;
+    const status = t(agentTeamStatusMeta(worker.status).label);
+    workerPills.push({
+      kind: "worker",
+      name: shortId,
+      label: `${agentLabel} #${shortId}`,
+      token,
+      provider: worker.provider,
+      description: `${agentLabel} #${shortId} · ${status} · ${worker.provider}/${worker.model}${worker.title ? ` · ${worker.title}` : ""}`,
+    });
+  }
+
+  const artifactPills: ComposerPill[] = [];
+  for (const artifact of pinnedArtifacts) {
+    const rawPath = artifact.path.trim();
+    if (!rawPath || !isValidAgentTeamMentionId(rawPath)) {
+      continue;
+    }
+    const token = rawPath.startsWith("@") ? rawPath : `@${rawPath}`;
+    if (!claimMentionToken(claimedMentionTokens, token)) {
+      continue;
+    }
+    const kindLabel = t(
+      artifact.kind === "unknown"
+        ? "Doc"
+        : `${artifact.kind.charAt(0).toUpperCase()}${artifact.kind.slice(1)}`,
+    );
+    artifactPills.push({
+      kind: "artifact",
+      name: artifact.path,
+      label: token,
+      token,
+      description: `${kindLabel} · ${artifact.title || artifact.path} · ${t("Pinned")}`,
+    });
+  }
+
+  const filePills: ComposerPill[] = [];
+  if (onSearchFiles) {
+    for (const entry of fileEntries) {
+      if (!isValidAgentTeamMentionId(entry.path)) {
+        continue;
+      }
+      const token = `@${entry.path}`;
+      if (!claimMentionToken(claimedMentionTokens, token)) {
+        continue;
+      }
+      filePills.push({
+        kind: "file",
+        name: entry.name,
+        token,
+      });
+    }
+  }
+
   const seenPluginMentions = new Set<string>();
   const pluginMentionPills: ComposerPill[] = [];
   for (const raw of pluginMentions) {
@@ -1022,33 +1252,25 @@ export function Composer({
     if (
       !token.startsWith("@") ||
       token.length <= 1 ||
-      existingMentionTokens.has(token) ||
+      !isValidAgentTeamMentionId(token.slice(1)) ||
+      claimedMentionTokens.has(token) ||
       seenPluginMentions.has(token)
     ) {
       continue;
     }
     seenPluginMentions.add(token);
+    claimedMentionTokens.add(token);
     pluginMentionPills.push({
       kind: "mention",
       name: token.slice(1),
       token,
     });
   }
-  const agentPills: ComposerPill[] = agentTeamRuns.map((run) => {
-    const label =
-      run.title.trim().replace(/\s+/g, " ") || run.role_id || run.run_id;
-    const status = t(agentTeamStatusMeta(run.status).label);
-    const role = run.role_id ? `${run.role_id} · ` : "";
-    return {
-      kind: "agent",
-      name: label,
-      token: `@${label} (Agent Team run ${run.run_id})`,
-      provider: run.provider,
-      description: `${role}${status} · ${run.provider}/${run.model}`,
-    };
-  });
-  const visibleRoles = rolePills.filter(matchesPill);
-  const visibleAgents = agentPills.filter(matchesPill);
+
+  const visibleTeamAgents = teamAgentPills.filter(matchesPill);
+  const visiblePlaybooks = playbookPills.filter(matchesPill);
+  const visibleWorkers = workerPills.filter(matchesPill);
+  const visibleArtifacts = artifactPills.filter(matchesPill);
   const visiblePluginMentions = pluginMentionPills.filter(matchesPill);
   const visibleSkills = visibleExtensions.filter(
     (entry) => entry.kind === "skill",
@@ -1056,31 +1278,143 @@ export function Composer({
   const visibleCommands = visibleExtensions.filter(
     (entry) => entry.kind !== "skill",
   );
-  const filePills: ComposerPill[] = onSearchFiles
-    ? fileEntries.map((entry) => ({
-        kind: "file",
-        name: entry.name,
-        token: `@${entry.path}`,
-      }))
-    : [];
   const visibleFiles = filePills.filter(matchesPill);
   const visibleOptions: ComposerPill[] = [
-    ...visibleRoles,
-    ...visibleAgents,
-    ...visiblePluginMentions,
+    ...visibleTeamAgents,
+    ...visiblePlaybooks,
+    ...visibleWorkers,
+    ...visibleArtifacts,
+    ...visibleFiles,
     ...visibleSkills,
     ...visibleCommands,
-    ...visibleFiles,
+    ...visiblePluginMentions,
   ];
-  const agentsOffset = visibleRoles.length;
-  const mentionsOffset = agentsOffset + visibleAgents.length;
-  const skillsOffset = mentionsOffset + visiblePluginMentions.length;
+  const teamAgentsOffset = 0;
+  const playbooksOffset = visibleTeamAgents.length;
+  const workersOffset = playbooksOffset + visiblePlaybooks.length;
+  const artifactsOffset = workersOffset + visibleWorkers.length;
+  const filesOffset = artifactsOffset + visibleArtifacts.length;
+  const skillsOffset = filesOffset + visibleFiles.length;
   const commandsOffset = skillsOffset + visibleSkills.length;
-  const filesOffset = commandsOffset + visibleCommands.length;
+  const mentionsOffset = commandsOffset + visibleCommands.length;
   const activeExtensionIndex = Math.min(
     extensionActive,
     Math.max(visibleOptions.length - 1, 0),
   );
+
+  const draftAttachmentInfos: AttachmentInfo[] = [];
+  const seenDraftAttachments = new Set<string>();
+  const appendDraftAttachment = (
+    attachment: AttachmentInfo | null | undefined,
+  ) => {
+    if (!attachment || seenDraftAttachments.has(attachment.attachment_id)) {
+      return;
+    }
+    seenDraftAttachments.add(attachment.attachment_id);
+    draftAttachmentInfos.push(attachment);
+  };
+  for (const annotation of annotations) {
+    appendDraftAttachment(annotation.attachment);
+  }
+  for (const context of contexts) {
+    appendDraftAttachment(context.attachment);
+  }
+  for (const attachment of attachments) {
+    appendDraftAttachment(attachment);
+  }
+  const draftAttachmentIds = draftAttachmentInfos.map(
+    (attachment) => attachment.attachment_id,
+  );
+
+  const parsedAgentTeamMentions = agentTeamMenuEnabled
+    ? parseAgentTeamMentions(text, {
+        agentIds: agentIdSet,
+        playbookIds: playbookIdSet,
+      })
+    : [];
+  const leadingMention = parsedAgentTeamMentions.find(
+    (mention) => mention.lineStart,
+  );
+  const taskPacketTarget: ComposerTaskPacketTarget | null =
+    leadingMention === undefined
+      ? null
+      : leadingMention.kind === "agent"
+        ? {
+            kind: "agent",
+            id: leadingMention.id,
+            token: leadingMention.token,
+            agent: effectiveAgentTeamAgents.find(
+              (agent) => agent.agent_id === leadingMention.id,
+            ),
+          }
+        : leadingMention.kind === "playbook"
+          ? {
+              kind: "playbook",
+              id: leadingMention.id,
+              token: leadingMention.token,
+              playbook: effectiveAgentTeamPlaybooks.find(
+                (playbook) => playbook.playbook_id === leadingMention.id,
+              ),
+            }
+          : {
+              kind: "worker",
+              id: leadingMention.id,
+              shortId: leadingMention.id,
+              token: leadingMention.token,
+              worker: effectiveAgentTeamWorkers.find(
+                (worker) =>
+                  worker.short_id === leadingMention.id ||
+                  worker.worker_id === leadingMention.id,
+              ),
+            };
+  const inlineWorkerIds =
+    taskPacketTarget?.kind === "worker"
+      ? []
+      : Array.from(
+          new Set(
+            parsedAgentTeamMentions
+              .filter((mention) => mention.kind === "worker")
+              .map((mention) =>
+                workerIdForShortId(mention.id, effectiveAgentTeamWorkers),
+              ),
+          ),
+        );
+
+  const taskPacketTargetKey = taskPacketTarget
+    ? `${taskPacketTarget.kind}:${taskPacketTarget.id}:${effectivePermissionMode}`
+    : "";
+  const pinnedArtifactKey = pinnedArtifacts
+    .map((artifact) => artifact.artifact_id)
+    .join("|");
+  const draftAttachmentKey = draftAttachmentIds.join("|");
+  const inlineWorkerKey = inlineWorkerIds.join("|");
+  useEffect(() => {
+    if (!taskPacketTarget) {
+      setTaskPacketOpen(false);
+      return;
+    }
+    setTaskPacketOpen(false);
+    setTaskPacketValue(
+      defaultComposerTaskPacketValue({
+        target: taskPacketTarget,
+        permissionMode: effectivePermissionMode,
+        pinnedArtifactIds: pinnedArtifacts.map(
+          (artifact) => artifact.artifact_id,
+        ),
+        draftAttachmentIds,
+        inlineWorkerIds,
+        workers: effectiveAgentTeamWorkers,
+      }),
+    );
+    // The effect re-seeds only when the target, posture or selectable context
+    // set changes, not when the operator edits a drawer field.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    taskPacketTargetKey,
+    pinnedArtifactKey,
+    draftAttachmentKey,
+    inlineWorkerKey,
+  ]);
   // A different agent loads a different catalog, and its invocation syntax
   // differs too, so the draft never keeps a selection across a switch. The
   // previous provider's visible tokens are stripped so one cannot outlive its
@@ -1208,31 +1542,6 @@ export function Composer({
     setExtensionQuery(trigger.query);
     setExtensionActive(0);
     if (
-      agentTeamMenuEnabled &&
-      agentTeamRoles === undefined &&
-      onLoadAgentTeamRoles &&
-      !agentTeamRolesRequestedRef.current &&
-      loadedAgentTeamRoles === null
-    ) {
-      agentTeamRolesRequestedRef.current = true;
-      setAgentTeamRolesLoading(true);
-      void onLoadAgentTeamRoles()
-        .then((result) => {
-          setLoadedAgentTeamRoles(
-            Array.isArray(result)
-              ? [...result]
-              : [...(result as AgentTeamRoleListResult).roles],
-          );
-        })
-        .catch(() => {
-          agentTeamRolesRequestedRef.current = false;
-          setLoadedAgentTeamRoles([]);
-        })
-        .finally(() => {
-          setAgentTeamRolesLoading(false);
-        });
-    }
-    if (
       !extensionsSupported ||
       extensionRequestRef.current === providerId ||
       !onLoadAgentExtensions
@@ -1269,17 +1578,14 @@ export function Composer({
       });
   }, [
     caret,
-    agentTeamMenuEnabled,
-    agentTeamRoles,
     extensionMenuAvailable,
     extensionsSupported,
     hasAgentRuns,
     hasFileSearch,
     hasNonExtensionMentions,
     hasPluginMentions,
-    loadedAgentTeamRoles,
+    hasPinnedArtifacts,
     onLoadAgentExtensions,
-    onLoadAgentTeamRoles,
     providerId,
     readOnly,
     text,
@@ -1641,7 +1947,9 @@ export function Composer({
   };
 
   /** Replaces the typed `@query` with the visible token at that position. */
-  const insertComposerPill = (entry: ComposerPill) => {
+  const insertComposerPill = (
+    entry: Pick<ComposerPill, "kind" | "name" | "token" | "label" | "provider">,
+  ) => {
     const trigger = matchExtensionTrigger(text, caret);
     if (trigger) {
       const next = insertExtensionToken(text, trigger, entry);
@@ -1669,30 +1977,30 @@ export function Composer({
   };
 
   const chooseMention = (pill: ComposerPill) => {
-    if (pill.kind !== "role" && pill.kind !== "agent") {
+    if (
+      pill.kind !== "team_agent" &&
+      pill.kind !== "playbook" &&
+      pill.kind !== "worker"
+    ) {
       return;
     }
-    const mention: ComposerMention =
-      pill.kind === "agent"
-        ? {
-            kind: "agent",
-            name: pill.name,
-            token: extensionToken(pill),
-            ...(pill.provider ? { provider: pill.provider } : {}),
-          }
-        : {
-            kind: "role",
-            name: pill.name,
-            ...(pill.provider ? { provider: pill.provider } : {}),
-          };
-    insertComposerPill(mention);
+    const mention: ComposerMention = {
+      kind:
+        pill.kind === "team_agent"
+          ? "agent"
+          : pill.kind === "playbook"
+            ? "playbook"
+            : "worker",
+      name: pill.name,
+      token: extensionToken(pill),
+      ...(pill.label ? { label: pill.label } : {}),
+      ...(pill.provider ? { provider: pill.provider } : {}),
+    };
+    insertComposerPill(pill);
     setSelectedMentions((current) =>
       current.some(
         (candidate) =>
-          candidate.kind === mention.kind &&
-          (candidate.kind === "agent" && mention.kind === "agent"
-            ? candidate.token === mention.token
-            : candidate.name === mention.name),
+          candidate.kind === mention.kind && candidate.token === mention.token,
       )
         ? current
         : [...current, mention],
@@ -1700,11 +2008,19 @@ export function Composer({
   };
 
   const chooseOption = (option: ComposerPill) => {
-    if (option.kind === "role" || option.kind === "agent") {
+    if (
+      option.kind === "team_agent" ||
+      option.kind === "playbook" ||
+      option.kind === "worker"
+    ) {
       chooseMention(option);
       return;
     }
-    if (option.kind === "mention" || option.kind === "file") {
+    if (
+      option.kind === "mention" ||
+      option.kind === "file" ||
+      option.kind === "artifact"
+    ) {
       insertComposerPill(option);
       return;
     }
@@ -1767,6 +2083,7 @@ export function Composer({
       setContexts([]);
       setSelectedExtensions([]);
       setSelectedMentions([]);
+      setTaskPacketOpen(false);
       // The accepted submission clears the owner's copy too, even when the
       // composer unmounted while the host acknowledged it.
       onInputChange?.({
@@ -1791,14 +2108,47 @@ export function Composer({
       reasoningEffort: submittedReasoning,
       permissionMode: effectivePermissionMode,
     });
-    const agentTeamTargets = agentTeamMenuEnabled
-      ? agentTeamTargetsForMessage(message, effectivePermissionMode)
-      : [];
+    const dispatchGoal = taskPacketTarget
+      ? [
+          annotationsMarkdown,
+          contextText,
+          stripLeadingAgentTeamMention(typedMessage, taskPacketTarget.token),
+        ]
+          .filter((part) => part.trim().length > 0)
+          .join("\n\n")
+      : message;
+    const agentTeamDispatch =
+      agentTeamMenuEnabled && taskPacketTarget
+        ? buildAgentTeamDispatch({
+            target: {
+              kind: taskPacketTarget.kind,
+              id:
+                taskPacketTarget.kind === "worker"
+                  ? taskPacketTarget.shortId
+                  : taskPacketTarget.id,
+              token: taskPacketTarget.token,
+            },
+            typedMessage,
+            goal: dispatchGoal,
+            permissionMode: effectivePermissionMode,
+            agents: effectiveAgentTeamAgents,
+            playbooks: effectiveAgentTeamPlaybooks,
+            workers: effectiveAgentTeamWorkers,
+            taskPacketOptions: taskPacketValue,
+            inlineWorkerIds,
+          })
+        : null;
+    const agentTeamTargets =
+      agentTeamDispatch?.kind === "spawn"
+        ? agentTeamDispatch.targets
+        : undefined;
     let outcome: void | boolean | Promise<void | boolean>;
     try {
       outcome = onSubmit({
         text: message,
-        ...(agentTeamTargets.length > 0 ? { agentTeamTargets } : {}),
+        ...(agentTeamDispatch ? { agentTeamDispatch } : {}),
+        ...(agentTeamTargets ? { agentTeamTargets } : {}),
+        agentTeamEnabled: agentTeamMenuEnabled,
         provider: providerId,
         model: modelId,
         reasoningEffort: submittedReasoning,
@@ -2124,15 +2474,19 @@ export function Composer({
   };
 
   const renderExtensionMenuOption = (option: ComposerPill, index: number) => {
-    const isAgentTeamMention = option.kind === "role";
-    const isAgentRun = option.kind === "agent";
-    const isRawMention = option.kind === "mention";
+    const isMentionToken =
+      option.kind === "team_agent" ||
+      option.kind === "playbook" ||
+      option.kind === "worker" ||
+      option.kind === "mention";
     const isFile = option.kind === "file";
-    const hideSource =
-      isAgentTeamMention || isAgentRun || isRawMention || isFile;
+    const isArtifact = option.kind === "artifact";
+    const hideSource = isMentionToken || isFile || isArtifact;
     const sourceLabel =
       !hideSource && option.source === "project" ? t("Project") : t("User");
     const description = option.description ?? "";
+    const isAgentIdentity =
+      option.kind === "team_agent" || option.kind === "worker";
     return (
       <div
         key={`${option.kind}:${hideSource ? "" : `${option.source ?? ""}:`}${option.token ?? option.name}`}
@@ -2172,18 +2526,17 @@ export function Composer({
             aria-hidden="true"
             className="size-3.5 shrink-0 text-muted-foreground"
           />
-        ) : option.kind === "file" ? (
+        ) : isFile || isArtifact ? (
           <FileText
             aria-hidden="true"
             className="size-3.5 shrink-0 text-muted-foreground"
           />
-        ) : (option.kind === "role" || option.kind === "agent") &&
-          option.provider ? (
+        ) : isAgentIdentity && option.provider ? (
           <AgentLogo
             providerId={option.provider}
             className="size-3.5 shrink-0 text-muted-foreground"
           />
-        ) : option.kind === "role" || option.kind === "agent" ? (
+        ) : isAgentIdentity ? (
           <Users
             aria-hidden="true"
             className="size-3.5 shrink-0 text-muted-foreground"
@@ -2200,17 +2553,10 @@ export function Composer({
           </span>
         ) : (
           <>
-            {isRawMention ? (
-              <span className="shrink-0 font-mono text-xs">
+            {isMentionToken || isArtifact ? (
+              <span className="min-w-0 shrink truncate font-mono text-xs">
                 <span className="font-semibold text-foreground">
                   {extensionToken(option)}
-                </span>
-              </span>
-            ) : isAgentRun ? (
-              <span className="min-w-0 shrink truncate font-mono text-xs">
-                <span className="text-muted-foreground">@</span>
-                <span className="font-semibold text-foreground">
-                  {option.name}
                 </span>
               </span>
             ) : (
@@ -2288,6 +2634,22 @@ export function Composer({
             the rows stay `relative` without a z-index of their own and those
             menus still rise above the snow. */}
         <ComposerFrostLayer enabled={seasonalEffects} />
+        {taskPacketTarget && agentTeamMenuEnabled ? (
+          <div className="relative">
+            <ComposerTaskPacketDrawer
+              target={taskPacketTarget}
+              open={taskPacketOpen}
+              onOpenChange={setTaskPacketOpen}
+              value={taskPacketValue}
+              onChange={setTaskPacketValue}
+              pinnedArtifacts={pinnedArtifacts}
+              workers={effectiveAgentTeamWorkers}
+              attachments={draftAttachmentInfos}
+              providers={descriptor?.available_providers ?? []}
+              inlineWorkerIds={inlineWorkerIds}
+            />
+          </div>
+        ) : null}
         {readOnly ? (
           <p
             role="status"
@@ -2925,86 +3287,100 @@ export function Composer({
               >
                 {visibleOptions.length === 0 ? (
                   <p className="px-2 py-1.5 text-xs text-muted-foreground">
-                    {extensionLoading || agentTeamRolesLoading
+                    {extensionLoading ||
+                    agentTeamAgentsLoading ||
+                    agentTeamPlaybooksLoading
                       ? t("Loading skills and commands…")
                       : t("No matching skills or commands.")}
                   </p>
                 ) : null}
-                {visibleRoles.length > 0 ? (
+                {visibleTeamAgents.length > 0 ? (
                   <fieldset
-                    aria-label={t("Roles")}
+                    aria-label={t("Team Agents")}
+                    data-mention-group="team-agents"
                     className="m-0 min-w-0 border-0 p-0"
                   >
-                    <div className="px-2 py-1 text-[10px] font-semibold tracking-wide text-muted-foreground uppercase">
-                      {t("Roles")}
+                    <div className="flex items-center justify-between px-2 py-1 text-[10px] font-semibold tracking-wide text-muted-foreground uppercase">
+                      <span>{t("Team Agents")}</span>
+                      <span className="font-normal normal-case">
+                        {t("Line-start direct · inline orchestrates")}
+                      </span>
                     </div>
-                    {visibleRoles.map((pill, index) =>
-                      renderExtensionMenuOption(pill, index),
+                    {visibleTeamAgents.map((pill, index) =>
+                      renderExtensionMenuOption(pill, teamAgentsOffset + index),
                     )}
                   </fieldset>
                 ) : null}
-                {visibleAgents.length > 0 ? (
+                {visiblePlaybooks.length > 0 ? (
                   <fieldset
-                    aria-label={t("Agents")}
+                    aria-label={t("Playbooks")}
+                    data-mention-group="playbooks"
                     className="m-0 min-w-0 border-0 p-0"
                   >
                     <div className="px-2 py-1 text-[10px] font-semibold tracking-wide text-muted-foreground uppercase">
-                      {t("Agents")}
+                      {t("Playbooks")}
                     </div>
-                    {visibleAgents.map((pill, index) =>
-                      renderExtensionMenuOption(pill, agentsOffset + index),
+                    {visiblePlaybooks.map((pill, index) =>
+                      renderExtensionMenuOption(pill, playbooksOffset + index),
                     )}
                   </fieldset>
                 ) : null}
-                {visiblePluginMentions.length > 0 ? (
+                {visibleWorkers.length > 0 ? (
                   <fieldset
-                    aria-label={t("Plugin mentions")}
+                    aria-label={t("Agent Workers")}
+                    data-mention-group="agent-workers"
                     className="m-0 min-w-0 border-0 p-0"
                   >
-                    <div className="px-2 py-1 text-[10px] font-semibold tracking-wide text-muted-foreground uppercase">
-                      {t("Mentions")}
+                    <div className="flex items-center justify-between px-2 py-1 text-[10px] font-semibold tracking-wide text-muted-foreground uppercase">
+                      <span>{t("Agent Workers")}</span>
+                      <span className="font-normal normal-case">
+                        {t("Line-start follow-up · inline upstream")}
+                      </span>
                     </div>
-                    {visiblePluginMentions.map((pill, index) =>
-                      renderExtensionMenuOption(pill, mentionsOffset + index),
+                    {visibleWorkers.map((pill, index) =>
+                      renderExtensionMenuOption(pill, workersOffset + index),
                     )}
                   </fieldset>
                 ) : null}
-                {visibleSkills.length > 0 ? (
+                {visibleArtifacts.length > 0 || visibleFiles.length > 0 ? (
                   <fieldset
-                    aria-label={t("Skills")}
+                    aria-label={t("Artifacts & Files")}
+                    data-mention-group="artifacts-files"
                     className="m-0 min-w-0 border-0 p-0"
                   >
                     <div className="px-2 py-1 text-[10px] font-semibold tracking-wide text-muted-foreground uppercase">
-                      {t("Skills")}
+                      {t("Artifacts & Files")}
+                    </div>
+                    {visibleArtifacts.map((pill, index) =>
+                      renderExtensionMenuOption(pill, artifactsOffset + index),
+                    )}
+                    {visibleFiles.map((entry, index) =>
+                      renderExtensionMenuOption(entry, filesOffset + index),
+                    )}
+                  </fieldset>
+                ) : null}
+                {visibleSkills.length > 0 ||
+                visibleCommands.length > 0 ||
+                visiblePluginMentions.length > 0 ? (
+                  <fieldset
+                    aria-label={t("Skills & Commands")}
+                    data-mention-group="skills-commands"
+                    className="m-0 min-w-0 border-0 p-0"
+                  >
+                    <div className="mt-1 border-t border-border px-2 pt-1.5 pb-0.5 text-[10px] font-semibold tracking-wide text-muted-foreground uppercase">
+                      {t("Skills & Commands")}
+                    </div>
+                    <div className="px-2 pb-1 text-[10px] text-muted-foreground/80">
+                      {t("Temporary; moves to / later")}
                     </div>
                     {visibleSkills.map((entry, index) =>
                       renderExtensionMenuOption(entry, skillsOffset + index),
                     )}
-                  </fieldset>
-                ) : null}
-                {visibleCommands.length > 0 ? (
-                  <fieldset
-                    aria-label={t("Commands")}
-                    className="m-0 min-w-0 border-0 p-0"
-                  >
-                    <div className="px-2 py-1 text-[10px] font-semibold tracking-wide text-muted-foreground uppercase">
-                      {t("Commands")}
-                    </div>
                     {visibleCommands.map((entry, index) =>
                       renderExtensionMenuOption(entry, commandsOffset + index),
                     )}
-                  </fieldset>
-                ) : null}
-                {visibleFiles.length > 0 ? (
-                  <fieldset
-                    aria-label={t("Files")}
-                    className="m-0 min-w-0 border-0 p-0"
-                  >
-                    <div className="px-2 py-1 text-[10px] font-semibold tracking-wide text-muted-foreground uppercase">
-                      {t("Files")}
-                    </div>
-                    {visibleFiles.map((entry, index) =>
-                      renderExtensionMenuOption(entry, filesOffset + index),
+                    {visiblePluginMentions.map((pill, index) =>
+                      renderExtensionMenuOption(pill, mentionsOffset + index),
                     )}
                   </fieldset>
                 ) : null}
@@ -3027,13 +3403,27 @@ export function Composer({
               value={text}
               tokens={[
                 ...selectedExtensions,
-                ...selectedMentions.map((mention) => ({
-                  ...mention,
-                  provider:
+                ...selectedMentions.map((mention): ComposerPill => {
+                  const provider =
                     mention.provider ??
-                    rolePills.find((pill) => pill.name === mention.name)
-                      ?.provider,
-                })),
+                    (mention.kind === "agent"
+                      ? teamAgentPills.find(
+                          (pill) => pill.token === mention.token,
+                        )?.provider
+                      : mention.kind === "worker"
+                        ? workerPills.find(
+                            (pill) => pill.token === mention.token,
+                          )?.provider
+                        : undefined);
+                  return {
+                    kind:
+                      mention.kind === "agent" ? "team_agent" : mention.kind,
+                    name: mention.name,
+                    label: mention.label,
+                    token: mention.token,
+                    ...(provider ? { provider } : {}),
+                  };
+                }),
               ]}
               revision={sync.revision}
               caret={sync.caret}

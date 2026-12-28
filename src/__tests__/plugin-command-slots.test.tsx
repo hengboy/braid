@@ -43,7 +43,7 @@ function contributions(
     composer_mentions: [],
     commands: [],
     mcp_servers: [],
-    roles: [],
+    agents: [],
     skills: [],
     ...overrides,
   };
@@ -121,7 +121,7 @@ function quickPlugin(): PluginSummary {
           keywords: [],
         },
       ],
-      composer_mentions: ["@reviewer", "@role:scout", "@reviewer"],
+      composer_mentions: ["@reviewer", "@scout", "@reviewer"],
       commands: [
         command({
           id: "open.settings",
@@ -279,7 +279,7 @@ describe("plugin command registry aggregation", () => {
       id: "alpha",
       name: "Alpha",
       contributes: contributions({
-        composer_mentions: ["@reviewer", "@role:scout"],
+        composer_mentions: ["@reviewer", "@scout"],
         commands: [
           command({
             id: "alpha.palette",
@@ -329,7 +329,7 @@ describe("plugin command registry aggregation", () => {
       id: "beta",
       name: "Beta",
       contributes: contributions({
-        composer_mentions: ["@role:scout", "@builder"],
+        composer_mentions: ["@scout", "@builder"],
         commands: [
           command({
             id: "beta.unknown",
@@ -365,7 +365,7 @@ describe("plugin command registry aggregation", () => {
     expect(getActivePluginCommands(plugins, "unknown")).toEqual([]);
     expect(getActiveComposerMentions(plugins)).toEqual([
       "@reviewer",
-      "@role:scout",
+      "@scout",
       "@builder",
     ]);
     expect(

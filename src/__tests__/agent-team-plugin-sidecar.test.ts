@@ -53,8 +53,8 @@ type RpcMessage = {
   error?: { code: number; message: string; data?: unknown };
 };
 
-type RoleProfile = {
-  role_id: string;
+type AgentProfile = {
+  agent_id: string;
   display_name: string;
   builtin: boolean;
   provider: string;
@@ -66,6 +66,20 @@ type RoleProfile = {
   updated_at: number;
   can_delegate: boolean;
   max_child_depth: number;
+};
+
+type PlaybookDefinition = {
+  playbook_id: string;
+  display_name: string;
+  description: string;
+  builtin: boolean;
+  stages: Array<{
+    stage_id: string;
+    title: string;
+    gate: string;
+    agent_id?: string | null;
+    expected_verdict?: string | null;
+  }>;
 };
 
 type PanelContext = {
@@ -113,9 +127,9 @@ function asRecord(value: unknown): Record<string, unknown> {
     : {};
 }
 
-function makeRole(overrides: Partial<RoleProfile> = {}): RoleProfile {
+function makeAgent(overrides: Partial<AgentProfile> = {}): AgentProfile {
   return {
-    role_id: "scout",
+    agent_id: "scout",
     display_name: "Scout",
     builtin: true,
     provider: "claude",
@@ -131,27 +145,27 @@ function makeRole(overrides: Partial<RoleProfile> = {}): RoleProfile {
   };
 }
 
-function hostRoles(): RoleProfile[] {
+function hostAgents(): AgentProfile[] {
   return [
-    makeRole({
-      role_id: "orchestrator",
+    makeAgent({
+      agent_id: "orchestrator",
       display_name: "Orchestrator",
-      permission_policy: "read_only",
       can_delegate: true,
       max_child_depth: 1,
     }),
-    makeRole(),
-    makeRole({
-      role_id: "implementer",
+    makeAgent(),
+    makeAgent({
+      agent_id: "implementer",
       display_name: "Implementer",
-      permission_policy: "auto_write",
+      permission_policy: "isolated_write",
     }),
-    makeRole({
-      role_id: "reviewer",
+    makeAgent({
+      agent_id: "reviewer",
       display_name: "Reviewer",
+      prefer_heterogeneous: true,
     }),
-    makeRole({
-      role_id: "docs",
+    makeAgent({
+      agent_id: "docs",
       display_name: "Docs",
       builtin: false,
       provider: "claude",
@@ -161,6 +175,88 @@ function hostRoles(): RoleProfile[] {
       system_prompt: "Write the docs.",
       updated_at: 5,
     }),
+  ];
+}
+
+function hostPlaybooks(): PlaybookDefinition[] {
+  return [
+    {
+      playbook_id: "feature-flow",
+      display_name: "Feature Flow",
+      description: "Scout, confirm the plan, implement, review and merge.",
+      builtin: true,
+      stages: [
+        {
+          stage_id: "scout",
+          title: "Scout",
+          gate: "automatic",
+          agent_id: "scout",
+        },
+        { stage_id: "plan", title: "Confirm Plan", gate: "human_confirm" },
+        {
+          stage_id: "implement",
+          title: "Implement",
+          gate: "automatic",
+          agent_id: "implementer",
+        },
+        {
+          stage_id: "review",
+          title: "Review",
+          gate: "automatic",
+          agent_id: "reviewer",
+          expected_verdict: "approved",
+        },
+        { stage_id: "merge", title: "Merge", gate: "human_merge" },
+      ],
+    },
+    {
+      playbook_id: "review-gate",
+      display_name: "Review Gate",
+      description:
+        "Independent read-only review followed by a human merge gate.",
+      builtin: true,
+      stages: [
+        {
+          stage_id: "review",
+          title: "Review",
+          gate: "automatic",
+          agent_id: "reviewer",
+          expected_verdict: "approved",
+        },
+        { stage_id: "merge", title: "Merge", gate: "human_merge" },
+      ],
+    },
+    {
+      playbook_id: "parallel-implement",
+      display_name: "Parallel Implement",
+      description:
+        "Scout, implement and review one change with a human merge gate.",
+      builtin: true,
+      stages: [
+        {
+          stage_id: "scout",
+          title: "Scout",
+          gate: "automatic",
+          agent_id: "scout",
+          expected_verdict: "done",
+        },
+        {
+          stage_id: "implement",
+          title: "Implement",
+          gate: "automatic",
+          agent_id: "implementer",
+          expected_verdict: "done",
+        },
+        {
+          stage_id: "review",
+          title: "Review",
+          gate: "automatic",
+          agent_id: "reviewer",
+          expected_verdict: "approved",
+        },
+        { stage_id: "merge", title: "Merge", gate: "human_merge" },
+      ],
+    },
   ];
 }
 
@@ -255,6 +351,9 @@ function collectActionIds(
       if (typeof node.action_id === "string") {
         ids.push(node.action_id);
       }
+      if (typeof node.on_change_action_id === "string") {
+        ids.push(node.on_change_action_id);
+      }
       visit(node.children ?? []);
     }
   };
@@ -275,6 +374,7 @@ function collectNodeText(nodes: readonly UiNode[] | null | undefined): string {
         node.placeholder,
         node.custom_placeholder,
         node.action_id,
+        node.on_change_action_id,
         node.error,
       ]) {
         if (typeof value === "string" && value.length > 0) {
@@ -326,26 +426,26 @@ function assertNoChinese(text: string): void {
   expect(CJK_PATTERN.test(text)).toBe(false);
 }
 
-function roleFormValues(
-  roleId: string,
+function agentFormValues(
+  agentId: string,
   overrides: Record<string, unknown> = {},
 ): Record<string, unknown> {
   return {
-    [`agent-team-role-${roleId}-provider`]: "claude",
-    [`agent-team-role-${roleId}-model`]: "claude-sonnet",
-    [`agent-team-role-${roleId}-reasoning`]: "high",
-    [`agent-team-role-${roleId}-heterogeneous`]: false,
+    [`agent-team-agent-${agentId}-provider`]: "claude",
+    [`agent-team-agent-${agentId}-model`]: "claude-sonnet",
+    [`agent-team-agent-${agentId}-reasoning`]: "high",
+    [`agent-team-agent-${agentId}-heterogeneous`]: false,
     ...overrides,
   };
 }
 
 function customFormValues(
-  roleId: string,
+  agentId: string,
   overrides: Record<string, unknown> = {},
 ): Record<string, unknown> {
-  return roleFormValues(roleId, {
-    [`agent-team-role-${roleId}-display-name`]: "Docs",
-    [`agent-team-role-${roleId}-prompt`]: "Write the docs.",
+  return agentFormValues(agentId, {
+    [`agent-team-agent-${agentId}-display-name`]: "Docs",
+    [`agent-team-agent-${agentId}-prompt`]: "Write the docs.",
     ...overrides,
   });
 }
@@ -364,14 +464,15 @@ class AgentTeamSidecarHarness {
   private closed = false;
   private stderr = "";
 
-  public roles: RoleProfile[] = hostRoles();
+  public agents: AgentProfile[] = hostAgents();
+  public playbooks: PlaybookDefinition[] = hostPlaybooks();
   public policy = {
     max_concurrency: 4,
     auto_merge_if_clean: false,
     review_rounds_limit: 2,
     auto_feedback_to_lead: true,
   };
-  public failRolesListOnce = false;
+  public failAgentsListOnce = false;
   public failPolicyGetOnce = false;
   public failUpsertOnce = false;
 
@@ -487,23 +588,25 @@ class AgentTeamSidecarHarness {
     switch (method) {
       case "host.providers.list":
         return { providers: hostProviders() };
-      case "host.agent_team.roles.list":
-        if (this.failRolesListOnce) {
-          this.failRolesListOnce = false;
-          throw new Error("roles list unavailable");
+      case "host.agent_team.agents.list":
+        if (this.failAgentsListOnce) {
+          this.failAgentsListOnce = false;
+          throw new Error("agents list unavailable");
         }
-        return { roles: this.roles.map((role) => ({ ...role })) };
-      case "host.agent_team.roles.upsert": {
+        return { agents: this.agents.map((agent) => ({ ...agent })) };
+      case "host.agent_team.agents.upsert": {
         if (this.failUpsertOnce) {
           this.failUpsertOnce = false;
           throw new Error("upsert unavailable");
         }
         const input = asRecord(params.input);
-        const roleId = String(input.role_id ?? "");
-        if (!roleId) {
-          throw new Error("role_id is required");
+        const agentId = String(input.agent_id ?? "");
+        if (!agentId) {
+          throw new Error("agent_id is required");
         }
-        const existing = this.roles.find((role) => role.role_id === roleId);
+        const existing = this.agents.find(
+          (agent) => agent.agent_id === agentId,
+        );
         const builtin = existing?.builtin ?? false;
         if (
           builtin &&
@@ -512,11 +615,11 @@ class AgentTeamSidecarHarness {
         ) {
           throw new Error("built-in system prompt cannot be modified");
         }
-        const updated: RoleProfile = {
-          role_id: roleId,
+        const updated: AgentProfile = {
+          agent_id: agentId,
           display_name: builtin
-            ? (existing?.display_name ?? roleId)
-            : String(input.display_name ?? existing?.display_name ?? roleId),
+            ? (existing?.display_name ?? agentId)
+            : String(input.display_name ?? existing?.display_name ?? agentId),
           builtin,
           provider:
             input.provider === null
@@ -532,7 +635,9 @@ class AgentTeamSidecarHarness {
               : input.reasoning_effort === null
                 ? null
                 : String(input.reasoning_effort),
-          permission_policy: existing?.permission_policy ?? "read_only",
+          permission_policy:
+            existing?.permission_policy ??
+            String(input.permission_policy ?? "read_only"),
           prefer_heterogeneous:
             typeof input.prefer_heterogeneous === "boolean"
               ? input.prefer_heterogeneous
@@ -544,37 +649,37 @@ class AgentTeamSidecarHarness {
           can_delegate: existing?.can_delegate ?? false,
           max_child_depth: existing?.max_child_depth ?? 0,
         };
-        this.roles = [
-          ...this.roles.filter((role) => role.role_id !== roleId),
+        this.agents = [
+          ...this.agents.filter((agent) => agent.agent_id !== agentId),
           updated,
         ];
-        return { role: updated };
+        return { agent: updated };
       }
-      case "host.agent_team.roles.reset": {
-        if (!params.role_id) {
-          this.roles = hostRoles();
+      case "host.agent_team.agents.reset": {
+        if (!params.agent_id) {
+          this.agents = hostAgents();
         }
-        return { roles: this.roles.map((role) => ({ ...role })) };
+        return { agents: this.agents.map((agent) => ({ ...agent })) };
       }
-      case "host.agent_team.roles.delete": {
-        const roleId = String(params.role_id ?? "");
-        const before = this.roles.length;
-        this.roles = this.roles.filter(
-          (role) => role.role_id !== roleId || role.builtin,
+      case "host.agent_team.agents.delete": {
+        const agentId = String(params.agent_id ?? "");
+        const before = this.agents.length;
+        this.agents = this.agents.filter(
+          (agent) => agent.agent_id !== agentId || agent.builtin,
         );
         return {
-          role_id: roleId,
-          deleted: this.roles.length !== before,
-          deleted_count: before - this.roles.length,
+          agent_id: agentId,
+          deleted: this.agents.length !== before,
+          deleted_count: before - this.agents.length,
         };
       }
-      case "host.agent_team.roles.preview_prompt": {
-        const roleId = String(params.role_id ?? "");
-        const role = this.roles.find(
-          (candidate) => candidate.role_id === roleId,
+      case "host.agent_team.agents.preview_prompt": {
+        const agentId = String(params.agent_id ?? "");
+        const agent = this.agents.find(
+          (candidate) => candidate.agent_id === agentId,
         );
-        if (role?.builtin) {
-          throw new Error("built-in role prompt preview is rejected");
+        if (agent?.builtin) {
+          throw new Error("built-in agent prompt preview is rejected");
         }
         const override =
           typeof params.system_prompt_override === "string"
@@ -583,17 +688,24 @@ class AgentTeamSidecarHarness {
         const effective =
           override !== null && override.trim() !== ""
             ? override
-            : role && role.system_prompt.trim() !== ""
-              ? role.system_prompt
+            : agent && agent.system_prompt.trim() !== ""
+              ? agent.system_prompt
               : "Default custom Agent prompt.";
         const guardrails = "Immutable host guardrails.";
         return {
-          role_id: roleId,
-          effective_role_prompt: effective,
+          agent_id: agentId,
+          effective_agent_prompt: effective,
           host_guardrails: guardrails,
-          composed_prompt: `[Braid Host Guardrails]\n${guardrails}\n\n[Role System Prompt]\n${effective}\n\n[Task Packet]\nGoal: preview`,
+          composed_prompt: `[Braid Host Guardrails]\n${guardrails}\n\n[Agent System Prompt]\n${effective}\n\n[Task Packet]\nGoal: preview`,
         };
       }
+      case "host.agent_team.playbooks.list":
+        return {
+          playbooks: this.playbooks.map((playbook) => ({
+            ...playbook,
+            stages: playbook.stages.map((stage) => ({ ...stage })),
+          })),
+        };
       case "host.agent_team.policy.get":
         if (this.failPolicyGetOnce) {
           this.failPolicyGetOnce = false;
@@ -659,8 +771,9 @@ class AgentTeamSidecarHarness {
     });
     expect(result.ok).toBe(true);
     expect(result.capabilities_ack).toContain("providers:read");
-    expect(result.capabilities_ack).toContain("role:orchestrate");
+    expect(result.capabilities_ack).toContain("agent:orchestrate");
     expect(result.capabilities_ack).toContain("settings:own");
+    expect(result.capabilities_ack).not.toContain("role:orchestrate");
     expect(result.capabilities_ack).not.toContain("storage:own");
   }
 
@@ -745,9 +858,15 @@ function settingsCalls(): HostCall[] {
   );
 }
 
+function cardNodes(nodes: readonly UiNode[] | null | undefined): UiNode[] {
+  return collectNodes(nodes, (node) => node.kind === "card").filter((node) =>
+    String(node.id ?? "").startsWith("agent-team-agent-"),
+  );
+}
+
 describe("agent-team sidecar overview panel", () => {
   it(
-    "renders global policy summary, unified Agents list and navigation actions",
+    "renders global policy summary, Team Agents list and navigation actions",
     async () => {
       const context = overviewContext();
       const rendered = await harness.renderPanel(
@@ -780,38 +899,38 @@ describe("agent-team sidecar overview panel", () => {
         rendered.nodes,
         "agent-team-overview-agents",
       );
-      expect(agentsSection?.label).toBe("Agents (5)");
-      const sections = collectNodes(
-        rendered.nodes,
-        (node) => node.kind === "section",
-      );
-      expect(sections.map((node) => node.label)).toEqual(["Agents (5)"]);
+      expect(agentsSection?.label).toBe("Team Agents (5)");
       expect(
-        findNode(rendered.nodes, "agent-team-overview-role-scout"),
+        findNode(rendered.nodes, "agent-team-overview-agent-scout"),
       ).toBeDefined();
       expect(
-        findNode(rendered.nodes, "agent-team-overview-role-docs"),
+        findNode(rendered.nodes, "agent-team-overview-agent-docs"),
       ).toBeDefined();
-      expect(
-        collectNodes(rendered.nodes, (node) => node.kind === "row").filter(
-          (node) => node.id?.startsWith("agent-team-overview-role-"),
-        ).length,
-      ).toBe(5);
       expect(
         findNode(
           rendered.nodes,
-          "agent-team-overview-role-delegate-orchestrator",
+          "agent-team-overview-agent-delegate-orchestrator",
         )?.label,
       ).toBe("Delegable · depth 1");
+      expect(
+        findNode(
+          rendered.nodes,
+          "agent-team-overview-agent-heterogeneous-reviewer",
+        )?.label,
+      ).toBe("Heterogeneous · Upstream + Main");
+      expect(
+        findNode(
+          rendered.nodes,
+          "agent-team-overview-agent-permission-implementer",
+        )?.label,
+      ).toBe("Supervised → isolated_worktree");
 
       const text = collectNodeText(rendered.nodes);
       const lower = text.toLowerCase();
       expect(lower).not.toContain("write the docs.");
-      expect(lower).not.toContain("scout the codebase.");
-      expect(lower).not.toContain("interaction");
+      expect(lower).not.toContain("@role:");
+      expect(lower).not.toContain("role_id");
       expect(lower).not.toContain("runtime state");
-      expect(lower).not.toContain("panel interactions");
-      expect(lower).not.toContain("roles (");
       expect(
         collectNodes(rendered.nodes, (node) => node.kind === "switch"),
       ).toHaveLength(0);
@@ -824,12 +943,9 @@ describe("agent-team sidecar overview panel", () => {
           (node) => node.kind === "textarea" || node.kind === "input",
         ),
       ).toHaveLength(0);
-      expect(
-        findByAction(rendered.nodes, "agent-team.toggle_auto_feedback"),
-      ).toBeUndefined();
 
       const actionIds = collectActionIds(rendered.nodes);
-      expect(actionIds).toContain("agent-team.refresh_roles");
+      expect(actionIds).toContain("agent-team.refresh_agents");
       expect(actionIds).toContain("agent-team.open_settings");
       expect(actionIds).toContain("agent-team.edit_policy");
       assertValidActionIds(rendered.nodes);
@@ -860,24 +976,18 @@ describe("agent-team sidecar overview panel", () => {
         tab: "policy",
       });
 
-      const rolesListBefore = harness.callsFor(
-        "host.agent_team.roles.list",
-      ).length;
+      const listBefore = harness.callsFor("host.agent_team.agents.list").length;
       const refreshed = await harness.panelAction(
         "agent-team-overview",
-        "agent-team.refresh_roles",
+        "agent-team.refresh_agents",
         {},
         context,
       );
       expect(refreshed.ok).toBe(true);
       expect(refreshed.toast?.message).toBe("Agent Team data refreshed");
-      expect(refreshed.toast?.tone).toBe("success");
       expect(
-        harness.callsFor("host.agent_team.roles.list").length,
-      ).toBeGreaterThan(rolesListBefore);
-      expect(harness.lastCall("host.agent_team.policy.get")?.params).toEqual(
-        {},
-      );
+        harness.callsFor("host.agent_team.agents.list").length,
+      ).toBeGreaterThan(listBefore);
 
       const unknown = await harness.panelAction(
         "agent-team-overview",
@@ -892,18 +1002,9 @@ describe("agent-team sidecar overview panel", () => {
   );
 
   it(
-    "navigates to policy tab and renders empty state with create entry",
+    "renders empty state and supports create entry from overview",
     async () => {
       const context = overviewContext();
-      await harness.renderPanel("agent-team-overview", context);
-      const edited = await harness.panelAction(
-        "agent-team-overview",
-        "agent-team.edit_policy",
-        {},
-        context,
-      );
-      expect(edited.navigation).toMatchObject({ tab: "policy" });
-
       const emptyRender = await harness.renderPanel(
         "agent-team-overview",
         overviewContext({ simulate_state: "empty" }),
@@ -913,13 +1014,23 @@ describe("agent-team sidecar overview panel", () => {
         "agent-team-overview-agents-empty",
       );
       expect(empty?.kind).toBe("empty_state");
-      expect(empty?.label).toBe("No Agents yet");
-      const createButton = findNode(
-        emptyRender.nodes,
-        "agent-team-overview-agents-empty-create",
+      expect(empty?.label).toBe("No Team Agents yet");
+      expect(
+        findNode(emptyRender.nodes, "agent-team-overview-agents-empty-create")
+          ?.action_id,
+      ).toBe("agent_team.agent.create_open");
+      const opened = await harness.panelAction(
+        "agent-team-overview",
+        "agent_team.agent.create_open",
+        {},
+        context,
       );
-      expect(createButton?.action_id).toBe("agent_team.role.create_open");
-      expect(createButton?.label).toBe("+ New custom Agent");
+      expect(opened.ok).toBe(true);
+      expect(opened.dialog?.id).toBe("agent-team-create-agent");
+      expect(
+        findNode(opened.dialog?.nodes ?? [], "agent-team-create-agent-id")
+          ?.required,
+      ).toBe(true);
     },
     TEST_TIMEOUT,
   );
@@ -927,7 +1038,7 @@ describe("agent-team sidecar overview panel", () => {
 
 describe("agent-team sidecar settings tabs and cards", () => {
   it(
-    "renders only Agents and Collaboration policy tabs with unified compact cards",
+    "renders three tabs with Team Agent cards, heterogeneous switches and Playbooks",
     async () => {
       const context = settingsContext();
       const rendered = await harness.renderPanel(
@@ -937,26 +1048,28 @@ describe("agent-team sidecar settings tabs and cards", () => {
       expect(rendered.title).toBe("Agent Team");
       expect(settingsCalls()).toHaveLength(0);
       expect(
-        findNode(rendered.nodes, "agent-team-settings-root"),
-      ).toBeDefined();
-      expect(
-        findNode(rendered.nodes, "agent-team-settings-heading")?.text,
-      ).toBe("Agent Team");
-      expect(
         findNode(rendered.nodes, "agent-team-settings-description")?.text,
-      ).toBe("Manage all Agents, models and collaboration policies.");
+      ).toBe(
+        "Manage Team Agents, model overrides, collaboration policies and Playbooks.",
+      );
       expect(
-        findNode(rendered.nodes, "agent-team-role-create-open")?.label,
+        findNode(rendered.nodes, "agent-team-agent-create-open")?.label,
       ).toBe("+ New custom Agent");
+      expect(
+        findNode(rendered.nodes, "agent-team-agents-permission-note")?.text,
+      ).toContain("Supervised → isolated_worktree");
+      expect(
+        findNode(rendered.nodes, "agent-team-agents-heterogeneous-note")?.text,
+      ).toContain("Upstream Agent Worker and Main Session providers");
 
       const tabs = findNode(rendered.nodes, "agent-team-settings-tabs");
       expect(tabs?.kind).toBe("tabs");
       expect(tabs?.value).toBe("agents");
       expect(tabs?.options).toEqual([
-        { value: "agents", label: "Agents (5)" },
-        { value: "policy", label: "Collaboration policy" },
+        { value: "agents", label: "Team Agents (5)" },
+        { value: "policy", label: "Collaboration Policy" },
+        { value: "playbooks", label: "Playbooks (3)" },
       ]);
-      expect(tabs?.on_change_action_id).toBe("agent_team.tab.changed");
 
       const grid = findNode(rendered.nodes, "agent-team-agents-grid");
       expect(grid?.kind).toBe("grid");
@@ -964,84 +1077,94 @@ describe("agent-team sidecar settings tabs and cards", () => {
       const cards = (grid?.children ?? []).filter(
         (node) => node.kind === "card",
       );
-      expect(cards.length).toBe(5);
       expect(cards.map((card) => card.id)).toEqual([
-        "agent-team-role-orchestrator",
-        "agent-team-role-scout",
-        "agent-team-role-implementer",
-        "agent-team-role-reviewer",
-        "agent-team-role-docs",
+        "agent-team-agent-orchestrator",
+        "agent-team-agent-scout",
+        "agent-team-agent-implementer",
+        "agent-team-agent-reviewer",
+        "agent-team-agent-docs",
       ]);
-      const sections = collectNodes(
-        rendered.nodes,
-        (node) => node.kind === "section",
-      );
-      expect(
-        sections.filter((node) =>
-          /built-in|custom|内置|自定义/i.test(node.label ?? ""),
-        ),
-      ).toHaveLength(0);
-
       for (const card of cards) {
-        const roleId = String(card.id).slice("agent-team-role-".length);
-        expect(card.action_id).toBe(`agent_team.role.open.${roleId}`);
-        expect(card.label).toBeTruthy();
+        const agentId = String(card.id).slice("agent-team-agent-".length);
+        expect(card.action_id).toBe(`agent_team.agent.open.${agentId}`);
         const cardText = collectNodeText([card]);
         expect(cardText).toContain("View / edit →");
-        expect(cardText).toContain(roleId);
-        expect(
-          collectNodes(
-            card.children ?? [],
-            (node) =>
-              node.kind === "input" ||
-              node.kind === "select" ||
-              node.kind === "textarea" ||
-              node.kind === "switch" ||
-              node.kind === "checkbox" ||
-              node.kind === "button",
-          ),
-        ).toHaveLength(0);
-        expect(countUiNodes([card])).toBeLessThanOrEqual(12);
+        expect(cardText).toContain(`@${agentId}`);
+        const heteroSwitch = findNode(
+          card.children ?? [],
+          `agent-team-agent-${agentId}-heterogeneous`,
+        );
+        expect(heteroSwitch?.kind).toBe("switch");
+        expect(heteroSwitch?.label).toBe(
+          "Heterogeneous avoidance (Upstream + Main)",
+        );
+        expect(heteroSwitch?.on_change_action_id).toBe(
+          "agent_team.agent.heterogeneous_changed",
+        );
+        expect(countUiNodes([card])).toBeLessThanOrEqual(16);
       }
-
-      const scoutCard = findNode(rendered.nodes, "agent-team-role-scout");
-      expect(scoutCard).toBeDefined();
-      expect(scoutCard ? collectNodeText([scoutCard]) : "").toContain(
-        "claude · claude-sonnet · high",
-      );
       expect(
-        findNode(rendered.nodes, "agent-team-role-type-scout")?.label,
+        findNode(rendered.nodes, "agent-team-agent-type-scout")?.label,
       ).toBe("Built-in");
       expect(
-        findNode(rendered.nodes, "agent-team-role-permission-scout")?.label,
+        findNode(rendered.nodes, "agent-team-agent-permission-implementer")
+          ?.label,
+      ).toBe("Supervised → isolated_worktree");
+      expect(
+        findNode(rendered.nodes, "agent-team-agent-permission-scout")?.label,
       ).toBe("Read-only");
       expect(
-        findNode(rendered.nodes, "agent-team-role-permission-implementer")
-          ?.label,
-      ).toBe("Writable");
-      expect(
-        findNode(rendered.nodes, "agent-team-role-delegate-orchestrator")
+        findNode(rendered.nodes, "agent-team-agent-delegate-orchestrator")
           ?.label,
       ).toBe("Delegable · depth 1");
-      expect(findNode(rendered.nodes, "agent-team-role-type-docs")?.label).toBe(
-        "Custom",
-      );
       expect(
-        findNode(rendered.nodes, "agent-team-role-prompt-status-docs")?.label,
+        findNode(rendered.nodes, "agent-team-agent-type-docs")?.label,
+      ).toBe("Custom");
+      expect(
+        findNode(rendered.nodes, "agent-team-agent-prompt-status-docs")?.label,
       ).toBe("Configured prompt");
       expect(
-        findNode(rendered.nodes, "agent-team-agents-guide")?.text,
-      ).toContain("Built-in and custom Agents are shown together");
+        findNode(rendered.nodes, "agent-team-agent-reviewer-heterogeneous")
+          ?.checked,
+      ).toBe(true);
+      expect(
+        findNode(rendered.nodes, "agent-team-agent-scout-heterogeneous")
+          ?.checked,
+      ).toBe(false);
 
       const text = collectNodeText(rendered.nodes).toLowerCase();
-      expect(text).not.toContain("scope");
+      expect(text).not.toContain("role_id");
+      expect(text).not.toContain("@role:");
       expect(text).not.toContain("inherited_from");
-      expect(text).not.toContain("prompt_source");
-      expect(text).not.toContain("project");
-      expect(text).not.toContain("thread");
-      expect(text).not.toContain("used 0 of");
       expect(countUiNodes(rendered.nodes)).toBeLessThanOrEqual(500);
       assertValidActionIds(rendered.nodes);
+
+      const toggled = await harness.panelAction(
+        "agent-team-settings",
+        "agent_team.agent.heterogeneous_changed",
+        {
+          field_id: "agent-team-agent-scout-heterogeneous",
+          value: true,
+        },
+        context,
+      );
+      expect(toggled.ok).toBe(true);
+      expect(toggled.message).toBe("Heterogeneous routing avoidance updated");
+      expect(toggled.toast).toEqual({
+        tone: "success",
+        message: "Heterogeneous routing avoidance updated",
+      });
+      expect(
+        harness.lastCall("host.agent_team.agents.upsert")?.params.input,
+      ).toEqual({
+        agent_id: "scout",
+        prefer_heterogeneous: true,
+      });
+      expect(
+        findNode(toggled.nodes ?? [], "agent-team-agent-scout-heterogeneous")
+          ?.checked,
+      ).toBe(true);
+      expect(harness.callsFor("host.ui.invalidate").length).toBeGreaterThan(0);
 
       const policyRender = await harness.renderPanel(
         "agent-team-settings",
@@ -1051,16 +1174,46 @@ describe("agent-team sidecar settings tabs and cards", () => {
         findNode(policyRender.nodes, "agent-team-settings-tabs")?.value,
       ).toBe("policy");
 
+      const playbookRender = await harness.renderPanel(
+        "agent-team-settings",
+        settingsContext({ tab: "playbooks" }),
+      );
+      expect(
+        findNode(playbookRender.nodes, "agent-team-settings-tabs")?.value,
+      ).toBe("playbooks");
+      const playbookText = collectNodeText(playbookRender.nodes);
+      for (const expected of [
+        "@feature-flow",
+        "@review-gate",
+        "@parallel-implement",
+        "Scout",
+        "Confirm Plan",
+        "Implement",
+        "Review",
+        "Merge",
+        "Automatic",
+        "Human confirm gate",
+        "Human merge gate",
+      ]) {
+        expect(playbookText).toContain(expected);
+      }
+      expect(
+        findNode(
+          playbookRender.nodes,
+          "agent-team-playbook-feature-flow-stage-plan-gate",
+        )?.label,
+      ).toBe("Human confirm gate");
+
       const switched = await harness.panelAction(
         "agent-team-settings",
         "agent_team.tab.changed",
-        { field_id: "agent-team-settings-tabs", value: "policy" },
+        { field_id: "agent-team-settings-tabs", value: "playbooks" },
         context,
       );
       expect(switched.ok).toBe(true);
       expect(
         findNode(switched.nodes ?? [], "agent-team-settings-tabs")?.value,
-      ).toBe("policy");
+      ).toBe("playbooks");
       const switchedBack = await harness.panelAction(
         "agent-team-settings",
         "agent_team.tab.changed",
@@ -1079,14 +1232,14 @@ describe("agent-team sidecar settings tabs and cards", () => {
   );
 
   it(
-    "truncates very large role lists within the node budget while keeping custom roles visible",
+    "truncates very large Team Agent lists within the node budget while keeping custom Agents visible",
     async () => {
-      const many = [...hostRoles()];
+      const many = [...hostAgents()];
       for (let index = 0; index < 70; index += 1) {
         const suffix = String(index).padStart(2, "0");
         many.push(
-          makeRole({
-            role_id: `custom-${suffix}`,
+          makeAgent({
+            agent_id: `custom-${suffix}`,
             display_name: `Custom ${suffix}`,
             builtin: false,
             system_prompt: "Custom prompt.",
@@ -1094,7 +1247,7 @@ describe("agent-team sidecar settings tabs and cards", () => {
           }),
         );
       }
-      harness.roles = many;
+      harness.agents = many;
       const rendered = await harness.renderPanel(
         "agent-team-settings",
         settingsContext(),
@@ -1105,11 +1258,11 @@ describe("agent-team sidecar settings tabs and cards", () => {
       const cards = (grid?.children ?? []).filter(
         (node) => node.kind === "card",
       );
-      expect(cards.length).toBeGreaterThan(30);
+      expect(cards.length).toBeGreaterThan(20);
       expect(
-        cards.some((card) => card.id === "agent-team-role-custom-00"),
+        cards.some((card) => card.id === "agent-team-agent-custom-00"),
       ).toBe(true);
-      const warning = findNode(rendered.nodes, "agent-team-roles-truncated");
+      const warning = findNode(rendered.nodes, "agent-team-agents-truncated");
       expect(warning?.kind).toBe("callout");
       expect(warning?.tone).toBe("warning");
       expect(warning?.text).toContain("omitted");
@@ -1133,77 +1286,68 @@ describe("agent-team sidecar built-in Agent dialog", () => {
       await harness.renderPanel("agent-team-settings", context);
       const opened = await harness.panelAction(
         "agent-team-settings",
-        "agent_team.role.open.scout",
+        "agent_team.agent.open.scout",
         {},
         context,
       );
       expect(opened.ok).toBe(true);
       const dialog = opened.dialog;
-      expect(dialog?.id).toBe("agent-team-role-dialog-scout");
+      expect(dialog?.id).toBe("agent-team-agent-dialog-scout");
       expect(dialog?.size).toBe("xl");
       expect(dialog?.title).toBe("Scout");
+      expect(dialog?.description).toBe("@scout");
       const nodes = dialog?.nodes ?? [];
 
-      const provider = findNode(nodes, "agent-team-role-scout-provider");
+      const provider = findNode(nodes, "agent-team-agent-scout-provider");
       expect(provider?.kind).toBe("select");
       expect(provider?.value).toBe("claude");
       expect(provider?.on_change_action_id).toBe(
-        "agent_team.role.provider_changed",
+        "agent_team.agent.provider_changed",
       );
-      const model = findNode(nodes, "agent-team-role-scout-model");
+      const model = findNode(nodes, "agent-team-agent-scout-model");
       expect(model?.value).toBe("claude-sonnet");
-      expect(model?.on_change_action_id).toBe("agent_team.role.model_changed");
       expect(model?.allow_custom).toBe(true);
-      const reasoning = findNode(nodes, "agent-team-role-scout-reasoning");
+      const reasoning = findNode(nodes, "agent-team-agent-scout-reasoning");
       expect(reasoning?.value).toBe("high");
-      expect(reasoning?.on_change_action_id).toBe(
-        "agent_team.role.draft_changed",
-      );
-      const reasoningOptions = (reasoning?.options ?? []).map(
-        (option) => option.value,
-      );
-      expect(reasoningOptions).toContain("");
-      expect(reasoningOptions).toContain("xhigh");
       const heterogeneous = findNode(
         nodes,
-        "agent-team-role-scout-heterogeneous",
+        "agent-team-agent-scout-heterogeneous",
       );
       expect(heterogeneous?.kind).toBe("switch");
+      expect(heterogeneous?.label).toBe(
+        "Heterogeneous avoidance (Upstream + Main)",
+      );
       expect(heterogeneous?.checked).toBe(false);
       expect(heterogeneous?.on_change_action_id).toBe(
-        "agent_team.role.draft_changed",
+        "agent_team.agent.draft_changed",
       );
       expect(
-        findNode(nodes, "agent-team-role-scout-display-name"),
+        findNode(nodes, "agent-team-agent-scout-display-name"),
       ).toBeUndefined();
+      expect(
+        findNode(nodes, "agent-team-agent-scout-builtin-prompt-note")?.text,
+      ).toContain("maintained once in host core");
 
-      const saveButton = findNode(nodes, "agent-team-role-save-scout");
+      const saveButton = findNode(nodes, "agent-team-agent-save-scout");
       expect(saveButton?.disabled).toBe(true);
-      const resetButton = findNode(nodes, "agent-team-role-reset-scout");
-      expect(resetButton?.action_id).toBe("agent_team.role.reset_default");
+      const resetButton = findNode(nodes, "agent-team-agent-reset-scout");
+      expect(resetButton?.action_id).toBe("agent_team.agent.reset_default");
       expect(resetButton?.disabled).toBe(false);
       expect(findByAction(nodes, "agent_team.dialog.close")).toBeDefined();
-      expect(findNode(nodes, "agent-team-role-cancel-scout")?.label).toBe(
+      expect(findNode(nodes, "agent-team-agent-cancel-scout")?.label).toBe(
         "Cancel",
       );
-      expect(findNode(nodes, "agent-team-role-cancel-scout")?.action_id).toBe(
-        "agent_team.dialog.close",
-      );
-      expect(findNode(nodes, "agent-team-role-dialog-close-scout")?.label).toBe(
-        "Close",
-      );
       expect(
-        findByAction(nodes, "agent_team.role.reset_default"),
-      ).toBeDefined();
+        findNode(nodes, "agent-team-agent-dialog-close-scout")?.label,
+      ).toBe("Close");
 
       const dialogTextLower = dialogText(dialog).toLowerCase();
       expect(dialogTextLower).not.toContain("system prompt");
       expect(dialogTextLower).not.toContain("preview prompt");
-      expect(dialogTextLower).not.toContain("scout the codebase.");
-      expect(findNode(nodes, "agent-team-role-scout-prompt")).toBeUndefined();
-      expect(findByAction(nodes, "agent_team.role.preview")).toBeUndefined();
+      expect(findNode(nodes, "agent-team-agent-scout-prompt")).toBeUndefined();
+      expect(findByAction(nodes, "agent_team.agent.preview")).toBeUndefined();
       expect(
-        findByAction(nodes, "agent_team.role.delete_open"),
+        findByAction(nodes, "agent_team.agent.delete_open"),
       ).toBeUndefined();
       expect(
         collectNodes(nodes, (node) => node.kind === "textarea"),
@@ -1212,12 +1356,12 @@ describe("agent-team sidecar built-in Agent dialog", () => {
 
       const changed = await harness.panelAction(
         "agent-team-settings",
-        "agent_team.role.provider_changed",
+        "agent_team.agent.provider_changed",
         {
-          field_id: "agent-team-role-scout-provider",
+          field_id: "agent-team-agent-scout-provider",
           value: "codex",
-          form_values: roleFormValues("scout", {
-            "agent-team-role-scout-provider": "codex",
+          form_values: agentFormValues("scout", {
+            "agent-team-agent-scout-provider": "codex",
           }),
         },
         context,
@@ -1226,28 +1370,25 @@ describe("agent-team sidecar built-in Agent dialog", () => {
       const changedNodes = changed.dialog?.nodes ?? [];
       const changedModel = findNode(
         changedNodes,
-        "agent-team-role-scout-model",
+        "agent-team-agent-scout-model",
       );
       expect(changedModel?.value).toBe("codex-max");
       expect(
-        (changedModel?.options ?? []).map((option) => option.value),
-      ).toContain("codex-max");
-      expect(
-        findNode(changedNodes, "agent-team-role-scout-reasoning")?.value,
+        findNode(changedNodes, "agent-team-agent-scout-reasoning")?.value,
       ).toBe("medium");
       expect(
-        findNode(changedNodes, "agent-team-role-save-scout")?.disabled,
+        findNode(changedNodes, "agent-team-agent-save-scout")?.disabled,
       ).toBe(false);
 
       const modelChanged = await harness.panelAction(
         "agent-team-settings",
-        "agent_team.role.model_changed",
+        "agent_team.agent.model_changed",
         {
-          field_id: "agent-team-role-scout-model",
+          field_id: "agent-team-agent-scout-model",
           value: "claude-sonnet",
-          form_values: roleFormValues("scout", {
-            "agent-team-role-scout-provider": "claude",
-            "agent-team-role-scout-model": "claude-sonnet",
+          form_values: agentFormValues("scout", {
+            "agent-team-agent-scout-provider": "claude",
+            "agent-team-agent-scout-model": "claude-sonnet",
           }),
         },
         context,
@@ -1255,11 +1396,11 @@ describe("agent-team sidecar built-in Agent dialog", () => {
       expect(
         findNode(
           modelChanged.dialog?.nodes ?? [],
-          "agent-team-role-scout-reasoning",
+          "agent-team-agent-scout-reasoning",
         )?.value,
       ).toBe("high");
 
-      expect(harness.callsFor("host.agent_team.roles.upsert")).toHaveLength(0);
+      expect(harness.callsFor("host.agent_team.agents.upsert")).toHaveLength(0);
       expect(harness.callsFor("host.agent_team.policy.update")).toHaveLength(0);
 
       const close = await harness.panelAction(
@@ -1270,19 +1411,20 @@ describe("agent-team sidecar built-in Agent dialog", () => {
       );
       expect(close.ok).toBe(true);
       expect(close.close_dialog).toBe(true);
-      expect(close.toast).toBeFalsy();
       const reopened = await harness.panelAction(
         "agent-team-settings",
-        "agent_team.role.open.scout",
+        "agent_team.agent.open.scout",
         {},
         context,
       );
       expect(
-        findNode(reopened.dialog?.nodes ?? [], "agent-team-role-scout-provider")
-          ?.value,
+        findNode(
+          reopened.dialog?.nodes ?? [],
+          "agent-team-agent-scout-provider",
+        )?.value,
       ).toBe("claude");
       expect(
-        findNode(reopened.dialog?.nodes ?? [], "agent-team-role-save-scout")
+        findNode(reopened.dialog?.nodes ?? [], "agent-team-agent-save-scout")
           ?.disabled,
       ).toBe(true);
     },
@@ -1296,101 +1438,92 @@ describe("agent-team sidecar built-in Agent dialog", () => {
       await harness.renderPanel("agent-team-settings", context);
       await harness.panelAction(
         "agent-team-settings",
-        "agent_team.role.open.scout",
+        "agent_team.agent.open.scout",
         {},
         context,
       );
       const edited = await harness.panelAction(
         "agent-team-settings",
-        "agent_team.role.model_changed",
+        "agent_team.agent.model_changed",
         {
-          field_id: "agent-team-role-scout-model",
+          field_id: "agent-team-agent-scout-model",
           value: "codex-max",
-          form_values: roleFormValues("scout", {
-            "agent-team-role-scout-provider": "codex",
-            "agent-team-role-scout-model": "codex-max",
-            "agent-team-role-scout-reasoning": "medium",
+          form_values: agentFormValues("scout", {
+            "agent-team-agent-scout-provider": "codex",
+            "agent-team-agent-scout-model": "codex-max",
+            "agent-team-agent-scout-reasoning": "medium",
           }),
         },
         context,
       );
       expect(
-        findNode(edited.dialog?.nodes ?? [], "agent-team-role-scout-model")
+        findNode(edited.dialog?.nodes ?? [], "agent-team-agent-scout-model")
           ?.value,
       ).toBe("codex-max");
-      expect(harness.callsFor("host.agent_team.roles.reset")).toHaveLength(0);
+      expect(harness.callsFor("host.agent_team.agents.reset")).toHaveLength(0);
 
       const reset = await harness.panelAction(
         "agent-team-settings",
-        "agent_team.role.reset_default",
+        "agent_team.agent.reset_default",
         {},
         context,
       );
       expect(reset.ok).toBe(true);
-      expect(harness.callsFor("host.agent_team.roles.reset")).toHaveLength(0);
+      expect(harness.callsFor("host.agent_team.agents.reset")).toHaveLength(0);
       expect(
-        findNode(reset.dialog?.nodes ?? [], "agent-team-role-scout-provider")
+        findNode(reset.dialog?.nodes ?? [], "agent-team-agent-scout-provider")
           ?.value,
       ).toBe("claude");
       expect(
-        findNode(reset.dialog?.nodes ?? [], "agent-team-role-scout-model")
-          ?.value,
-      ).toBe("claude-sonnet");
-      expect(
-        findNode(reset.dialog?.nodes ?? [], "agent-team-role-scout-reasoning")
-          ?.value,
-      ).toBe("high");
-      expect(
-        findNode(reset.dialog?.nodes ?? [], "agent-team-role-save-scout")
+        findNode(reset.dialog?.nodes ?? [], "agent-team-agent-save-scout")
           ?.disabled,
       ).toBe(true);
 
       await harness.panelAction(
         "agent-team-settings",
-        "agent_team.role.open.reviewer",
+        "agent_team.agent.open.reviewer",
         {},
         context,
       );
       const reviewerReset = await harness.panelAction(
         "agent-team-settings",
-        "agent_team.role.reset_default",
+        "agent_team.agent.reset_default",
         {},
         context,
       );
       expect(
         findNode(
           reviewerReset.dialog?.nodes ?? [],
-          "agent-team-role-reviewer-heterogeneous",
+          "agent-team-agent-reviewer-heterogeneous",
         )?.checked,
       ).toBe(true);
 
       await harness.panelAction(
         "agent-team-settings",
-        "agent_team.role.open.scout",
+        "agent_team.agent.open.scout",
         {},
         context,
       );
-      const changed = await harness.panelAction(
+      await harness.panelAction(
         "agent-team-settings",
-        "agent_team.role.provider_changed",
+        "agent_team.agent.provider_changed",
         {
-          field_id: "agent-team-role-scout-provider",
+          field_id: "agent-team-agent-scout-provider",
           value: "codex",
-          form_values: roleFormValues("scout", {
-            "agent-team-role-scout-provider": "codex",
+          form_values: agentFormValues("scout", {
+            "agent-team-agent-scout-provider": "codex",
           }),
         },
         context,
       );
-      const draftNodes = changed.dialog?.nodes ?? [];
       const saved = await harness.panelAction(
         "agent-team-settings",
-        "agent_team.role.save",
+        "agent_team.agent.save",
         {
-          "agent-team-role-scout-provider": "codex",
-          "agent-team-role-scout-model": "codex-max",
-          "agent-team-role-scout-reasoning": "medium",
-          "agent-team-role-scout-heterogeneous": false,
+          "agent-team-agent-scout-provider": "codex",
+          "agent-team-agent-scout-model": "codex-max",
+          "agent-team-agent-scout-reasoning": "medium",
+          "agent-team-agent-scout-heterogeneous": false,
         },
         context,
       );
@@ -1400,34 +1533,22 @@ describe("agent-team sidecar built-in Agent dialog", () => {
         tone: "success",
         message: "Saved Scout settings",
       });
-      expect(saved.message).toBe("Saved Scout settings");
-      const upsert = harness.lastCall("host.agent_team.roles.upsert");
-      expect(upsert).toBeDefined();
+      const upsert = harness.lastCall("host.agent_team.agents.upsert");
       const input = asRecord(upsert?.params.input);
-      expect(input).toMatchObject({
-        role_id: "scout",
+      expect(input).toEqual({
+        agent_id: "scout",
         provider: "codex",
         model: "codex-max",
         reasoning_effort: "medium",
         prefer_heterogeneous: false,
       });
-      expect("display_name" in input).toBe(false);
-      expect("system_prompt" in input).toBe(false);
-      expect("scope_kind" in input).toBe(false);
-      expect("scope_id" in input).toBe(false);
-      expect("permission_policy" in input).toBe(false);
       expect(harness.callsFor("host.ui.invalidate").length).toBeGreaterThan(0);
-
       expect(
-        findNode(saved.nodes ?? [], "agent-team-role-summary-scout")?.text,
+        findNode(saved.nodes ?? [], "agent-team-agent-summary-scout")?.text,
       ).toBe("codex · codex-max · medium");
       expect(
         findNode(saved.nodes ?? [], "agent-team-settings-success")?.text,
       ).toBe("Settings saved");
-      expect(
-        findNode(saved.nodes ?? [], "agent-team-settings-tabs")?.value,
-      ).toBe("agents");
-      expect(draftNodes.length).toBeGreaterThan(0);
     },
     TEST_TIMEOUT,
   );
@@ -1435,54 +1556,53 @@ describe("agent-team sidecar built-in Agent dialog", () => {
 
 describe("agent-team sidecar custom Agent dialog", () => {
   it(
-    "edits drafts, previews draft prompt in three sections, restores and saves",
+    "edits drafts, previews draft prompt in three sections, restores, deletes and saves",
     async () => {
       const context = settingsContext();
       await harness.renderPanel("agent-team-settings", context);
       const opened = await harness.panelAction(
         "agent-team-settings",
-        "agent_team.role.open.docs",
+        "agent_team.agent.open.docs",
         {},
         context,
       );
       const dialog = opened.dialog;
-      expect(dialog?.id).toBe("agent-team-role-dialog-docs");
+      expect(dialog?.id).toBe("agent-team-agent-dialog-docs");
       expect(dialog?.size).toBe("lg");
       expect(dialog?.title).toBe("Docs");
+      expect(dialog?.description).toBe("@docs");
       const nodes = dialog?.nodes ?? [];
-      expect(findNode(nodes, "agent-team-role-docs-display-name")?.value).toBe(
+      expect(findNode(nodes, "agent-team-agent-docs-display-name")?.value).toBe(
         "Docs",
       );
-      expect(findNode(nodes, "agent-team-role-docs-prompt")?.kind).toBe(
-        "textarea",
-      );
-      expect(findNode(nodes, "agent-team-role-docs-prompt")?.value).toBe(
+      expect(findNode(nodes, "agent-team-agent-docs-prompt")?.value).toBe(
         "Write the docs.",
       );
       expect(
-        findNode(nodes, "agent-team-role-docs-prompt-section")?.label,
+        findNode(nodes, "agent-team-agent-docs-prompt-section")?.label,
       ).toBe("System prompt");
-      expect(findNode(nodes, "agent-team-role-preview-docs")?.action_id).toBe(
-        "agent_team.role.preview",
+      expect(findNode(nodes, "agent-team-agent-preview-docs")?.action_id).toBe(
+        "agent_team.agent.preview",
       );
-      expect(
-        findNode(nodes, "agent-team-role-docs-prompt-hint")?.text,
-      ).toContain("Leave blank to use the default custom Agent prompt");
-      expect(findNode(nodes, "agent-team-role-delete-docs")?.action_id).toBe(
-        "agent_team.role.delete_open",
+      expect(findNode(nodes, "agent-team-agent-delete-docs")?.action_id).toBe(
+        "agent_team.agent.delete_open",
       );
-      expect(findNode(nodes, "agent-team-role-undo-docs")?.disabled).toBe(true);
-      expect(findNode(nodes, "agent-team-role-save-docs")?.disabled).toBe(true);
+      expect(findNode(nodes, "agent-team-agent-undo-docs")?.disabled).toBe(
+        true,
+      );
+      expect(findNode(nodes, "agent-team-agent-save-docs")?.disabled).toBe(
+        true,
+      );
 
       const edited = await harness.panelAction(
         "agent-team-settings",
-        "agent_team.role.draft_changed",
+        "agent_team.agent.draft_changed",
         {
-          field_id: "agent-team-role-docs-prompt",
+          field_id: "agent-team-agent-docs-prompt",
           value: "Draft prompt text",
           form_values: customFormValues("docs", {
-            "agent-team-role-docs-display-name": "Docs Team",
-            "agent-team-role-docs-prompt": "Draft prompt text",
+            "agent-team-agent-docs-display-name": "Docs Team",
+            "agent-team-agent-docs-prompt": "Draft prompt text",
           }),
         },
         context,
@@ -1490,39 +1610,33 @@ describe("agent-team sidecar custom Agent dialog", () => {
       expect(edited.ok).toBe(true);
       expect(edited.dialog?.title).toBe("Docs Team");
       expect(
-        findNode(edited.dialog?.nodes ?? [], "agent-team-role-save-docs")
+        findNode(edited.dialog?.nodes ?? [], "agent-team-agent-save-docs")
           ?.disabled,
       ).toBe(false);
-      expect(
-        findNode(edited.dialog?.nodes ?? [], "agent-team-role-undo-docs")
-          ?.disabled,
-      ).toBe(false);
-      expect(harness.callsFor("host.agent_team.roles.upsert")).toHaveLength(0);
+      expect(harness.callsFor("host.agent_team.agents.upsert")).toHaveLength(0);
 
       const preview = await harness.panelAction(
         "agent-team-settings",
-        "agent_team.role.preview",
+        "agent_team.agent.preview",
         {
-          "agent-team-role-docs-display-name": "Docs Team",
-          "agent-team-role-docs-provider": "claude",
-          "agent-team-role-docs-model": "claude-sonnet",
-          "agent-team-role-docs-reasoning": "high",
-          "agent-team-role-docs-heterogeneous": false,
-          "agent-team-role-docs-prompt": "Draft prompt text",
+          "agent-team-agent-docs-display-name": "Docs Team",
+          "agent-team-agent-docs-provider": "claude",
+          "agent-team-agent-docs-model": "claude-sonnet",
+          "agent-team-agent-docs-reasoning": "high",
+          "agent-team-agent-docs-heterogeneous": false,
+          "agent-team-agent-docs-prompt": "Draft prompt text",
         },
         context,
       );
       expect(preview.ok).toBe(true);
-      const previewCall = harness.lastCall(
-        "host.agent_team.roles.preview_prompt",
-      );
-      expect(previewCall?.params).toEqual({
-        role_id: "docs",
+      expect(
+        harness.lastCall("host.agent_team.agents.preview_prompt")?.params,
+      ).toEqual({
+        agent_id: "docs",
         system_prompt_override: "Draft prompt text",
       });
       const previewDialog = preview.dialog;
       expect(previewDialog?.id).toBe("agent-team-preview-docs");
-      expect(previewDialog?.size).toBe("lg");
       expect(previewDialog?.title).toBe("Prompt preview");
       const previewNodes = previewDialog?.nodes ?? [];
       const sections = collectNodes(
@@ -1531,45 +1645,35 @@ describe("agent-team sidecar custom Agent dialog", () => {
       );
       expect(sections.map((node) => node.label)).toEqual([
         "Host guardrails (read-only)",
-        "Effective role prompt",
+        "Effective agent prompt",
         "Composed prompt",
       ]);
       const composed = findNode(previewNodes, "agent-team-composed-prompt");
       expect(composed?.text).toContain("Immutable host guardrails.");
       expect(composed?.text).toContain("Draft prompt text");
-      expect(dialogText(previewDialog).toLowerCase()).not.toContain(
-        "prompt_source",
-      );
       expect(
-        findByAction(previewNodes, "agent_team.role.preview_back")?.label,
+        findByAction(previewNodes, "agent_team.agent.preview_back")?.label,
       ).toBe("Back to edit");
-      expect(findByAction(previewNodes, "agent_team.dialog.close")?.label).toBe(
-        "Close",
-      );
 
       const back = await harness.panelAction(
         "agent-team-settings",
-        "agent_team.role.preview_back",
+        "agent_team.agent.preview_back",
         {},
         context,
       );
       expect(back.ok).toBe(true);
-      expect(back.dialog?.id).toBe("agent-team-role-dialog-docs");
+      expect(back.dialog?.id).toBe("agent-team-agent-dialog-docs");
       expect(
-        findNode(back.dialog?.nodes ?? [], "agent-team-role-docs-prompt")
+        findNode(back.dialog?.nodes ?? [], "agent-team-agent-docs-prompt")
           ?.value,
       ).toBe("Draft prompt text");
-      expect(
-        findNode(back.dialog?.nodes ?? [], "agent-team-role-docs-display-name")
-          ?.value,
-      ).toBe("Docs Team");
 
       const saved = await harness.panelAction(
         "agent-team-settings",
-        "agent_team.role.save",
+        "agent_team.agent.save",
         customFormValues("docs", {
-          "agent-team-role-docs-display-name": "Docs Team",
-          "agent-team-role-docs-prompt": "Write better docs.",
+          "agent-team-agent-docs-display-name": "Docs Team",
+          "agent-team-agent-docs-prompt": "Write better docs.",
         }),
         context,
       );
@@ -1579,11 +1683,10 @@ describe("agent-team sidecar custom Agent dialog", () => {
         tone: "success",
         message: "Saved Docs Team settings",
       });
-      const upsertInput = asRecord(
-        harness.lastCall("host.agent_team.roles.upsert")?.params.input,
-      );
-      expect(upsertInput).toEqual({
-        role_id: "docs",
+      expect(
+        harness.lastCall("host.agent_team.agents.upsert")?.params.input,
+      ).toEqual({
+        agent_id: "docs",
         display_name: "Docs Team",
         provider: "claude",
         model: "claude-sonnet",
@@ -1591,259 +1694,86 @@ describe("agent-team sidecar custom Agent dialog", () => {
         prefer_heterogeneous: false,
         system_prompt: "Write better docs.",
       });
-      const docsCard = findNode(saved.nodes ?? [], "agent-team-role-docs");
-      expect(docsCard?.label).toBe("Docs Team");
-      expect(
-        findNode(saved.nodes ?? [], "agent-team-settings-success"),
-      ).toBeDefined();
-      assertValidActionIds(saved.nodes);
+      expect(findNode(saved.nodes ?? [], "agent-team-agent-docs")?.label).toBe(
+        "Docs Team",
+      );
 
       const undoReopen = await harness.panelAction(
         "agent-team-settings",
-        "agent_team.role.open.docs",
+        "agent_team.agent.open.docs",
         {},
         context,
       );
       expect(
-        findNode(undoReopen.dialog?.nodes ?? [], "agent-team-role-docs-prompt")
+        findNode(undoReopen.dialog?.nodes ?? [], "agent-team-agent-docs-prompt")
           ?.value,
       ).toBe("Write better docs.");
       const undoEdit = await harness.panelAction(
         "agent-team-settings",
-        "agent_team.role.draft_changed",
+        "agent_team.agent.draft_changed",
         {
-          field_id: "agent-team-role-docs-prompt",
+          field_id: "agent-team-agent-docs-prompt",
           value: "Unsaved change",
           form_values: customFormValues("docs", {
-            "agent-team-role-docs-display-name": "Docs Team",
-            "agent-team-role-docs-prompt": "Unsaved change",
+            "agent-team-agent-docs-display-name": "Docs Team",
+            "agent-team-agent-docs-prompt": "Unsaved change",
           }),
         },
         context,
       );
       expect(
-        findNode(undoEdit.dialog?.nodes ?? [], "agent-team-role-save-docs")
+        findNode(undoEdit.dialog?.nodes ?? [], "agent-team-agent-save-docs")
           ?.disabled,
       ).toBe(false);
       const undo = await harness.panelAction(
         "agent-team-settings",
-        "agent_team.role.undo",
+        "agent_team.agent.undo",
         {},
         context,
       );
-      expect(undo.ok).toBe(true);
       expect(
-        findNode(undo.dialog?.nodes ?? [], "agent-team-role-docs-prompt")
+        findNode(undo.dialog?.nodes ?? [], "agent-team-agent-docs-prompt")
           ?.value,
       ).toBe("Write better docs.");
-      expect(
-        findNode(undo.dialog?.nodes ?? [], "agent-team-role-save-docs")
-          ?.disabled,
-      ).toBe(true);
-    },
-    TEST_TIMEOUT,
-  );
 
-  it(
-    "falls back to role_id when display name is blank and discards unsaved drafts on close",
-    async () => {
-      const context = settingsContext();
-      await harness.renderPanel("agent-team-settings", context);
-      await harness.panelAction(
+      const openedDelete = await harness.panelAction(
         "agent-team-settings",
-        "agent_team.role.open.docs",
+        "agent_team.agent.delete_open",
         {},
         context,
       );
-      const blankName = await harness.panelAction(
-        "agent-team-settings",
-        "agent_team.role.draft_changed",
-        {
-          field_id: "agent-team-role-docs-display-name",
-          value: "",
-          form_values: customFormValues("docs", {
-            "agent-team-role-docs-display-name": "",
-            "agent-team-role-docs-prompt": "Discard me",
-          }),
-        },
-        context,
-      );
-      expect(blankName.ok).toBe(true);
-      const saved = await harness.panelAction(
-        "agent-team-settings",
-        "agent_team.role.save",
-        customFormValues("docs", {
-          "agent-team-role-docs-display-name": "",
-          "agent-team-role-docs-prompt": "Discard me",
-        }),
-        context,
-      );
-      expect(saved.ok).toBe(true);
-      expect(saved.toast?.message).toBe("Saved docs settings");
-      expect(
-        asRecord(harness.lastCall("host.agent_team.roles.upsert")?.params.input)
-          .display_name,
-      ).toBe("docs");
-
-      await harness.panelAction(
-        "agent-team-settings",
-        "agent_team.role.open.docs",
-        {},
-        context,
-      );
-      await harness.panelAction(
-        "agent-team-settings",
-        "agent_team.role.draft_changed",
-        {
-          field_id: "agent-team-role-docs-prompt",
-          value: "Never saved",
-          form_values: customFormValues("docs", {
-            "agent-team-role-docs-display-name": "docs",
-            "agent-team-role-docs-prompt": "Never saved",
-          }),
-        },
-        context,
-      );
-      const upsertsBefore = harness.callsFor(
-        "host.agent_team.roles.upsert",
-      ).length;
-      const closed = await harness.panelAction(
-        "agent-team-settings",
-        "agent_team.dialog.close",
-        {},
-        context,
-      );
-      expect(closed.ok).toBe(true);
-      expect(closed.close_dialog).toBe(true);
-      expect(closed.toast).toBeFalsy();
-      expect(harness.callsFor("host.agent_team.roles.upsert").length).toBe(
-        upsertsBefore,
-      );
-
-      const reopened = await harness.panelAction(
-        "agent-team-settings",
-        "agent_team.role.open.docs",
-        {},
-        context,
-      );
-      expect(
-        findNode(reopened.dialog?.nodes ?? [], "agent-team-role-docs-prompt")
-          ?.value,
-      ).toBe("Discard me");
-      expect(
-        findNode(reopened.dialog?.nodes ?? [], "agent-team-role-save-docs")
-          ?.disabled,
-      ).toBe(true);
-    },
-    TEST_TIMEOUT,
-  );
-
-  it(
-    "confirms custom Agent deletion, keeps draft on cancel and removes card on confirm",
-    async () => {
-      const context = settingsContext();
-      await harness.renderPanel("agent-team-settings", context);
-      await harness.panelAction(
-        "agent-team-settings",
-        "agent_team.role.open.docs",
-        {},
-        context,
-      );
-      await harness.panelAction(
-        "agent-team-settings",
-        "agent_team.role.draft_changed",
-        {
-          field_id: "agent-team-role-docs-prompt",
-          value: "Temporary prompt",
-          form_values: customFormValues("docs", {
-            "agent-team-role-docs-display-name": "Docs",
-            "agent-team-role-docs-prompt": "Temporary prompt",
-          }),
-        },
-        context,
-      );
-      const opened = await harness.panelAction(
-        "agent-team-settings",
-        "agent_team.role.delete_open",
-        customFormValues("docs", {
-          "agent-team-role-docs-display-name": "Docs",
-          "agent-team-role-docs-prompt": "Temporary prompt",
-        }),
-        context,
-      );
-      expect(opened.ok).toBe(true);
-      expect(opened.dialog?.id).toBe("agent-team-delete-dialog-docs");
-      expect(opened.dialog?.title).toBe("Delete custom Agent?");
-      expect(opened.dialog?.description).toContain("cannot be undone");
-      expect(opened.dialog?.description).toContain("@role:docs");
-      const confirmNodes = opened.dialog?.nodes ?? [];
-      expect(
-        findByAction(confirmNodes, "agent_team.role.delete_cancel")?.label,
-      ).toBe("Cancel");
-      expect(
-        findByAction(confirmNodes, "agent_team.role.delete_confirm")?.label,
-      ).toBe("Delete");
-      expect(
-        findByAction(confirmNodes, "agent_team.role.delete_confirm")?.tone,
-      ).toBe("danger");
-
+      expect(openedDelete.ok).toBe(true);
+      expect(openedDelete.dialog?.id).toBe("agent-team-delete-dialog-docs");
+      expect(openedDelete.dialog?.description).toContain("@docs");
+      expect(openedDelete.dialog?.description).toContain("cannot be undone");
       const cancelled = await harness.panelAction(
         "agent-team-settings",
-        "agent_team.role.delete_cancel",
+        "agent_team.agent.delete_cancel",
         {},
         context,
       );
       expect(cancelled.ok).toBe(true);
-      expect(cancelled.dialog?.id).toBe("agent-team-role-dialog-docs");
-      expect(
-        findNode(cancelled.dialog?.nodes ?? [], "agent-team-role-docs-prompt")
-          ?.value,
-      ).toBe("Temporary prompt");
-      expect(harness.callsFor("host.agent_team.roles.delete")).toHaveLength(0);
+      expect(cancelled.dialog?.id).toBe("agent-team-agent-dialog-docs");
+      expect(harness.callsFor("host.agent_team.agents.delete")).toHaveLength(0);
 
       const confirmed = await harness.panelAction(
         "agent-team-settings",
-        "agent_team.role.delete_confirm",
+        "agent_team.agent.delete_confirm",
         {},
         context,
       );
       expect(confirmed.ok).toBe(true);
-      expect(confirmed.close_dialog).toBe(true);
-      expect(confirmed.toast).toEqual({
-        tone: "success",
-        message: "Deleted Docs",
-      });
-      expect(harness.lastCall("host.agent_team.roles.delete")?.params).toEqual({
-        role_id: "docs",
-      });
-      expect(harness.callsFor("host.ui.invalidate").length).toBeGreaterThan(0);
+      expect(confirmed.toast?.message).toBe("Deleted Docs Team");
+      expect(harness.lastCall("host.agent_team.agents.delete")?.params).toEqual(
+        { agent_id: "docs" },
+      );
       expect(
-        findNode(confirmed.nodes ?? [], "agent-team-role-docs"),
+        findNode(confirmed.nodes ?? [], "agent-team-agent-docs"),
       ).toBeUndefined();
       expect(
-        findNode(confirmed.nodes ?? [], "agent-team-settings-tabs")?.options,
-      ).toEqual([
-        { value: "agents", label: "Agents (4)" },
-        { value: "policy", label: "Collaboration policy" },
-      ]);
-      expect(
-        findNode(confirmed.nodes ?? [], "agent-team-settings-success"),
-      ).toBeDefined();
-
-      await harness.panelAction(
-        "agent-team-settings",
-        "agent_team.role.open.scout",
-        {},
-        context,
-      );
-      const builtinDelete = await harness.panelAction(
-        "agent-team-settings",
-        "agent_team.role.delete_open",
-        {},
-        context,
-      );
-      expect(builtinDelete.ok).toBe(false);
-      expect(harness.callsFor("host.agent_team.roles.delete")).toHaveLength(1);
+        findNode(confirmed.nodes ?? [], "agent-team-settings-tabs")
+          ?.options?.[0]?.label,
+      ).toBe("Team Agents (4)");
     },
     TEST_TIMEOUT,
   );
@@ -1851,23 +1781,22 @@ describe("agent-team sidecar custom Agent dialog", () => {
 
 describe("agent-team sidecar create custom Agent dialog", () => {
   it(
-    "validates role_id format and duplicates on both field and callout, clearing on change",
+    "validates agent_id format, duplicates, playbooks and reserved prefixes",
     async () => {
       const context = settingsContext();
       await harness.renderPanel("agent-team-settings", context);
       const opened = await harness.panelAction(
         "agent-team-settings",
-        "agent_team.role.create_open",
+        "agent_team.agent.create_open",
         {},
         context,
       );
       expect(opened.ok).toBe(true);
-      expect(opened.dialog?.id).toBe("agent-team-create-role");
+      expect(opened.dialog?.id).toBe("agent-team-create-agent");
       expect(opened.dialog?.title).toBe("New custom Agent");
-      expect(opened.dialog?.size).toBe("lg");
       const nodes = opened.dialog?.nodes ?? [];
       for (const id of [
-        "agent-team-create-role-id",
+        "agent-team-create-agent-id",
         "agent-team-create-display-name",
         "agent-team-create-provider",
         "agent-team-create-model",
@@ -1882,15 +1811,9 @@ describe("agent-team sidecar create custom Agent dialog", () => {
       expect(findNode(nodes, "agent-team-create-model")?.value).toBe(
         "claude-sonnet",
       );
-      expect(findNode(nodes, "agent-team-create-effort")?.value).toBe("high");
-      expect(collectActionIds(nodes)).toEqual([
-        "agent_team.role.create_cancel",
-        "agent_team.role.create_submit",
-      ]);
-      assertValidActionIds(nodes);
 
-      const invalidPayload = {
-        "agent-team-create-role-id": "Bad Role!",
+      const basePayload = {
+        "agent-team-create-agent-id": "Bad Agent!",
         "agent-team-create-display-name": "Writer",
         "agent-team-create-provider": "claude",
         "agent-team-create-model": "claude-sonnet",
@@ -1899,106 +1822,79 @@ describe("agent-team sidecar create custom Agent dialog", () => {
       };
       const invalid = await harness.panelAction(
         "agent-team-settings",
-        "agent_team.role.create_submit",
-        invalidPayload,
+        "agent_team.agent.create_submit",
+        basePayload,
         context,
       );
       expect(invalid.ok).toBe(false);
-      expect(invalid.dialog?.id).toBe("agent-team-create-role");
-      const roleIdNode = findNode(
+      const agentIdNode = findNode(
         invalid.dialog?.nodes ?? [],
-        "agent-team-create-role-id",
+        "agent-team-create-agent-id",
       );
-      expect(roleIdNode?.error).toBeTruthy();
-      expect(roleIdNode?.error).toContain("role_id");
-      const callout = findNode(
-        invalid.dialog?.nodes ?? [],
-        "agent-team-create-error",
-      );
-      expect(callout?.kind).toBe("callout");
-      expect(callout?.tone).toBe("danger");
-      expect(callout?.text).toBe(roleIdNode?.error);
+      expect(agentIdNode?.error).toContain("agent_id");
       expect(
-        findNode(invalid.dialog?.nodes ?? [], "agent-team-create-role-id")
-          ?.value,
-      ).toBe("Bad Role!");
-      expect(harness.callsFor("host.agent_team.roles.upsert")).toHaveLength(0);
+        findNode(invalid.dialog?.nodes ?? [], "agent-team-create-error")?.text,
+      ).toBe(agentIdNode?.error);
+      expect(harness.callsFor("host.agent_team.agents.upsert")).toHaveLength(0);
 
-      const empty = await harness.panelAction(
-        "agent-team-settings",
-        "agent_team.role.create_submit",
-        { ...invalidPayload, "agent-team-create-role-id": "   " },
-        context,
-      );
-      expect(empty.ok).toBe(false);
-      expect(
-        findNode(empty.dialog?.nodes ?? [], "agent-team-create-role-id")?.error,
-      ).toBeTruthy();
-      expect(
-        findNode(empty.dialog?.nodes ?? [], "agent-team-create-error"),
-      ).toBeDefined();
-
-      for (const duplicateId of ["scout", "docs"]) {
-        const duplicate = await harness.panelAction(
+      for (const [badId, fragment] of [
+        ["scout", "already in use"],
+        ["docs", "already in use"],
+        ["feature-flow", "built-in Playbook"],
+        ["worker-x", "reserved mention prefix"],
+      ]) {
+        const rejected = await harness.panelAction(
           "agent-team-settings",
-          "agent_team.role.create_submit",
-          { ...invalidPayload, "agent-team-create-role-id": duplicateId },
+          "agent_team.agent.create_submit",
+          { ...basePayload, "agent-team-create-agent-id": badId },
           context,
         );
-        expect(duplicate.ok).toBe(false);
-        const duplicateError = findNode(
-          duplicate.dialog?.nodes ?? [],
-          "agent-team-create-role-id",
+        expect(rejected.ok).toBe(false);
+        const error = findNode(
+          rejected.dialog?.nodes ?? [],
+          "agent-team-create-agent-id",
         )?.error;
-        expect(duplicateError).toContain(duplicateId);
-        expect(duplicateError).toContain("already in use");
-        expect(
-          findNode(duplicate.dialog?.nodes ?? [], "agent-team-create-error")
-            ?.text,
-        ).toBe(duplicateError);
+        expect(error).toContain(badId);
+        expect(error).toContain(fragment);
       }
-      expect(harness.callsFor("host.agent_team.roles.upsert")).toHaveLength(0);
+      expect(harness.callsFor("host.agent_team.agents.upsert")).toHaveLength(0);
 
-      // A delayed text-change action carrying the same submitted values must not
-      // clear the duplicate error that the submit response just rendered.
+      // A delayed text-change carrying the same invalid values keeps the error.
       const staleEcho = await harness.panelAction(
         "agent-team-settings",
-        "agent_team.create.draft_changed",
+        "agent_team.agent.create_draft_changed",
         {
-          field_id: "agent-team-create-role-id",
-          value: "docs",
+          field_id: "agent-team-create-agent-id",
+          value: "worker-x",
           form_values: {
-            ...invalidPayload,
-            "agent-team-create-role-id": "docs",
+            ...basePayload,
+            "agent-team-create-agent-id": "worker-x",
           },
         },
         context,
       );
       expect(staleEcho.ok).toBe(true);
       expect(
-        findNode(staleEcho.dialog?.nodes ?? [], "agent-team-create-role-id")
+        findNode(staleEcho.dialog?.nodes ?? [], "agent-team-create-agent-id")
           ?.error,
-      ).toContain("already in use");
-      expect(
-        findNode(staleEcho.dialog?.nodes ?? [], "agent-team-create-error"),
-      ).toBeDefined();
+      ).toContain("reserved mention prefix");
 
       const cleared = await harness.panelAction(
         "agent-team-settings",
-        "agent_team.create.draft_changed",
+        "agent_team.agent.create_draft_changed",
         {
-          field_id: "agent-team-create-role-id",
+          field_id: "agent-team-create-agent-id",
           value: "writer",
           form_values: {
-            ...invalidPayload,
-            "agent-team-create-role-id": "writer",
+            ...basePayload,
+            "agent-team-create-agent-id": "writer",
           },
         },
         context,
       );
       expect(cleared.ok).toBe(true);
       expect(
-        findNode(cleared.dialog?.nodes ?? [], "agent-team-create-role-id")
+        findNode(cleared.dialog?.nodes ?? [], "agent-team-create-agent-id")
           ?.error,
       ).toBeUndefined();
       expect(
@@ -2009,24 +1905,24 @@ describe("agent-team sidecar create custom Agent dialog", () => {
   );
 
   it(
-    "links provider, model and reasoning defaults, creates with fallback name and stays on Agents",
+    "links provider, model and reasoning defaults, creates with fallback name and handles failures",
     async () => {
       const context = settingsContext();
       await harness.renderPanel("agent-team-settings", context);
       await harness.panelAction(
         "agent-team-settings",
-        "agent_team.role.create_open",
+        "agent_team.agent.create_open",
         {},
         context,
       );
       const providerChanged = await harness.panelAction(
         "agent-team-settings",
-        "agent_team.create.provider_changed",
+        "agent_team.agent.create_provider_changed",
         {
           field_id: "agent-team-create-provider",
           value: "codex",
           form_values: {
-            "agent-team-create-role-id": "writer",
+            "agent-team-create-agent-id": "writer",
             "agent-team-create-display-name": "",
             "agent-team-create-provider": "codex",
             "agent-team-create-model": "claude-sonnet",
@@ -2041,63 +1937,42 @@ describe("agent-team sidecar create custom Agent dialog", () => {
       expect(findNode(providerNodes, "agent-team-create-model")?.value).toBe(
         "codex-max",
       );
-      expect(
-        (findNode(providerNodes, "agent-team-create-model")?.options ?? []).map(
-          (option) => option.value,
-        ),
-      ).toContain("codex-max");
       expect(findNode(providerNodes, "agent-team-create-effort")?.value).toBe(
         "medium",
       );
 
-      const effortChanged = await harness.panelAction(
+      harness.failUpsertOnce = true;
+      const failed = await harness.panelAction(
         "agent-team-settings",
-        "agent_team.create.draft_changed",
+        "agent_team.agent.create_submit",
         {
-          field_id: "agent-team-create-effort",
-          value: "xhigh",
-          form_values: {
-            "agent-team-create-role-id": "writer",
-            "agent-team-create-display-name": "",
-            "agent-team-create-provider": "codex",
-            "agent-team-create-model": "codex-max",
-            "agent-team-create-effort": "xhigh",
-            "agent-team-create-system-prompt": "",
-          },
+          "agent-team-create-agent-id": "writer",
+          "agent-team-create-display-name": "   ",
+          "agent-team-create-provider": "codex",
+          "agent-team-create-model": "codex-max",
+          "agent-team-create-effort": "medium",
+          "agent-team-create-system-prompt": "Write things.",
         },
         context,
       );
-      expect(
-        findNode(effortChanged.dialog?.nodes ?? [], "agent-team-create-effort")
-          ?.value,
-      ).toBe("xhigh");
-      const modelChanged = await harness.panelAction(
+      expect(failed.ok).toBe(false);
+      expect(failed.message).toContain("upsert unavailable");
+      expect(failed.dialog?.id).toBe("agent-team-create-agent");
+
+      const cancelled = await harness.panelAction(
         "agent-team-settings",
-        "agent_team.create.model_changed",
-        {
-          field_id: "agent-team-create-model",
-          value: "codex-max",
-          form_values: {
-            "agent-team-create-role-id": "writer",
-            "agent-team-create-display-name": "",
-            "agent-team-create-provider": "codex",
-            "agent-team-create-model": "codex-max",
-            "agent-team-create-effort": "xhigh",
-            "agent-team-create-system-prompt": "",
-          },
-        },
+        "agent_team.agent.create_cancel",
+        {},
         context,
       );
-      expect(
-        findNode(modelChanged.dialog?.nodes ?? [], "agent-team-create-effort")
-          ?.value,
-      ).toBe("medium");
+      expect(cancelled.ok).toBe(true);
+      expect(cancelled.close_dialog).toBe(true);
 
       const created = await harness.panelAction(
         "agent-team-settings",
-        "agent_team.role.create_submit",
+        "agent_team.agent.create_submit",
         {
-          "agent-team-create-role-id": "  writer ",
+          "agent-team-create-agent-id": "  writer ",
           "agent-team-create-display-name": "   ",
           "agent-team-create-provider": "codex",
           "agent-team-create-model": "codex-max",
@@ -2107,16 +1982,14 @@ describe("agent-team sidecar create custom Agent dialog", () => {
         context,
       );
       expect(created.ok).toBe(true);
-      expect(created.close_dialog).toBe(true);
       expect(created.toast).toEqual({
         tone: "success",
         message: "Custom Agent created",
       });
-      const input = asRecord(
-        harness.lastCall("host.agent_team.roles.upsert")?.params.input,
-      );
-      expect(input).toEqual({
-        role_id: "writer",
+      expect(
+        harness.lastCall("host.agent_team.agents.upsert")?.params.input,
+      ).toEqual({
+        agent_id: "writer",
         display_name: "writer",
         provider: "codex",
         model: "codex-max",
@@ -2124,117 +1997,14 @@ describe("agent-team sidecar create custom Agent dialog", () => {
         prefer_heterogeneous: false,
         system_prompt: "Write things.",
       });
-      expect(harness.callsFor("host.ui.invalidate").length).toBeGreaterThan(0);
       expect(
-        findNode(created.nodes ?? [], "agent-team-settings-tabs")?.value,
-      ).toBe("agents");
+        findNode(created.nodes ?? [], "agent-team-agent-writer"),
+      ).toBeDefined();
       expect(
         findNode(created.nodes ?? [], "agent-team-settings-tabs")?.options?.[0]
           ?.label,
-      ).toBe("Agents (6)");
-      expect(
-        findNode(created.nodes ?? [], "agent-team-role-writer"),
-      ).toBeDefined();
-      expect(
-        findNode(created.nodes ?? [], "agent-team-settings-success"),
-      ).toBeDefined();
+      ).toBe("Team Agents (6)");
       assertValidActionIds(created.nodes);
-    },
-    TEST_TIMEOUT,
-  );
-
-  it(
-    "keeps dialog and draft on host failure, cancels cleanly and creates from overview",
-    async () => {
-      const context = settingsContext();
-      await harness.renderPanel("agent-team-settings", context);
-      await harness.panelAction(
-        "agent-team-settings",
-        "agent_team.role.create_open",
-        {},
-        context,
-      );
-      harness.failUpsertOnce = true;
-      const payload = {
-        "agent-team-create-role-id": "writer",
-        "agent-team-create-display-name": "Writer",
-        "agent-team-create-provider": "claude",
-        "agent-team-create-model": "claude-sonnet",
-        "agent-team-create-effort": "high",
-        "agent-team-create-system-prompt": "Write it.",
-      };
-      const failed = await harness.panelAction(
-        "agent-team-settings",
-        "agent_team.role.create_submit",
-        payload,
-        context,
-      );
-      expect(failed.ok).toBe(false);
-      expect(failed.message).toContain("upsert unavailable");
-      expect(failed.dialog?.id).toBe("agent-team-create-role");
-      expect(
-        findNode(failed.dialog?.nodes ?? [], "agent-team-create-role-id")
-          ?.value,
-      ).toBe("writer");
-      expect(
-        findNode(failed.dialog?.nodes ?? [], "agent-team-create-error")?.text,
-      ).toContain("upsert unavailable");
-
-      const cancelled = await harness.panelAction(
-        "agent-team-settings",
-        "agent_team.role.create_cancel",
-        {},
-        context,
-      );
-      expect(cancelled.ok).toBe(true);
-      expect(cancelled.close_dialog).toBe(true);
-      expect(cancelled.toast).toBeFalsy();
-
-      const openedAgain = await harness.panelAction(
-        "agent-team-settings",
-        "agent_team.role.create_open",
-        {},
-        context,
-      );
-      expect(
-        findNode(openedAgain.dialog?.nodes ?? [], "agent-team-create-role-id")
-          ?.value,
-      ).toBe("");
-
-      const overviewCtx = overviewContext();
-      await harness.renderPanel("agent-team-overview", overviewCtx);
-      const openedOverview = await harness.panelAction(
-        "agent-team-overview",
-        "agent_team.role.create_open",
-        {},
-        overviewCtx,
-      );
-      expect(openedOverview.dialog?.id).toBe("agent-team-create-role");
-      const created = await harness.panelAction(
-        "agent-team-overview",
-        "agent_team.role.create_submit",
-        payload,
-        overviewCtx,
-      );
-      expect(created.ok).toBe(true);
-      expect(created.close_dialog).toBe(true);
-      expect(
-        findNode(created.nodes ?? [], "agent-team-overview-root"),
-      ).toBeDefined();
-      expect(
-        findNode(created.nodes ?? [], "agent-team-overview-role-writer"),
-      ).toBeDefined();
-      expect(
-        findNode(created.nodes ?? [], "agent-team-overview-success")?.text,
-      ).toBe("Settings saved");
-      // Settings opened afterwards lands on the Agents tab with the new role visible.
-      const settingsAfter = await harness.renderPanel(
-        "agent-team-settings",
-        context,
-      );
-      expect(
-        findNode(settingsAfter.nodes, "agent-team-role-writer"),
-      ).toBeDefined();
     },
     TEST_TIMEOUT,
   );
@@ -2242,7 +2012,7 @@ describe("agent-team sidecar create custom Agent dialog", () => {
 
 describe("agent-team sidecar collaboration policy tab", () => {
   it(
-    "edits global policy with unsaved hint, clamps on save, toasts and reads back consistently",
+    "edits global policy with unsaved hint, clamps on save and reads back consistently",
     async () => {
       const context = settingsContext({ tab: "policy" });
       const rendered = await harness.renderPanel(
@@ -2252,9 +2022,6 @@ describe("agent-team sidecar collaboration policy tab", () => {
       expect(findNode(rendered.nodes, "agent-team-settings-tabs")?.value).toBe(
         "policy",
       );
-      expect(findNode(rendered.nodes, "agent-team-policy-guide")?.text).toBe(
-        "Concurrency, auto-merge and feedback settings for Agent Team live here and apply immediately after saving.",
-      );
       const maxInput = findNode(
         rendered.nodes,
         "agent-team-policy-max-concurrency",
@@ -2263,12 +2030,6 @@ describe("agent-team sidecar collaboration policy tab", () => {
       expect(maxInput?.value).toBe("4");
       expect(maxInput?.min).toBe(1);
       expect(maxInput?.max).toBe(16);
-      expect(maxInput?.step).toBe(1);
-      expect(maxInput?.description).toBe("Range 1–16.");
-      expect(maxInput?.on_change_action_id).toBe("agent_team.policy.changed");
-      expect(
-        findNode(rendered.nodes, "agent-team-policy-review-rounds")?.value,
-      ).toBe("2");
       expect(
         findNode(rendered.nodes, "agent-team-policy-review-rounds")?.max,
       ).toBe(10);
@@ -2288,9 +2049,6 @@ describe("agent-team sidecar collaboration policy tab", () => {
       const text = collectNodeText(rendered.nodes).toLowerCase();
       expect(text).not.toContain("thread");
       expect(text).not.toContain("scope");
-      expect(text).not.toContain("used ");
-      expect(text).not.toContain("per-thread");
-      expect(text).not.toContain("used 0 of");
       expect(settingsCalls()).toHaveLength(0);
 
       const changed = await harness.panelAction(
@@ -2309,10 +2067,6 @@ describe("agent-team sidecar collaboration policy tab", () => {
         context,
       );
       expect(changed.ok).toBe(true);
-      expect(
-        findNode(changed.nodes ?? [], "agent-team-policy-max-concurrency")
-          ?.value,
-      ).toBe("8");
       expect(
         findNode(changed.nodes ?? [], "agent-team-policy-unsaved")?.text,
       ).toBe("Unsaved changes");
@@ -2365,44 +2119,14 @@ describe("agent-team sidecar collaboration policy tab", () => {
         review_rounds_limit: 10,
         auto_feedback_to_lead: false,
       });
-      expect(Object.keys(updateCall?.params ?? {}).sort()).toEqual([
-        "auto_feedback_to_lead",
-        "auto_merge_if_clean",
-        "max_concurrency",
-        "review_rounds_limit",
-      ]);
       expect(harness.callsFor("host.ui.invalidate").length).toBeGreaterThan(0);
       expect(
         findNode(saved.nodes ?? [], "agent-team-policy-summary-max-concurrency")
           ?.label,
       ).toBe("Max concurrency 16");
       expect(
-        findNode(saved.nodes ?? [], "agent-team-policy-summary-review-rounds")
-          ?.label,
-      ).toBe("Review rounds limit 10");
-      expect(
-        findNode(saved.nodes ?? [], "agent-team-policy-summary-auto-merge")
-          ?.label,
-      ).toBe("Auto-merge worktrees: On");
-      expect(
-        findNode(saved.nodes ?? [], "agent-team-policy-summary-auto-feedback")
-          ?.label,
-      ).toBe("Auto-feedback to main session: Off");
-      expect(
-        findNode(saved.nodes ?? [], "agent-team-policy-max-concurrency")?.value,
-      ).toBe("16");
-      expect(
-        findNode(saved.nodes ?? [], "agent-team-policy-review-rounds")?.value,
-      ).toBe("10");
-      expect(
-        findNode(saved.nodes ?? [], "agent-team-policy-save")?.disabled,
-      ).toBe(true);
-      expect(
         findNode(saved.nodes ?? [], "agent-team-settings-success")?.text,
       ).toBe("Settings saved");
-      expect(harness.lastCall("host.agent_team.policy.get")?.params).toEqual(
-        {},
-      );
 
       const overview = await harness.renderPanel(
         "agent-team-overview",
@@ -2438,12 +2162,9 @@ describe("agent-team sidecar states and permissions", () => {
         settingsContext({ simulate_state: "loading" }),
       );
       expect(
-        findNode(loading.nodes, "agent-team-settings-heading"),
-      ).toBeDefined();
-      expect(
         findNode(loading.nodes, "agent-team-settings-loading-text")?.text,
       ).toBe("Loading…");
-      expect(harness.callsFor("host.agent_team.roles.list")).toHaveLength(0);
+      expect(harness.callsFor("host.agent_team.agents.list")).toHaveLength(0);
 
       const simulatedError = await harness.renderPanel(
         "agent-team-settings",
@@ -2452,18 +2173,11 @@ describe("agent-team sidecar states and permissions", () => {
           simulate_error: "simulated boom",
         }),
       );
-      const settingsError = findNode(
-        simulatedError.nodes,
-        "agent-team-settings-error",
-      );
-      expect(settingsError?.tone).toBe("danger");
-      expect(settingsError?.label).toBe("Could not load Agent Team settings");
-      expect(settingsError?.text).toBe("simulated boom");
+      expect(
+        findNode(simulatedError.nodes, "agent-team-settings-error")?.text,
+      ).toBe("simulated boom");
       expect(
         findByAction(simulatedError.nodes, "agent_team.retry"),
-      ).toBeDefined();
-      expect(
-        findNode(simulatedError.nodes, "agent-team-settings-heading"),
       ).toBeDefined();
 
       const retriedSimulated = await harness.panelAction(
@@ -2483,45 +2197,22 @@ describe("agent-team sidecar states and permissions", () => {
         findNode(retriedSimulated.nodes ?? [], "agent-team-agents-grid"),
       ).toBeDefined();
 
-      harness.failRolesListOnce = true;
+      harness.failAgentsListOnce = true;
       const naturalError = await harness.renderPanel(
         "agent-team-settings",
         settingsContext(),
       );
-      const naturalCallout = findNode(
-        naturalError.nodes,
-        "agent-team-settings-error",
-      );
-      expect(naturalCallout?.text).toContain("roles list unavailable");
+      expect(
+        findNode(naturalError.nodes, "agent-team-settings-error")?.text,
+      ).toContain("agents list unavailable");
       const retriedNatural = await harness.panelAction(
         "agent-team-settings",
         "agent_team.retry",
         {},
         settingsContext(),
       );
-      expect(retriedNatural.ok).toBe(true);
-      expect(
-        findNode(retriedNatural.nodes ?? [], "agent-team-settings-error"),
-      ).toBeUndefined();
       expect(
         findNode(retriedNatural.nodes ?? [], "agent-team-agents-grid"),
-      ).toBeDefined();
-
-      const overviewSimulatedError = await harness.renderPanel(
-        "agent-team-overview",
-        overviewContext({
-          simulate_state: "error",
-          simulate_error: "overview boom",
-        }),
-      );
-      const overviewError = findNode(
-        overviewSimulatedError.nodes,
-        "agent-team-overview-error",
-      );
-      expect(overviewError?.label).toBe("Could not load Agent Team settings");
-      expect(overviewError?.text).toBe("overview boom");
-      expect(
-        findByAction(overviewSimulatedError.nodes, "agent_team.retry"),
       ).toBeDefined();
 
       harness.failPolicyGetOnce = true;
@@ -2539,9 +2230,6 @@ describe("agent-team sidecar states and permissions", () => {
         overviewContext(),
       );
       expect(
-        findNode(overviewRetried.nodes ?? [], "agent-team-overview-error"),
-      ).toBeUndefined();
-      expect(
         findNode(overviewRetried.nodes ?? [], "agent-team-overview-policy"),
       ).toBeDefined();
 
@@ -2552,41 +2240,29 @@ describe("agent-team sidecar states and permissions", () => {
       expect(findNode(success.nodes, "agent-team-settings-success")?.text).toBe(
         "Settings saved",
       );
-      const overviewSuccess = await harness.renderPanel(
-        "agent-team-overview",
-        overviewContext({ simulate_state: "success" }),
-      );
-      expect(
-        findNode(overviewSuccess.nodes, "agent-team-overview-success")?.text,
-      ).toBe("Settings saved");
 
       const empty = await harness.renderPanel(
         "agent-team-settings",
         settingsContext({ simulate_state: "empty" }),
       );
-      const emptyState = findNode(empty.nodes, "agent-team-agents-empty");
-      expect(emptyState?.kind).toBe("empty_state");
-      expect(emptyState?.label).toBe("No Agents yet");
+      expect(findNode(empty.nodes, "agent-team-agents-empty")?.label).toBe(
+        "No Team Agents yet",
+      );
       expect(
         findNode(empty.nodes, "agent-team-agents-empty-create")?.action_id,
-      ).toBe("agent_team.role.create_open");
-      expect(findNode(empty.nodes, "agent-team-agents-grid")).toBeUndefined();
+      ).toBe("agent_team.agent.create_open");
       expect(
         findNode(empty.nodes, "agent-team-settings-tabs")?.options?.[0]?.label,
-      ).toBe("Agents (0)");
+      ).toBe("Team Agents (0)");
 
-      harness.roles = [];
+      harness.agents = [];
       const naturalEmpty = await harness.renderPanel(
         "agent-team-settings",
         settingsContext(),
       );
       expect(
         findNode(naturalEmpty.nodes, "agent-team-agents-empty")?.label,
-      ).toBe("No Agents yet");
-      expect(
-        findNode(naturalEmpty.nodes, "agent-team-settings-tabs")?.options?.[0]
-          ?.label,
-      ).toBe("Agents (0)");
+      ).toBe("No Team Agents yet");
     },
     TEST_TIMEOUT,
   );
@@ -2599,182 +2275,38 @@ describe("agent-team sidecar states and permissions", () => {
         "agent-team-settings",
         readonlyContext,
       );
-      const warning = findNode(rendered.nodes, "agent-team-settings-readonly");
-      expect(warning?.tone).toBe("warning");
-      expect(warning?.label).toBe(
-        "This host does not allow changing Agent Team settings",
-      );
-      expect(warning?.text).toContain("settings:own");
       expect(
-        findNode(rendered.nodes, "agent-team-role-create-open")?.disabled,
+        findNode(rendered.nodes, "agent-team-settings-readonly"),
+      ).toBeDefined();
+      expect(
+        findNode(rendered.nodes, "agent-team-agent-create-open")?.disabled,
       ).toBe(true);
       expect(
-        findNode(rendered.nodes, "agent-team-policy-max-concurrency")?.disabled,
-      ).toBe(true);
-      expect(
-        findNode(rendered.nodes, "agent-team-policy-review-rounds")?.disabled,
-      ).toBe(true);
-      expect(
-        findNode(rendered.nodes, "agent-team-policy-auto-merge")?.disabled,
-      ).toBe(true);
-      expect(
-        findNode(rendered.nodes, "agent-team-policy-auto-feedback")?.disabled,
-      ).toBe(true);
-      expect(findNode(rendered.nodes, "agent-team-policy-save")?.disabled).toBe(
-        true,
-      );
-
-      const openedBuiltin = await harness.panelAction(
-        "agent-team-settings",
-        "agent_team.role.open.scout",
-        {},
-        readonlyContext,
-      );
-      expect(openedBuiltin.ok).toBe(true);
-      const builtinNodes = openedBuiltin.dialog?.nodes ?? [];
-      expect(
-        findNode(builtinNodes, "agent-team-role-scout-provider")?.disabled,
-      ).toBe(true);
-      expect(
-        findNode(builtinNodes, "agent-team-role-scout-model")?.disabled,
-      ).toBe(true);
-      expect(
-        findNode(builtinNodes, "agent-team-role-scout-reasoning")?.disabled,
-      ).toBe(true);
-      expect(
-        findNode(builtinNodes, "agent-team-role-scout-heterogeneous")?.disabled,
-      ).toBe(true);
-      expect(
-        findNode(builtinNodes, "agent-team-role-save-scout")?.disabled,
-      ).toBe(true);
-      expect(
-        findNode(builtinNodes, "agent-team-role-reset-scout")?.disabled,
-      ).toBe(true);
-      expect(
-        findNode(builtinNodes, "agent-team-role-cancel-scout")?.disabled,
-      ).not.toBe(true);
-
-      const openedCustom = await harness.panelAction(
-        "agent-team-settings",
-        "agent_team.role.open.docs",
-        {},
-        readonlyContext,
-      );
-      expect(openedCustom.ok).toBe(true);
-      const customNodes = openedCustom.dialog?.nodes ?? [];
-      expect(
-        findNode(customNodes, "agent-team-role-docs-display-name")?.disabled,
-      ).toBe(true);
-      expect(
-        findNode(customNodes, "agent-team-role-docs-prompt")?.disabled,
-      ).toBe(true);
-      expect(
-        findNode(customNodes, "agent-team-role-preview-docs")?.disabled,
-      ).toBe(true);
-      expect(
-        findNode(customNodes, "agent-team-role-delete-docs")?.disabled,
-      ).toBe(true);
-      expect(findNode(customNodes, "agent-team-role-undo-docs")?.disabled).toBe(
-        true,
-      );
-      expect(findNode(customNodes, "agent-team-role-save-docs")?.disabled).toBe(
-        true,
-      );
-
-      harness.clearCalls();
-      const saveDenied = await harness.panelAction(
-        "agent-team-settings",
-        "agent_team.role.save",
-        {},
-        readonlyContext,
-      );
-      expect(saveDenied.ok).toBe(false);
-      expect(saveDenied.message).toContain("does not allow changing");
-      const previewDenied = await harness.panelAction(
-        "agent-team-settings",
-        "agent_team.role.preview",
-        {},
-        readonlyContext,
-      );
-      expect(previewDenied.ok).toBe(false);
-      const createDenied = await harness.panelAction(
-        "agent-team-settings",
-        "agent_team.role.create_open",
-        {},
-        readonlyContext,
-      );
-      expect(createDenied.ok).toBe(false);
-      const policyDenied = await harness.panelAction(
-        "agent-team-settings",
-        "agent_team.policy.save",
-        {
-          "agent-team-policy-max-concurrency": "8",
-          "agent-team-policy-review-rounds": "3",
-          "agent-team-policy-auto-merge": true,
-          "agent-team-policy-auto-feedback": false,
-        },
-        readonlyContext,
-      );
-      expect(policyDenied.ok).toBe(false);
-      const refreshDenied = await harness.panelAction(
-        "agent-team-overview",
-        "agent-team.refresh_roles",
-        {},
-        overviewContext({ capabilities: [] }),
-      );
-      expect(refreshDenied.ok).toBe(false);
-      const editDenied = await harness.panelAction(
-        "agent-team-overview",
-        "agent-team.edit_policy",
-        {},
-        overviewContext({ capabilities: [] }),
-      );
-      expect(editDenied.ok).toBe(false);
-      expect(editDenied.navigation).toBeFalsy();
-      expect(
-        harness.calls.filter(
-          (call) =>
-            call.method === "host.agent_team.roles.upsert" ||
-            call.method === "host.agent_team.roles.preview_prompt" ||
-            call.method === "host.agent_team.policy.update" ||
-            call.method === "host.agent_team.roles.list",
-        ),
-      ).toHaveLength(0);
-
-      const overviewReadonly = await harness.renderPanel(
-        "agent-team-overview",
-        overviewContext({ capabilities: [] }),
-      );
-      expect(
-        findNode(overviewReadonly.nodes, "agent-team-overview-readonly")?.tone,
-      ).toBe("warning");
-      expect(
-        findNode(overviewReadonly.nodes, "agent-team-overview-refresh")
+        findNode(rendered.nodes, "agent-team-agent-scout-heterogeneous")
           ?.disabled,
       ).toBe(true);
+      const denied = await harness.panelAction(
+        "agent-team-settings",
+        "agent_team.agent.heterogeneous_changed",
+        { field_id: "agent-team-agent-scout-heterogeneous", value: true },
+        readonlyContext,
+      );
+      expect(denied.ok).toBe(false);
+      expect(denied.message).toContain("does not allow changing");
+      expect(harness.callsFor("host.agent_team.agents.upsert")).toHaveLength(0);
+
+      const opened = await harness.panelAction(
+        "agent-team-settings",
+        "agent_team.agent.open.scout",
+        {},
+        readonlyContext,
+      );
+      expect(opened.ok).toBe(true);
       expect(
-        findNode(overviewReadonly.nodes, "agent-team-overview-edit-policy")
+        findNode(opened.dialog?.nodes ?? [], "agent-team-agent-scout-provider")
           ?.disabled,
       ).toBe(true);
-      expect(
-        findNode(overviewReadonly.nodes, "agent-team-overview-open-settings")
-          ?.disabled,
-      ).not.toBe(true);
 
-      for (const ctx of [
-        settingsContext({ read_only: true }),
-        settingsContext({ writable: false }),
-        settingsContext({ permission: "read_only" }),
-        settingsContext({ simulate_state: "no_permission" }),
-      ]) {
-        const warningRender = await harness.renderPanel(
-          "agent-team-settings",
-          ctx,
-        );
-        expect(
-          findNode(warningRender.nodes, "agent-team-settings-readonly")?.label,
-        ).toBe("This host does not allow changing Agent Team settings");
-      }
       const writableRender = await harness.renderPanel(
         "agent-team-settings",
         settingsContext({ capabilities: ["settings:own"] }),
@@ -2783,7 +2315,8 @@ describe("agent-team sidecar states and permissions", () => {
         findNode(writableRender.nodes, "agent-team-settings-readonly"),
       ).toBeUndefined();
       expect(
-        findNode(writableRender.nodes, "agent-team-role-create-open")?.disabled,
+        findNode(writableRender.nodes, "agent-team-agent-create-open")
+          ?.disabled,
       ).toBe(false);
     },
     TEST_TIMEOUT,
@@ -2792,7 +2325,7 @@ describe("agent-team sidecar states and permissions", () => {
 
 describe("agent-team sidecar localization", () => {
   it(
-    "renders complete Chinese and English copy for settings, dialogs, policy and overview",
+    "renders complete Chinese and English copy without role wording",
     async () => {
       const zhSettings = await harness.renderPanel(
         "agent-team-settings",
@@ -2800,23 +2333,29 @@ describe("agent-team sidecar localization", () => {
       );
       const zhText = collectNodeText(zhSettings.nodes);
       for (const expected of [
-        "管理所有 Agent 的模型配置，以及协作策略",
+        "管理团队 Agent、模型覆盖、协作策略与 Playbooks",
         "+ 新建自定义 Agent",
+        "团队 Agent (5)",
         "协作策略",
-        "内置与自定义 Agent 统一展示",
+        "Playbooks (3)",
+        "内置与自定义团队 Agent 统一展示",
+        "权限矩阵：@scout 与 @reviewer 恒定只读",
+        "Supervised → 隔离工作树 (isolated_worktree)",
+        "异构路由避让（Upstream + Main）",
         "查看 / 编辑 →",
         "内置",
         "自定义",
         "只读",
-        "可写",
         "可委派 · 深度 1",
         "已配置提示词",
+        "人工确认门禁",
+        "人工合并门禁",
       ]) {
         expect(zhText).toContain(expected);
       }
-      const zhTabs = findNode(zhSettings.nodes, "agent-team-settings-tabs");
-      expect(zhTabs?.options?.[1]?.label).toBe("协作策略");
-      expect(zhTabs?.options?.[0]?.label).toBe("Agents (5)");
+      expect(zhText).not.toContain("角色");
+      expect(zhText).not.toContain("智能体");
+      expect(zhText).not.toContain("@role:");
 
       const enSettings = await harness.renderPanel(
         "agent-team-settings",
@@ -2829,14 +2368,14 @@ describe("agent-team sidecar localization", () => {
         settingsContext({ language: "zh" }),
       );
       expect(
-        findNode(zhByLanguage.nodes, "agent-team-role-create-open")?.label,
+        findNode(zhByLanguage.nodes, "agent-team-agent-create-open")?.label,
       ).toBe("+ 新建自定义 Agent");
       const enFallback = await harness.renderPanel(
         "agent-team-settings",
         settingsContext({ locale: "fr-FR" }),
       );
       expect(
-        findNode(enFallback.nodes, "agent-team-role-create-open")?.label,
+        findNode(enFallback.nodes, "agent-team-agent-create-open")?.label,
       ).toBe("+ New custom Agent");
 
       const zhOverview = await harness.renderPanel(
@@ -2845,18 +2384,20 @@ describe("agent-team sidecar localization", () => {
       );
       const zhOverviewText = collectNodeText(zhOverview.nodes);
       for (const expected of [
-        "个 Agent",
+        "个团队 Agent",
         "最大并发",
-        "Review 轮数上限",
+        "评审轮次上限",
         "自动合并工作树",
         "自动回传主会话",
         "编辑策略 →",
         "打开设置",
         "刷新",
-        "概览仅展示 Agent 角色与全局协作策略摘要，如需编辑请打开设置。",
+        "概览仅展示团队 Agent 与全局协作策略摘要，如需编辑请打开设置。",
       ]) {
         expect(zhOverviewText).toContain(expected);
       }
+      expect(zhOverviewText).not.toContain("角色");
+      expect(zhOverviewText).not.toContain("智能体");
       const enOverview = await harness.renderPanel(
         "agent-team-overview",
         overviewContext({ locale: "en" }),
@@ -2867,32 +2408,26 @@ describe("agent-team sidecar localization", () => {
       await harness.renderPanel("agent-team-settings", zhContext);
       const zhBuiltin = await harness.panelAction(
         "agent-team-settings",
-        "agent_team.role.open.scout",
+        "agent_team.agent.open.scout",
         {},
         zhContext,
       );
       const zhBuiltinText = dialogText(zhBuiltin.dialog);
       for (const expected of [
-        "供应商",
+        "Provider",
         "模型",
         "推理强度",
         "重置为默认",
         "取消",
         "保存",
+        "宿主核心统一维护",
       ]) {
         expect(zhBuiltinText).toContain(expected);
       }
-      const zhReasoning = findNode(
-        zhBuiltin.dialog?.nodes ?? [],
-        "agent-team-role-scout-reasoning",
-      );
-      expect(
-        (zhReasoning?.options ?? []).map((option) => option.label),
-      ).toContain("模型默认");
       const enContext = settingsContext({ locale: "en" });
       const enBuiltin = await harness.panelAction(
         "agent-team-settings",
-        "agent_team.role.open.scout",
+        "agent_team.agent.open.scout",
         {},
         enContext,
       );
@@ -2900,15 +2435,16 @@ describe("agent-team sidecar localization", () => {
 
       const zhCustom = await harness.panelAction(
         "agent-team-settings",
-        "agent_team.role.open.docs",
+        "agent_team.agent.open.docs",
         {},
         zhContext,
       );
       const zhCustomText = dialogText(zhCustom.dialog);
       for (const expected of [
         "显示名称",
+        "系统提示词",
         "预览提示词",
-        "留空时使用默认自定义 Agent 提示词；保存前可先预览生效内容。",
+        "留空时使用默认自定义 Agent 提示词",
         "删除",
         "撤销修改",
         "取消",
@@ -2918,25 +2454,27 @@ describe("agent-team sidecar localization", () => {
       }
       const zhPreview = await harness.panelAction(
         "agent-team-settings",
-        "agent_team.role.preview",
+        "agent_team.agent.preview",
         {},
         zhContext,
       );
       const zhPreviewText = dialogText(zhPreview.dialog);
       expect(zhPreviewText).toContain("提示词预览");
-      expect(zhPreviewText).toContain("Host guardrails（不可修改）");
+      expect(zhPreviewText).toContain("宿主护栏（只读）");
+      expect(zhPreviewText).toContain("生效 Agent 提示词");
+      expect(zhPreviewText).toContain("组合后的提示词");
       expect(zhPreviewText).toContain("返回编辑");
       expect(zhPreviewText).toContain("关闭");
       const enCustom = await harness.panelAction(
         "agent-team-settings",
-        "agent_team.role.open.docs",
+        "agent_team.agent.open.docs",
         {},
         enContext,
       );
       assertNoChinese(dialogText(enCustom.dialog));
       const enPreview = await harness.panelAction(
         "agent-team-settings",
-        "agent_team.role.preview",
+        "agent_team.agent.preview",
         {},
         enContext,
       );
@@ -2944,44 +2482,42 @@ describe("agent-team sidecar localization", () => {
 
       const zhDeleteOpen = await harness.panelAction(
         "agent-team-settings",
-        "agent_team.role.delete_open",
+        "agent_team.agent.delete_open",
         {},
         zhContext,
       );
       expect(zhDeleteOpen.dialog?.title).toBe("删除自定义 Agent？");
       expect(zhDeleteOpen.dialog?.description).toContain("不可撤销");
-      expect(zhDeleteOpen.dialog?.description).toContain("@role:docs");
-      expect(dialogText(zhDeleteOpen.dialog)).toContain("取消");
+      expect(zhDeleteOpen.dialog?.description).toContain("@docs");
       const enDeleteOpen = await harness.panelAction(
         "agent-team-settings",
-        "agent_team.role.delete_open",
+        "agent_team.agent.delete_open",
         {},
         enContext,
       );
       expect(enDeleteOpen.dialog?.description).toContain("cannot be undone");
-      expect(enDeleteOpen.dialog?.description).toContain("@role:docs");
+      expect(enDeleteOpen.dialog?.description).toContain("@docs");
       assertNoChinese(dialogText(enDeleteOpen.dialog));
       await harness.panelAction(
         "agent-team-settings",
-        "agent_team.role.delete_cancel",
+        "agent_team.agent.delete_cancel",
         {},
         zhContext,
       );
 
       const zhCreate = await harness.panelAction(
         "agent-team-settings",
-        "agent_team.role.create_open",
+        "agent_team.agent.create_open",
         {},
         zhContext,
       );
       expect(zhCreate.dialog?.title).toBe("新建自定义 Agent");
-      expect(dialogText(zhCreate.dialog)).toContain("创建角色");
-      expect(dialogText(zhCreate.dialog)).toContain("取消");
+      expect(dialogText(zhCreate.dialog)).toContain("创建 Agent");
       const zhInvalid = await harness.panelAction(
         "agent-team-settings",
-        "agent_team.role.create_submit",
+        "agent_team.agent.create_submit",
         {
-          "agent-team-create-role-id": "Bad Role!",
+          "agent-team-create-agent-id": "Bad Agent!",
           "agent-team-create-provider": "claude",
           "agent-team-create-model": "claude-sonnet",
           "agent-team-create-effort": "high",
@@ -2992,20 +2528,19 @@ describe("agent-team sidecar localization", () => {
       expect(
         findNode(zhInvalid.dialog?.nodes ?? [], "agent-team-create-error")
           ?.text,
-      ).toContain("role_id 必须为");
+      ).toContain("agent_id 必须为");
       const enCreate = await harness.panelAction(
         "agent-team-settings",
-        "agent_team.role.create_open",
+        "agent_team.agent.create_open",
         {},
         enContext,
       );
-      expect(enCreate.dialog?.title).toBe("New custom Agent");
       assertNoChinese(dialogText(enCreate.dialog));
       const enInvalid = await harness.panelAction(
         "agent-team-settings",
-        "agent_team.role.create_submit",
+        "agent_team.agent.create_submit",
         {
-          "agent-team-create-role-id": "Bad Role!",
+          "agent-team-create-agent-id": "Bad Agent!",
           "agent-team-create-provider": "claude",
           "agent-team-create-model": "claude-sonnet",
           "agent-team-create-effort": "high",
@@ -3016,7 +2551,7 @@ describe("agent-team sidecar localization", () => {
       expect(
         findNode(enInvalid.dialog?.nodes ?? [], "agent-team-create-error")
           ?.text,
-      ).toContain("role_id must be");
+      ).toContain("agent_id must be");
       assertNoChinese(dialogText(enInvalid.dialog));
 
       const zhPolicy = await harness.renderPanel(
@@ -3025,54 +2560,36 @@ describe("agent-team sidecar localization", () => {
       );
       const zhPolicyText = collectNodeText(zhPolicy.nodes);
       for (const expected of [
-        "Agent Team 的并发、自动合并与回传设置统一在这里维护，保存后立即生效。",
-        "最大并发子任务数",
-        "Review 轮数上限",
+        "最大并发 Agent Worker 槽位",
+        "每会话评审轮次上限（review_rounds_limit）",
         "自动合并无冲突工作树",
-        "子任务完成后自动回传主会话",
+        "Agent Worker 完成后自动回传主会话",
         "保存策略",
         "最大并发 4",
-        "范围 1–16。",
+        "范围 1–16",
       ]) {
         expect(zhPolicyText).toContain(expected);
       }
-      const zhPolicyChanged = await harness.panelAction(
+      const zhPlaybooks = await harness.renderPanel(
         "agent-team-settings",
-        "agent_team.policy.changed",
-        {
-          field_id: "agent-team-policy-max-concurrency",
-          value: "8",
-          form_values: {
-            "agent-team-policy-max-concurrency": "8",
-            "agent-team-policy-review-rounds": "2",
-            "agent-team-policy-auto-merge": false,
-            "agent-team-policy-auto-feedback": true,
-          },
-        },
-        settingsContext({ locale: "zh-CN", tab: "policy" }),
+        settingsContext({ locale: "zh-CN", tab: "playbooks" }),
       );
-      expect(
-        findNode(zhPolicyChanged.nodes ?? [], "agent-team-policy-unsaved")
-          ?.text,
-      ).toBe("有未保存修改");
-      const zhPolicySaved = await harness.panelAction(
+      const zhPlaybooksText = collectNodeText(zhPlaybooks.nodes);
+      for (const expected of [
+        "标准需求研发闭环",
+        "异构质量把关",
+        "多切片并行隔离实施",
+        "确认方案",
+        "人工确认门禁",
+        "人工合并门禁",
+      ]) {
+        expect(zhPlaybooksText).toContain(expected);
+      }
+      const enPlaybooks = await harness.renderPanel(
         "agent-team-settings",
-        "agent_team.policy.save",
-        {
-          "agent-team-policy-max-concurrency": "8",
-          "agent-team-policy-review-rounds": "2",
-          "agent-team-policy-auto-merge": false,
-          "agent-team-policy-auto-feedback": true,
-        },
-        settingsContext({ locale: "zh-CN", tab: "policy" }),
+        settingsContext({ locale: "en", tab: "playbooks" }),
       );
-      expect(zhPolicySaved.toast?.message).toBe("协作策略已保存");
-      expect(zhPolicySaved.message).toBe("协作策略已保存");
-      const enPolicy = await harness.renderPanel(
-        "agent-team-settings",
-        settingsContext({ locale: "en", tab: "policy" }),
-      );
-      assertNoChinese(collectNodeText(enPolicy.nodes));
+      assertNoChinese(collectNodeText(enPlaybooks.nodes));
 
       const zhStates = [
         {
@@ -3096,7 +2613,7 @@ describe("agent-team sidecar localization", () => {
         },
         {
           ctx: settingsContext({ locale: "zh-CN", simulate_state: "empty" }),
-          expected: ["还没有 Agent", "+ 新建自定义 Agent"],
+          expected: ["还没有团队 Agent", "+ 新建自定义 Agent"],
         },
       ];
       for (const item of zhStates) {

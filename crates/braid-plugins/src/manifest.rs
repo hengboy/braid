@@ -8,14 +8,13 @@ use std::fs;
 use std::path::Path;
 
 use braid_protocol::plugin::{
-    PluginCapability, PluginCatalog, PluginCatalogEntry, PluginCatalogRelease, PluginCommandAction,
-    PluginCommandContribution, PluginCommandSurface, PluginContributions, PluginEngines,
-    PluginExecutionProfile, PluginInstallSource, PluginInstallSourceKind, PluginManifest,
-    PluginMcpServerContribution, PluginPanelContribution, PluginPanelUiKind,
-    PluginRoleContribution, PluginSettingContribution, PluginSettingControl,
-    PluginSettingDependency, PluginSettingType, PluginSettingsScope,
-    PluginSettingsSectionContribution, PluginSettingsSectionMode, PluginSkillContribution,
-    PluginUiNavigationKind,
+    PluginAgentContribution, PluginCapability, PluginCatalog, PluginCatalogEntry,
+    PluginCatalogRelease, PluginCommandAction, PluginCommandContribution, PluginCommandSurface,
+    PluginContributions, PluginEngines, PluginExecutionProfile, PluginInstallSource,
+    PluginInstallSourceKind, PluginManifest, PluginMcpServerContribution, PluginPanelContribution,
+    PluginPanelUiKind, PluginSettingContribution, PluginSettingControl, PluginSettingDependency,
+    PluginSettingType, PluginSettingsScope, PluginSettingsSectionContribution,
+    PluginSettingsSectionMode, PluginSkillContribution, PluginUiNavigationKind,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -67,7 +66,7 @@ pub struct StrictPluginContributions {
     #[serde(default, rename = "mcpServers", alias = "mcp_servers")]
     pub mcp_servers: Vec<StrictPluginMcpServer>,
     #[serde(default)]
-    pub roles: Vec<StrictPluginRole>,
+    pub agents: Vec<StrictPluginAgent>,
     #[serde(default)]
     pub skills: Vec<StrictPluginSkill>,
 }
@@ -198,12 +197,12 @@ pub struct StrictPluginMcpServer {
     pub args: Vec<String>,
 }
 
-/// Strict role contribution.
+/// Strict Agent Team agent contribution.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct StrictPluginRole {
-    #[serde(rename = "roleId", alias = "role_id")]
-    pub role_id: String,
+pub struct StrictPluginAgent {
+    #[serde(rename = "agentId", alias = "agent_id")]
+    pub agent_id: String,
     #[serde(rename = "displayName", alias = "display_name")]
     pub display_name: String,
     #[serde(default, rename = "canDelegate", alias = "can_delegate")]
@@ -477,15 +476,15 @@ pub fn strict_manifest_to_protocol(strict: &StrictPluginManifest) -> PluginResul
         })
         .collect();
 
-    let roles = contributions
-        .roles
+    let agents = contributions
+        .agents
         .iter()
-        .map(|role| PluginRoleContribution {
-            role_id: role.role_id.clone(),
-            display_name: role.display_name.clone(),
-            can_delegate: role.can_delegate,
-            max_child_depth: role.max_child_depth,
-            system_prompt: role.system_prompt.clone(),
+        .map(|agent| PluginAgentContribution {
+            agent_id: agent.agent_id.clone(),
+            display_name: agent.display_name.clone(),
+            can_delegate: agent.can_delegate,
+            max_child_depth: agent.max_child_depth,
+            system_prompt: agent.system_prompt.clone(),
         })
         .collect();
 
@@ -518,7 +517,7 @@ pub fn strict_manifest_to_protocol(strict: &StrictPluginManifest) -> PluginResul
             composer_mentions: contributions.composer_mentions.clone(),
             commands,
             mcp_servers,
-            roles,
+            agents,
             skills,
         },
     })
@@ -543,7 +542,7 @@ pub fn parse_capability(raw: &str) -> PluginResult<PluginCapability> {
         "thread:read" => Ok(PluginCapability::ThreadRead),
         "thread:wakeup" => Ok(PluginCapability::ThreadWakeup),
         "agent:spawn" => Ok(PluginCapability::AgentSpawn),
-        "role:orchestrate" => Ok(PluginCapability::RoleOrchestrate),
+        "agent:orchestrate" => Ok(PluginCapability::AgentOrchestrate),
         "worktree:manage" => Ok(PluginCapability::WorktreeManage),
         "approval:request" => Ok(PluginCapability::ApprovalRequest),
         "workspace:read" => Ok(PluginCapability::WorkspaceRead),

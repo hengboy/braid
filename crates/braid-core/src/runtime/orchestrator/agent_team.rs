@@ -1,37 +1,42 @@
-//! Serial command handlers for global Agent Team role profiles and collaboration policy.
+//! Serial command handlers for global Agent Team agent profiles and collaboration policy.
 
 use braid_protocol::agent_team::{
-    AgentTeamIsolationMode, AgentTeamItemKind, AgentTeamPermissionPolicy, AgentTeamPolicy,
-    AgentTeamRoleProfile, AgentTeamRunItem, AgentTeamRunStatus, AgentTeamRunSummary,
-    AgentTeamTaskPacket, AgentTeamTriggerSource, AgentTeamVerdict, AgentTeamWorktreeMergeState,
+    AgentTeamAgentProfile, AgentTeamIsolationMode, AgentTeamPermissionPolicy, AgentTeamPolicy,
+    AgentTeamTaskPacket, AgentTeamTriggerSource, AgentTeamWorkerItem, AgentTeamWorkerItemKind,
+    AgentTeamWorkerStatus, AgentTeamWorkerSummary, AgentTeamWorkerTurn, AgentTeamWorkerTurnDelta,
+    AgentTeamWorktreeMergeState,
 };
 use braid_protocol::domain::{
     Approval, ApprovalDecision, ApprovalKind, ApprovalOutcome, ApprovalRequest, ApprovalStatus,
-    DeliveryIntent, DispatchMode, MergeConflict, PermissionMode, ServerEvent, ToolCallCategory,
-    UserMessage,
+    DeliveryIntent, DispatchMode, MergeConflict, ServerEvent, ToolCallCategory, TurnItemKind,
+    TurnStatus, UserMessage,
 };
 use braid_protocol::rpc::{
-    AgentTeamPolicyUpdateParams, AgentTeamRoleDeleteParams, AgentTeamRoleListParams,
-    AgentTeamRoleListResult, AgentTeamRolePreviewPromptParams, AgentTeamRoleResetParams,
-    AgentTeamRoleResetResult, AgentTeamRoleUpsertParams, AgentTeamRoleUpsertResult,
-    AgentTeamRunCancelParams, AgentTeamRunFollowupParams, AgentTeamRunHandoffParams,
-    AgentTeamRunHistoryParams, AgentTeamRunHistoryResult, AgentTeamRunRetryParams,
-    AgentTeamRunSpawnParams, AgentTeamRunSpawnResult, AgentTeamRunSpawnTarget,
-    AgentTeamRunSteerParams, AgentTeamWorktreeDiscardParams, AgentTeamWorktreeMergeParams,
-    AgentTeamWorktreeMergeResult, MessageSubmitParams,
+    AgentTeamAgentDeleteParams, AgentTeamAgentListParams, AgentTeamAgentListResult,
+    AgentTeamAgentPreviewPromptParams, AgentTeamAgentResetParams, AgentTeamAgentResetResult,
+    AgentTeamAgentUpsertParams, AgentTeamAgentUpsertResult, AgentTeamPolicyUpdateParams,
+    AgentTeamWorkerCancelParams, AgentTeamWorkerFollowupParams, AgentTeamWorkerHandoffParams,
+    AgentTeamWorkerHistoryParams, AgentTeamWorkerHistoryResult, AgentTeamWorkerRetryParams,
+    AgentTeamWorkerSpawnParams, AgentTeamWorkerSpawnResult, AgentTeamWorkerSpawnTarget,
+    AgentTeamWorkerSteerParams, AgentTeamWorktreeDiscardParams, AgentTeamWorktreeMergeParams,
+    AgentTeamWorktreeMergeResult, MessageSubmitParams, ThreadArtifactDeleteParams,
+    ThreadArtifactDeleteResult, ThreadArtifactListParams, ThreadArtifactListResult,
+    ThreadArtifactSetPinnedParams, ThreadArtifactSetPinnedResult, ThreadArtifactUpsertParams,
+    ThreadArtifactUpsertResult,
 };
 
 use super::*;
-use crate::runtime::agent_team_roles::{
-    self, BUILTIN_ROLE_IMPLEMENTER, BUILTIN_ROLE_ORCHESTRATOR, BUILTIN_ROLE_REVIEWER,
-    BUILTIN_ROLE_SCOUT,
+use crate::runtime::agent_team_agents::{
+    self, BUILTIN_AGENT_IMPLEMENTER, BUILTIN_AGENT_ORCHESTRATOR, BUILTIN_AGENT_REVIEWER,
+    BUILTIN_AGENT_SCOUT,
 };
+use crate::runtime::orchestrator::agent_team_worker_turns::ActiveWorkerTurn;
 use crate::runtime::supervisor::AgentTeamWorkerLaunch;
 use crate::runtime::tool_activity;
-use crate::storage::AgentTeamRoleProfileRecord;
+use crate::storage::AgentTeamAgentProfileRecord;
 use crate::storage::agent_team::{
-    AGENT_TEAM_POLICY_COLUMNS, AGENT_TEAM_ROLE_PROFILE_COLUMNS, AGENT_TEAM_RUN_COLUMNS,
-    agent_team_policy_from_row, agent_team_role_profile_from_row, agent_team_run_from_row,
+    AGENT_TEAM_AGENT_PROFILE_COLUMNS, AGENT_TEAM_POLICY_COLUMNS, AGENT_TEAM_WORKER_COLUMNS,
+    agent_team_agent_profile_from_row, agent_team_policy_from_row, agent_team_worker_from_row,
 };
 
 /// Explicit rejection message returned when the Agent Team plugin is inactive.
@@ -43,18 +48,7 @@ const MAX_AGENT_TEAM_MAX_CONCURRENCY: u32 = 16;
 const MIN_AGENT_TEAM_REVIEW_ROUNDS_LIMIT: u32 = 1;
 const MAX_AGENT_TEAM_REVIEW_ROUNDS_LIMIT: u32 = 10;
 
-/// Child runs inherit the session's current permission mode instead of carrying
-/// a separately configured role permission policy.
-fn agent_team_policy_for_permission_mode(mode: PermissionMode) -> AgentTeamPermissionPolicy {
-    match mode {
-        PermissionMode::Supervised | PermissionMode::Unknown => AgentTeamPermissionPolicy::ReadOnly,
-        PermissionMode::AutoAcceptEdits => AgentTeamPermissionPolicy::IsolatedWrite,
-        PermissionMode::Auto => AgentTeamPermissionPolicy::AutoWrite,
-        PermissionMode::FullAccess => AgentTeamPermissionPolicy::FullAccess,
-    }
-}
-
-fn rejected_response(
+pub(super) fn rejected_response(
     command_id: String,
     code: ErrorCode,
     message: impl Into<String>,
@@ -88,33 +82,34 @@ fn validate_optional_non_empty<'a>(
     }
 }
 
-async fn list_role_records_in_tx(
+async fn list_agent_records_in_tx(
     transaction: &mut Transaction<'_, Sqlite>,
-) -> Result<Vec<AgentTeamRoleProfileRecord>, CoreError> {
+) -> Result<Vec<AgentTeamAgentProfileRecord>, CoreError> {
     let sql = format!(
-        "SELECT {AGENT_TEAM_ROLE_PROFILE_COLUMNS} FROM agent_team_role_profiles \
-         ORDER BY role_id"
+        "SELECT {AGENT_TEAM_AGENT_PROFILE_COLUMNS} FROM agent_team_agent_profiles \
+         ORDER BY agent_id"
     );
     let rows = sqlx::query(AssertSqlSafe(sql))
         .fetch_all(&mut **transaction)
         .await?;
-    rows.iter().map(agent_team_role_profile_from_row).collect()
+    rows.iter().map(agent_team_agent_profile_from_row).collect()
 }
 
 impl Actor {
-    pub(super) async fn handle_agent_team_role_list(
+    pub(super) async fn handle_agent_team_agent_list(
         &self,
         command_id: String,
-        _params: AgentTeamRoleListParams,
+        _params: AgentTeamAgentListParams,
     ) -> Result<CommandResponse, CoreError> {
-        match agent_team_roles::load_effective_roles(&self.storage, self.providers.as_ref()).await {
-            Ok(roles) => Ok(CommandResponse {
+        match agent_team_agents::load_effective_agents(&self.storage, self.providers.as_ref()).await
+        {
+            Ok(agents) => Ok(CommandResponse {
                 command_id,
                 status: CommandStatus::Accepted,
-                data: serde_json::to_value(AgentTeamRoleListResult {
-                    roles: roles
+                data: serde_json::to_value(AgentTeamAgentListResult {
+                    agents: agents
                         .into_iter()
-                        .map(agent_team_roles::public_role_profile)
+                        .map(agent_team_agents::public_agent_profile)
                         .collect(),
                 })?,
                 error: None,
@@ -128,13 +123,13 @@ impl Actor {
         }
     }
 
-    pub(super) async fn handle_agent_team_role_preview_prompt(
+    pub(super) async fn handle_agent_team_agent_preview_prompt(
         &self,
         command_id: String,
-        params: AgentTeamRolePreviewPromptParams,
+        params: AgentTeamAgentPreviewPromptParams,
     ) -> Result<CommandResponse, CoreError> {
         if let Err(CoreError::InvalidInput(message)) =
-            agent_team_roles::validate_role_id(&params.role_id)
+            agent_team_agents::validate_agent_id(&params.agent_id)
         {
             return Ok(rejected_response(
                 command_id,
@@ -153,15 +148,15 @@ impl Actor {
             ));
         }
 
-        let records = self.storage.list_agent_team_role_profiles().await?;
+        let records = self.storage.list_agent_team_agent_profiles().await?;
         let summaries = self.providers.summaries();
         let Some(mut profile) =
-            agent_team_roles::resolve_effective_role(&params.role_id, &records, &summaries)
+            agent_team_agents::resolve_effective_agent(&params.agent_id, &records, &summaries)
         else {
             return Ok(rejected_response(
                 command_id,
                 ErrorCode::NotFound,
-                format!("agent_team role `{}` does not exist", params.role_id),
+                format!("agent_team agent `{}` does not exist", params.agent_id),
             ));
         };
         if profile.builtin {
@@ -169,8 +164,8 @@ impl Actor {
                 command_id,
                 ErrorCode::InvalidRequest,
                 format!(
-                    "built-in agent_team role `{}` prompt cannot be previewed",
-                    params.role_id
+                    "built-in agent_team agent `{}` prompt cannot be previewed",
+                    params.agent_id
                 ),
             ));
         }
@@ -182,7 +177,7 @@ impl Actor {
             .permission_policy_override
             .unwrap_or(profile.permission_policy);
 
-        let preview = agent_team_roles::preview_role_prompt(&profile);
+        let preview = agent_team_agents::preview_agent_prompt(&profile);
         Ok(CommandResponse {
             command_id,
             status: CommandStatus::Accepted,
@@ -191,25 +186,28 @@ impl Actor {
         })
     }
 
-    pub(super) async fn plan_agent_team_role_upsert(
+    pub(super) async fn plan_agent_team_agent_upsert(
         &self,
         transaction: &mut Transaction<'_, Sqlite>,
-        params: AgentTeamRoleUpsertParams,
+        params: AgentTeamAgentUpsertParams,
         now: i64,
     ) -> Result<Outcome, CoreError> {
         let input = params.input;
-        if let Err(CoreError::InvalidInput(message)) =
-            agent_team_roles::validate_role_id(&input.role_id)
-        {
+        let builtin = agent_team_agents::is_builtin_agent(&input.agent_id);
+        let validation = if builtin {
+            agent_team_agents::validate_agent_id(&input.agent_id)
+        } else {
+            agent_team_agents::validate_custom_agent_id(&input.agent_id)
+        };
+        if let Err(CoreError::InvalidInput(message)) = validation {
             return Ok(Outcome::rejected("", message));
         }
-        let builtin = agent_team_roles::is_builtin_role(&input.role_id);
         if builtin && input.system_prompt.is_some() {
             return Ok(Outcome::rejected(
                 "",
                 format!(
-                    "built-in agent_team role `{}` prompt cannot be modified",
-                    input.role_id
+                    "built-in agent_team agent `{}` prompt cannot be modified",
+                    input.agent_id
                 ),
             ));
         }
@@ -258,21 +256,21 @@ impl Actor {
         let prefer_heterogeneous = input.prefer_heterogeneous.map(i64::from);
 
         sqlx::query(
-            "INSERT INTO agent_team_role_profiles \
-             (role_id, display_name, provider, model, reasoning_effort, \
+            "INSERT INTO agent_team_agent_profiles \
+             (agent_id, display_name, provider, model, reasoning_effort, \
               permission_policy, prefer_heterogeneous, system_prompt, updated_at) \
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) \
-             ON CONFLICT(role_id) DO UPDATE SET \
-             display_name = COALESCE(excluded.display_name, agent_team_role_profiles.display_name), \
-             provider = COALESCE(excluded.provider, agent_team_role_profiles.provider), \
-             model = COALESCE(excluded.model, agent_team_role_profiles.model), \
-             reasoning_effort = COALESCE(excluded.reasoning_effort, agent_team_role_profiles.reasoning_effort), \
-             permission_policy = COALESCE(excluded.permission_policy, agent_team_role_profiles.permission_policy), \
-             prefer_heterogeneous = COALESCE(excluded.prefer_heterogeneous, agent_team_role_profiles.prefer_heterogeneous), \
-             system_prompt = COALESCE(excluded.system_prompt, agent_team_role_profiles.system_prompt), \
+             ON CONFLICT(agent_id) DO UPDATE SET \
+             display_name = COALESCE(excluded.display_name, agent_team_agent_profiles.display_name), \
+             provider = COALESCE(excluded.provider, agent_team_agent_profiles.provider), \
+             model = COALESCE(excluded.model, agent_team_agent_profiles.model), \
+             reasoning_effort = COALESCE(excluded.reasoning_effort, agent_team_agent_profiles.reasoning_effort), \
+             permission_policy = COALESCE(excluded.permission_policy, agent_team_agent_profiles.permission_policy), \
+             prefer_heterogeneous = COALESCE(excluded.prefer_heterogeneous, agent_team_agent_profiles.prefer_heterogeneous), \
+             system_prompt = COALESCE(excluded.system_prompt, agent_team_agent_profiles.system_prompt), \
              updated_at = excluded.updated_at",
         )
-        .bind(&input.role_id)
+        .bind(&input.agent_id)
         .bind(display_name)
         .bind(provider)
         .bind(model)
@@ -284,81 +282,82 @@ impl Actor {
         .execute(&mut **transaction)
         .await?;
 
-        let records = list_role_records_in_tx(transaction).await?;
+        let records = list_agent_records_in_tx(transaction).await?;
         let summaries = self.providers.summaries();
-        let role = agent_team_roles::resolve_effective_role(&input.role_id, &records, &summaries)
-            .map(agent_team_roles::public_role_profile)
-            .ok_or_else(|| {
-                CoreError::Internal(format!(
-                    "upserted agent_team role `{}` could not be resolved",
-                    input.role_id
-                ))
-            })?;
+        let agent =
+            agent_team_agents::resolve_effective_agent(&input.agent_id, &records, &summaries)
+                .map(agent_team_agents::public_agent_profile)
+                .ok_or_else(|| {
+                    CoreError::Internal(format!(
+                        "upserted agent_team agent `{}` could not be resolved",
+                        input.agent_id
+                    ))
+                })?;
 
         let mut outcome = Outcome::accepted("");
-        outcome.data = serde_json::to_value(AgentTeamRoleUpsertResult { role })?;
+        outcome.data = serde_json::to_value(AgentTeamAgentUpsertResult { agent })?;
         Ok(outcome)
     }
 
-    pub(super) async fn plan_agent_team_role_reset(
+    pub(super) async fn plan_agent_team_agent_reset(
         &self,
         transaction: &mut Transaction<'_, Sqlite>,
-        params: AgentTeamRoleResetParams,
+        params: AgentTeamAgentResetParams,
     ) -> Result<Outcome, CoreError> {
-        if let Some(role_id) = params.role_id.as_deref() {
+        if let Some(agent_id) = params.agent_id.as_deref() {
             if let Err(CoreError::InvalidInput(message)) =
-                agent_team_roles::validate_role_id(role_id)
+                agent_team_agents::validate_agent_id(agent_id)
             {
                 return Ok(Outcome::rejected("", message));
             }
-            sqlx::query("DELETE FROM agent_team_role_profiles WHERE role_id = ?")
-                .bind(role_id)
+            sqlx::query("DELETE FROM agent_team_agent_profiles WHERE agent_id = ?")
+                .bind(agent_id)
                 .execute(&mut **transaction)
                 .await?;
         } else {
-            sqlx::query("DELETE FROM agent_team_role_profiles WHERE role_id IN (?, ?, ?, ?)")
-                .bind(BUILTIN_ROLE_SCOUT)
-                .bind(BUILTIN_ROLE_IMPLEMENTER)
-                .bind(BUILTIN_ROLE_REVIEWER)
-                .bind(BUILTIN_ROLE_ORCHESTRATOR)
+            sqlx::query("DELETE FROM agent_team_agent_profiles WHERE agent_id IN (?, ?, ?, ?)")
+                .bind(BUILTIN_AGENT_SCOUT)
+                .bind(BUILTIN_AGENT_IMPLEMENTER)
+                .bind(BUILTIN_AGENT_REVIEWER)
+                .bind(BUILTIN_AGENT_ORCHESTRATOR)
                 .execute(&mut **transaction)
                 .await?;
         }
 
-        let records = list_role_records_in_tx(transaction).await?;
+        let records = list_agent_records_in_tx(transaction).await?;
         let summaries = self.providers.summaries();
-        let roles = agent_team_roles::resolve_effective_roles(&records, &summaries)
+        let agents = agent_team_agents::resolve_effective_agents(&records, &summaries)
             .into_iter()
-            .map(agent_team_roles::public_role_profile)
+            .map(agent_team_agents::public_agent_profile)
             .collect();
 
         let mut outcome = Outcome::accepted("");
-        outcome.data = serde_json::to_value(AgentTeamRoleResetResult { roles })?;
+        outcome.data = serde_json::to_value(AgentTeamAgentResetResult { agents })?;
         Ok(outcome)
     }
 
-    pub(super) async fn plan_agent_team_role_delete(
+    pub(super) async fn plan_agent_team_agent_delete(
         &self,
         transaction: &mut Transaction<'_, Sqlite>,
-        params: AgentTeamRoleDeleteParams,
+        params: AgentTeamAgentDeleteParams,
     ) -> Result<Outcome, CoreError> {
         if let Err(CoreError::InvalidInput(message)) =
-            agent_team_roles::validate_role_id(&params.role_id)
+            agent_team_agents::validate_agent_id(&params.agent_id)
         {
             return Ok(Outcome::rejected("", message));
         }
-        if agent_team_roles::is_builtin_role(&params.role_id) {
+        if agent_team_agents::is_builtin_agent(&params.agent_id) {
             return Ok(Outcome::rejected(
                 "",
                 format!(
-                    "built-in agent_team role `{}` cannot be deleted",
-                    params.role_id
+                    "built-in agent_team agent `{}` cannot be deleted",
+                    params.agent_id
                 ),
             ));
         }
 
-        let affected = sqlx::query("DELETE FROM agent_team_role_profiles WHERE role_id = ?")
-            .bind(&params.role_id)
+        let affected = sqlx::query("DELETE FROM agent_team_agent_profiles WHERE agent_id = ?")
+            .bind(&params.agent_id)
             .execute(&mut **transaction)
             .await?
             .rows_affected();
@@ -367,13 +366,16 @@ impl Actor {
             return Ok(Outcome::rejected_with(
                 "",
                 ErrorCode::NotFound,
-                format!("custom agent_team role `{}` does not exist", params.role_id),
+                format!(
+                    "custom agent_team agent `{}` does not exist",
+                    params.agent_id
+                ),
             ));
         }
 
         let mut outcome = Outcome::accepted("");
         outcome.data = json!({
-            "role_id": params.role_id,
+            "agent_id": params.agent_id,
             "deleted": true,
             "deleted_count": affected,
         });
@@ -449,52 +451,54 @@ impl Actor {
 }
 
 /// Load one Agent Team child run inside the actor's write transaction.
-pub(super) async fn load_agent_team_run_in_tx(
+pub(super) async fn load_agent_team_worker_in_tx(
     transaction: &mut Transaction<'_, Sqlite>,
-    run_id: &str,
-) -> Result<Option<AgentTeamRunSummary>, CoreError> {
-    let sql = format!("SELECT {AGENT_TEAM_RUN_COLUMNS} FROM proj_agent_team_runs WHERE run_id = ?");
+    worker_id: &str,
+) -> Result<Option<AgentTeamWorkerSummary>, CoreError> {
+    let sql = format!(
+        "SELECT {AGENT_TEAM_WORKER_COLUMNS} FROM proj_agent_team_workers WHERE worker_id = ?"
+    );
     let row = sqlx::query(AssertSqlSafe(sql))
-        .bind(run_id)
+        .bind(worker_id)
         .fetch_optional(&mut **transaction)
         .await?;
-    row.as_ref().map(agent_team_run_from_row).transpose()
+    row.as_ref().map(agent_team_worker_from_row).transpose()
 }
 
-async fn list_agent_team_runs_by_status_in_tx(
+async fn list_agent_team_workers_by_status_in_tx(
     transaction: &mut Transaction<'_, Sqlite>,
     parent_thread_id: &str,
-) -> Result<Vec<AgentTeamRunSummary>, CoreError> {
+) -> Result<Vec<AgentTeamWorkerSummary>, CoreError> {
     let sql = format!(
-        "SELECT {AGENT_TEAM_RUN_COLUMNS} FROM proj_agent_team_runs \
+        "SELECT {AGENT_TEAM_WORKER_COLUMNS} FROM proj_agent_team_workers \
          WHERE parent_thread_id = ? AND status IN \
          ('preparing', 'running', 'waiting_approval') \
-         ORDER BY created_at ASC, run_id ASC"
+         ORDER BY created_at ASC, worker_id ASC"
     );
     let rows = sqlx::query(AssertSqlSafe(sql))
         .bind(parent_thread_id)
         .fetch_all(&mut **transaction)
         .await?;
-    rows.iter().map(agent_team_run_from_row).collect()
+    rows.iter().map(agent_team_worker_from_row).collect()
 }
 
-async fn list_queued_agent_team_runs_in_tx(
+async fn list_queued_agent_team_workers_in_tx(
     transaction: &mut Transaction<'_, Sqlite>,
     parent_thread_id: &str,
-) -> Result<Vec<AgentTeamRunSummary>, CoreError> {
+) -> Result<Vec<AgentTeamWorkerSummary>, CoreError> {
     let sql = format!(
-        "SELECT {AGENT_TEAM_RUN_COLUMNS} FROM proj_agent_team_runs \
+        "SELECT {AGENT_TEAM_WORKER_COLUMNS} FROM proj_agent_team_workers \
          WHERE parent_thread_id = ? AND status = 'queued' \
-         ORDER BY created_at ASC, run_id ASC"
+         ORDER BY created_at ASC, worker_id ASC"
     );
     let rows = sqlx::query(AssertSqlSafe(sql))
         .bind(parent_thread_id)
         .fetch_all(&mut **transaction)
         .await?;
-    rows.iter().map(agent_team_run_from_row).collect()
+    rows.iter().map(agent_team_worker_from_row).collect()
 }
 
-async fn load_global_agent_team_policy_in_tx(
+pub(super) async fn load_global_agent_team_policy_in_tx(
     transaction: &mut Transaction<'_, Sqlite>,
 ) -> Result<AgentTeamPolicy, CoreError> {
     let sql = format!("SELECT {AGENT_TEAM_POLICY_COLUMNS} FROM agent_team_policy WHERE id = 1");
@@ -549,80 +553,597 @@ async fn load_agent_team_review_rounds_used_in_tx(
         .map_err(|_| CoreError::Internal("stored review rounds must not be negative".to_owned()))
 }
 
-async fn insert_agent_team_run_in_tx(
+async fn insert_agent_team_worker_in_tx(
     transaction: &mut Transaction<'_, Sqlite>,
-    run: &AgentTeamRunSummary,
+    worker: &AgentTeamWorkerSummary,
 ) -> Result<(), CoreError> {
-    let merge_conflict_json = match &run.merge_conflict {
+    crate::storage::agent_team::insert_agent_team_worker_on(&mut *transaction, worker).await
+}
+
+/// Persist every mutable column of one Agent Worker inside the caller transaction.
+async fn save_agent_team_worker_in_tx(
+    transaction: &mut Transaction<'_, Sqlite>,
+    worker: &AgentTeamWorkerSummary,
+) -> Result<(), CoreError> {
+    let merge_conflict_json = match &worker.merge_conflict {
         Some(conflict) => Some(serde_json::to_string(conflict)?),
         None => None,
     };
-    let usage_json = match &run.usage {
+    let usage_json = match &worker.usage {
         Some(usage) => Some(serde_json::to_string(usage)?),
         None => None,
     };
-    let task_packet_json = serde_json::to_string(&run.task_packet)?;
-    let changed_files_json = serde_json::to_string(&run.changed_files)?;
+    let total_usage_json = match &worker.total_usage {
+        Some(usage) => Some(serde_json::to_string(usage)?),
+        None => None,
+    };
+    let task_packet_json = serde_json::to_string(&worker.task_packet)?;
+    let changed_files_json = serde_json::to_string(&worker.changed_files)?;
+    let verification_results_json = serde_json::to_string(&worker.verification_results)?;
+    let short_id = if worker.short_id.trim().is_empty() {
+        worker.worker_id.chars().take(8).collect::<String>()
+    } else {
+        worker.short_id.clone()
+    };
     sqlx::query(
-        "INSERT INTO proj_agent_team_runs \
-         (run_id, parent_thread_id, parent_turn_id, trigger_source, role_id, title, provider, \
-          provider_session_id, model, reasoning_effort, permission_policy, isolation_mode, \
-          workspace_id, worktree_branch, worktree_merge_state, merge_conflict_json, \
-          task_packet_json, status, verdict, result_summary, error_code, error_message, \
-          usage_json, changed_files_json, review_round, summarized_to_lead, item_count, \
-          last_sequence, created_at, started_at, finished_at, parent_run_id, depth, auto_feedback) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "UPDATE proj_agent_team_workers SET \
+         short_id = ?, agent_id = ?, title = ?, provider = ?, provider_session_id = ?, \
+         model = ?, reasoning_effort = ?, permission_policy = ?, isolation_mode = ?, \
+         workspace_id = ?, worktree_branch = ?, worktree_merge_state = ?, \
+         merge_conflict_json = ?, task_packet_json = ?, status = ?, verdict = ?, \
+         result_summary = ?, error_code = ?, error_message = ?, usage_json = ?, \
+         total_usage_json = ?, changed_files_json = ?, verification_results_json = ?, \
+         routing_note = ?, review_round = ?, summarized_to_lead = ?, consumed_by_wait = ?, \
+         item_count = ?, turn_count = ?, last_sequence = ?, started_at = ?, finished_at = ?, \
+         playbook_run_id = ? \
+         WHERE worker_id = ?",
     )
-    .bind(&run.run_id)
-    .bind(&run.parent_thread_id)
-    .bind(run.parent_turn_id.as_deref())
-    .bind(run.trigger_source.as_str())
-    .bind(run.role_id.as_deref())
-    .bind(&run.title)
-    .bind(&run.provider)
-    .bind(run.provider_session_id.as_deref())
-    .bind(&run.model)
-    .bind(run.reasoning_effort.as_deref())
-    .bind(run.permission_policy.as_str())
-    .bind(run.isolation_mode.as_str())
-    .bind(&run.workspace_id)
-    .bind(run.worktree_branch.as_deref())
-    .bind(run.worktree_merge_state.as_str())
+    .bind(&short_id)
+    .bind(worker.agent_id.as_deref())
+    .bind(&worker.title)
+    .bind(&worker.provider)
+    .bind(worker.provider_session_id.as_deref())
+    .bind(&worker.model)
+    .bind(worker.reasoning_effort.as_deref())
+    .bind(worker.permission_policy.as_str())
+    .bind(worker.isolation_mode.as_str())
+    .bind(&worker.workspace_id)
+    .bind(worker.worktree_branch.as_deref())
+    .bind(worker.worktree_merge_state.as_str())
     .bind(merge_conflict_json.as_deref())
     .bind(&task_packet_json)
-    .bind(run.status.as_str())
-    .bind(run.verdict.map(|verdict| verdict.as_str()))
-    .bind(run.result_summary.as_deref())
-    .bind(run.error_code.as_deref())
-    .bind(run.error_message.as_deref())
+    .bind(worker.status.as_str())
+    .bind(worker.verdict.map(|verdict| verdict.as_str()))
+    .bind(worker.result_summary.as_deref())
+    .bind(worker.error_code.as_deref())
+    .bind(worker.error_message.as_deref())
     .bind(usage_json.as_deref())
+    .bind(total_usage_json.as_deref())
     .bind(&changed_files_json)
-    .bind(i64::from(run.review_round))
-    .bind(i64::from(run.summarized_to_lead))
-    .bind(run.item_count)
-    .bind(run.last_sequence)
-    .bind(run.created_at)
-    .bind(run.started_at)
-    .bind(run.finished_at)
-    .bind(run.parent_run_id.as_deref())
-    .bind(i64::from(run.depth))
-    .bind(i64::from(run.auto_feedback))
+    .bind(&verification_results_json)
+    .bind(worker.routing_note.as_deref())
+    .bind(i64::from(worker.review_round))
+    .bind(i64::from(worker.summarized_to_lead))
+    .bind(i64::from(worker.consumed_by_wait))
+    .bind(worker.item_count)
+    .bind(worker.turn_count)
+    .bind(worker.last_sequence)
+    .bind(worker.started_at)
+    .bind(worker.finished_at)
+    .bind(worker.playbook_run_id.as_deref())
+    .bind(&worker.worker_id)
     .execute(&mut **transaction)
     .await?;
     Ok(())
 }
 
+/// Load the newest structured turn of one worker in the caller transaction.
+async fn latest_worker_turn_in_tx(
+    transaction: &mut Transaction<'_, Sqlite>,
+    worker_id: &str,
+) -> Result<Option<AgentTeamWorkerTurn>, CoreError> {
+    let sql = format!(
+        "SELECT {} FROM proj_agent_team_worker_turns \
+         WHERE worker_id = ? ORDER BY ordinal DESC, created_at DESC, turn_id DESC LIMIT 1",
+        crate::storage::agent_team::AGENT_TEAM_WORKER_TURN_COLUMNS
+    );
+    let row = sqlx::query(AssertSqlSafe(sql))
+        .bind(worker_id)
+        .fetch_optional(&mut **transaction)
+        .await?;
+    row.as_ref()
+        .map(crate::storage::agent_team::agent_team_worker_turn_from_row)
+        .transpose()
+}
+
+/// Load the newest non-terminal structured turn of one worker in the caller transaction.
+async fn active_worker_turn_in_tx(
+    transaction: &mut Transaction<'_, Sqlite>,
+    worker_id: &str,
+) -> Result<Option<AgentTeamWorkerTurn>, CoreError> {
+    let sql = format!(
+        "SELECT {} FROM proj_agent_team_worker_turns \
+         WHERE worker_id = ? AND status NOT IN ('completed', 'failed', 'cancelled', 'interrupted') \
+         ORDER BY ordinal DESC, created_at DESC, turn_id DESC LIMIT 1",
+        crate::storage::agent_team::AGENT_TEAM_WORKER_TURN_COLUMNS
+    );
+    let row = sqlx::query(AssertSqlSafe(sql))
+        .bind(worker_id)
+        .fetch_optional(&mut **transaction)
+        .await?;
+    row.as_ref()
+        .map(crate::storage::agent_team::agent_team_worker_turn_from_row)
+        .transpose()
+}
+
+fn initial_worker_turn(
+    turn_id: &str,
+    worker_id: &str,
+    ordinal: i64,
+    status: braid_protocol::domain::TurnStatus,
+    task_packet: &AgentTeamTaskPacket,
+    fallback_title: &str,
+    now: i64,
+) -> AgentTeamWorkerTurn {
+    let text = if task_packet.goal.trim().is_empty() {
+        fallback_title.to_owned()
+    } else {
+        task_packet.goal.trim().to_owned()
+    };
+    AgentTeamWorkerTurn {
+        turn_id: turn_id.to_owned(),
+        worker_id: worker_id.to_owned(),
+        ordinal,
+        status,
+        user_message: UserMessage {
+            text,
+            attachments: task_packet.attachment_ids.clone(),
+        },
+        created_at: now,
+        ..AgentTeamWorkerTurn::default()
+    }
+}
+
+struct UpstreamWorkerSummary {
+    worker_id: String,
+    short_id: String,
+    title: String,
+    provider: String,
+    status: String,
+    verdict: Option<String>,
+    summary: Option<String>,
+}
+
+fn is_review_write_worker(worker: &AgentTeamWorkerSummary) -> bool {
+    matches!(
+        worker.permission_policy,
+        AgentTeamPermissionPolicy::AutoWrite
+            | AgentTeamPermissionPolicy::IsolatedWrite
+            | AgentTeamPermissionPolicy::FullAccess
+    )
+}
+
+async fn normalize_upstream_worker_ids_in_tx(
+    transaction: &mut Transaction<'_, Sqlite>,
+    thread_id: &str,
+    task_packet: &AgentTeamTaskPacket,
+) -> Result<(), CoreError> {
+    let mut seen = Vec::new();
+    for raw in &task_packet.upstream_worker_ids {
+        let id = raw.trim();
+        if id.is_empty() || seen.iter().any(|existing| existing == id) {
+            continue;
+        }
+        let Some(worker) = load_agent_team_worker_in_tx(transaction, id).await? else {
+            return Err(CoreError::InvalidInput(format!(
+                "upstream Agent Worker `{id}` does not exist"
+            )));
+        };
+        if worker.parent_thread_id != thread_id {
+            return Err(CoreError::InvalidInput(format!(
+                "upstream Agent Worker `{id}` belongs to another thread"
+            )));
+        }
+        seen.push(id.to_owned());
+    }
+    Ok(())
+}
+
+async fn load_upstream_worker_summaries_in_tx(
+    transaction: &mut Transaction<'_, Sqlite>,
+    thread_id: &str,
+    task_packet: &mut AgentTeamTaskPacket,
+) -> Result<Vec<UpstreamWorkerSummary>, CoreError> {
+    let mut normalized = Vec::new();
+    for raw in &task_packet.upstream_worker_ids {
+        let id = raw.trim();
+        if id.is_empty() || normalized.iter().any(|existing: &String| existing == id) {
+            continue;
+        }
+        normalized.push(id.to_owned());
+    }
+    task_packet.upstream_worker_ids = normalized;
+    let mut summaries = Vec::with_capacity(task_packet.upstream_worker_ids.len());
+    for worker_id in &task_packet.upstream_worker_ids {
+        let Some(worker) = load_agent_team_worker_in_tx(transaction, worker_id).await? else {
+            continue;
+        };
+        if worker.parent_thread_id != thread_id {
+            continue;
+        }
+        summaries.push(UpstreamWorkerSummary {
+            worker_id: worker.worker_id.clone(),
+            short_id: if worker.short_id.trim().is_empty() {
+                worker.worker_id.chars().take(8).collect()
+            } else {
+                worker.short_id.clone()
+            },
+            title: worker.title.clone(),
+            provider: worker.provider.clone(),
+            status: worker.status.as_str().to_owned(),
+            verdict: worker.verdict.map(|verdict| verdict.as_str().to_owned()),
+            summary: worker
+                .result_summary
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(|value| truncate_chars(value, 400)),
+        });
+    }
+    Ok(summaries)
+}
+
+fn build_avoid_providers(
+    upstream_summaries: &[UpstreamWorkerSummary],
+    thread_provider: &str,
+    caller_parent: Option<&AgentTeamWorkerSummary>,
+) -> Vec<String> {
+    let mut avoid: Vec<String> = Vec::new();
+    let mut push = |provider: &str| {
+        let provider = provider.trim();
+        if provider.is_empty() {
+            return;
+        }
+        if !avoid
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(provider))
+        {
+            avoid.push(provider.to_owned());
+        }
+    };
+    for upstream in upstream_summaries {
+        push(&upstream.provider);
+    }
+    if let Some(parent) = caller_parent {
+        push(&parent.provider);
+    }
+    push(thread_provider);
+    avoid
+}
+
+async fn resolve_review_source_worker_in_tx(
+    transaction: &mut Transaction<'_, Sqlite>,
+    thread_id: &str,
+    task_packet: &mut AgentTeamTaskPacket,
+) -> Result<(), CoreError> {
+    if let Some(source_id) = task_packet
+        .workspace_from_worker_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    {
+        let Some(source) = load_agent_team_worker_in_tx(transaction, source_id).await? else {
+            return Err(CoreError::InvalidInput(format!(
+                "review workspace source worker `{source_id}` does not exist"
+            )));
+        };
+        if source.parent_thread_id != thread_id {
+            return Err(CoreError::InvalidInput(format!(
+                "review workspace source worker `{source_id}` belongs to another thread"
+            )));
+        }
+        task_packet.workspace_from_worker_id = Some(source.worker_id);
+        return Ok(());
+    }
+    let sql = format!(
+        "SELECT {AGENT_TEAM_WORKER_COLUMNS} FROM proj_agent_team_workers \
+         WHERE parent_thread_id = ? AND isolation_mode = 'isolated_worktree' \
+           AND worktree_merge_state = 'pending' \
+           AND status NOT IN ('cancelled', 'interrupted') \
+         ORDER BY created_at DESC, worker_id DESC"
+    );
+    let rows = sqlx::query(AssertSqlSafe(sql))
+        .bind(thread_id)
+        .fetch_all(&mut **transaction)
+        .await?;
+    for row in &rows {
+        let worker = agent_team_worker_from_row(row)?;
+        if is_review_write_worker(&worker) {
+            task_packet.workspace_from_worker_id = Some(worker.worker_id);
+            break;
+        }
+    }
+    Ok(())
+}
+
+async fn enrich_task_packet_context_in_tx(
+    transaction: &mut Transaction<'_, Sqlite>,
+    thread: &Thread,
+    task_packet: &mut AgentTeamTaskPacket,
+    parent_turn_id: Option<&str>,
+    direct_main_session: bool,
+    upstream_summaries: &[UpstreamWorkerSummary],
+    now: i64,
+) -> Result<(), CoreError> {
+    if matches!(
+        task_packet.parent_context_mode,
+        braid_protocol::agent_team::AgentTeamParentContextMode::Unknown
+            | braid_protocol::agent_team::AgentTeamParentContextMode::None
+    ) && direct_main_session
+    {
+        task_packet.parent_context_mode =
+            braid_protocol::agent_team::AgentTeamParentContextMode::SummaryAndPinnedArtifacts;
+    }
+
+    if task_packet.attachment_ids.is_empty() {
+        let selected = match parent_turn_id {
+            Some(parent_turn_id) => load_turn(transaction, parent_turn_id).await?,
+            None => list_turns(transaction, &thread.thread_id).await?.pop(),
+        };
+        if let Some(turn) = selected {
+            task_packet.attachment_ids = turn.user_message.attachments.clone();
+        }
+    }
+
+    let pinned_sql = "SELECT artifact_id, title, path FROM proj_thread_artifacts \
+                      WHERE thread_id = ? AND pinned = 1 ORDER BY created_at ASC, artifact_id ASC";
+    let pinned_rows = sqlx::query(pinned_sql)
+        .bind(&thread.thread_id)
+        .fetch_all(&mut **transaction)
+        .await?;
+    let mut pinned = Vec::new();
+    for row in &pinned_rows {
+        let id: String = row.try_get("artifact_id")?;
+        let title: String = row.try_get("title")?;
+        let path: String = row.try_get("path")?;
+        pinned.push((id, title, path));
+    }
+    let include_pinned = matches!(
+        task_packet.parent_context_mode,
+        braid_protocol::agent_team::AgentTeamParentContextMode::PinnedArtifacts
+            | braid_protocol::agent_team::AgentTeamParentContextMode::SummaryAndPinnedArtifacts
+            | braid_protocol::agent_team::AgentTeamParentContextMode::Unknown
+            | braid_protocol::agent_team::AgentTeamParentContextMode::None
+    );
+    if (task_packet.artifact_refs.is_empty() || include_pinned) && !pinned.is_empty() {
+        for (id, _, _) in &pinned {
+            if !task_packet
+                .artifact_refs
+                .iter()
+                .any(|existing| existing == id)
+            {
+                task_packet.artifact_refs.push(id.clone());
+            }
+        }
+    }
+
+    let has_digest = task_packet
+        .handoff_digest
+        .as_deref()
+        .is_some_and(|value| !value.trim().is_empty());
+    if !has_digest {
+        let mut lines = Vec::new();
+        let goal = task_packet.goal.trim();
+        if !goal.is_empty() {
+            lines.push(format!("Task: {}", truncate_chars(goal, 300)));
+        }
+        let include_summary = matches!(
+            task_packet.parent_context_mode,
+            braid_protocol::agent_team::AgentTeamParentContextMode::Summary
+                | braid_protocol::agent_team::AgentTeamParentContextMode::SummaryAndPinnedArtifacts
+                | braid_protocol::agent_team::AgentTeamParentContextMode::Unknown
+                | braid_protocol::agent_team::AgentTeamParentContextMode::None
+        );
+        if include_summary {
+            let turns = list_turns(transaction, &thread.thread_id).await?;
+            let mut consensus = Vec::new();
+            for turn in turns
+                .iter()
+                .filter(|turn| turn.status == braid_protocol::domain::TurnStatus::Completed)
+                .rev()
+            {
+                let text = turn
+                    .assistant_message
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty())
+                    .or_else(|| {
+                        let user = turn.user_message.text.trim();
+                        (!user.is_empty()).then_some(user)
+                    });
+                if let Some(text) = text {
+                    consensus.push(format!(
+                        "- [turn {}] {}",
+                        turn.ordinal,
+                        truncate_chars(text, 320)
+                    ));
+                    if consensus.len() >= 3 {
+                        break;
+                    }
+                }
+            }
+            consensus.reverse();
+            if !consensus.is_empty() {
+                lines.push("Main Session Consensus:\n".to_owned() + &consensus.join("\n"));
+            }
+        }
+        if !task_packet.artifact_refs.is_empty() {
+            let mut entries = Vec::new();
+            for artifact_id in &task_packet.artifact_refs {
+                let query = "SELECT title, path FROM proj_thread_artifacts \
+                             WHERE thread_id = ? AND artifact_id = ?";
+                let row = sqlx::query(query)
+                    .bind(&thread.thread_id)
+                    .bind(artifact_id)
+                    .fetch_optional(&mut **transaction)
+                    .await?;
+                if let Some(row) = row {
+                    let title: String = row.try_get("title")?;
+                    let path: String = row.try_get("path")?;
+                    entries.push(format!("- {title} ({path})"));
+                } else {
+                    entries.push(format!("- {artifact_id}"));
+                }
+            }
+            lines.push("Pinned Artifacts:\n".to_owned() + &entries.join("\n"));
+        }
+        if !upstream_summaries.is_empty() {
+            let entries: Vec<String> = upstream_summaries
+                .iter()
+                .map(|upstream| {
+                    let mut entry = format!(
+                        "- @worker:{} `{}` ({} / {}) [{}]",
+                        upstream.short_id,
+                        upstream.title,
+                        upstream.status,
+                        upstream.provider,
+                        upstream.worker_id
+                    );
+                    if let Some(verdict) = &upstream.verdict {
+                        entry.push_str(&format!(" verdict={verdict}"));
+                    }
+                    if let Some(summary) = &upstream.summary {
+                        entry.push_str(&format!(": {summary}"));
+                    }
+                    entry
+                })
+                .collect();
+            lines.push("Upstream Workers:\n".to_owned() + &entries.join("\n"));
+        }
+        if !task_packet.attachment_ids.is_empty() {
+            let mut entries = Vec::new();
+            for attachment_id in &task_packet.attachment_ids {
+                let query = "SELECT filename FROM attachments \
+                             WHERE thread_id = ? AND attachment_id = ?";
+                let filename: Option<String> = sqlx::query_scalar(query)
+                    .bind(&thread.thread_id)
+                    .bind(attachment_id)
+                    .fetch_optional(&mut **transaction)
+                    .await?;
+                entries.push(match filename {
+                    Some(filename) => format!("- {attachment_id} ({filename})"),
+                    None => format!("- {attachment_id}"),
+                });
+            }
+            lines.push("Attachments:\n".to_owned() + &entries.join("\n"));
+        }
+        if !lines.is_empty() {
+            task_packet.handoff_digest = Some(truncate_chars(&lines.join("\n\n"), 6000));
+        }
+    }
+    let _ = now;
+    Ok(())
+}
+
+async fn insert_delegation_record_turn_in_tx(
+    transaction: &mut Transaction<'_, Sqlite>,
+    thread: &Thread,
+    workers: &[AgentTeamWorkerSummary],
+    now: i64,
+) -> Result<Option<Turn>, CoreError> {
+    if workers.is_empty() {
+        return Ok(None);
+    }
+    let turns = list_turns(transaction, &thread.thread_id).await?;
+    let ordinal = turns.iter().map(|turn| turn.ordinal).max().unwrap_or(0) + 1;
+    let mention = workers
+        .iter()
+        .map(|worker| {
+            let agent = worker.agent_id.as_deref().unwrap_or("worker");
+            format!("@{}", agent)
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    let goal = workers
+        .first()
+        .map(|worker| worker.task_packet.goal.trim().to_owned())
+        .filter(|goal| !goal.is_empty())
+        .unwrap_or_else(|| "Delegated Agent Worker task".to_owned());
+    let mut turn = build_turn(
+        &thread.thread_id,
+        ordinal,
+        braid_protocol::domain::TurnStatus::Completed,
+        None,
+        None,
+        thread.provider.clone(),
+        thread.model.clone(),
+        thread.reasoning_effort.clone(),
+        UserMessage {
+            text: format!("[Agent Team delegation] {mention} {goal}"),
+            attachments: workers
+                .first()
+                .map(|worker| worker.task_packet.attachment_ids.clone())
+                .unwrap_or_default(),
+        },
+        now,
+    );
+    let summary = workers
+        .iter()
+        .map(|worker| {
+            format!(
+                "- @worker:{} {} ({})",
+                if worker.short_id.trim().is_empty() {
+                    worker.worker_id.chars().take(8).collect()
+                } else {
+                    worker.short_id.clone()
+                },
+                worker.title,
+                worker.agent_id.as_deref().unwrap_or("direct")
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    turn.origin = Some(TurnOrigin::User);
+    turn.status = braid_protocol::domain::TurnStatus::Completed;
+    turn.started_at = Some(now);
+    turn.finished_at = Some(now);
+    turn.assistant_message = Some(format!("Delegated to Agent Worker(s):\n{summary}"));
+    insert_turn(transaction, &turn).await?;
+    sqlx::query(
+        "UPDATE proj_turns SET status = 'completed', started_at = ?, finished_at = ?, \
+         assistant_message = ? WHERE turn_id = ?",
+    )
+    .bind(now)
+    .bind(now)
+    .bind(turn.assistant_message.as_deref())
+    .bind(&turn.turn_id)
+    .execute(&mut **transaction)
+    .await?;
+    Ok(Some(turn))
+}
+
+fn truncate_chars(value: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    for (index, character) in value.chars().enumerate() {
+        if index >= max_chars {
+            out.push('…');
+            break;
+        }
+        out.push(character);
+    }
+    out
+}
 async fn insert_agent_team_item_in_tx(
     transaction: &mut Transaction<'_, Sqlite>,
-    run_id: &str,
-    kind: AgentTeamItemKind,
+    worker_id: &str,
+    kind: AgentTeamWorkerItemKind,
     text: &str,
     tool_name: Option<&str>,
     created_at: i64,
-) -> Result<AgentTeamRunItem, CoreError> {
+) -> Result<AgentTeamWorkerItem, CoreError> {
     let last_sequence: Option<i64> =
-        sqlx::query_scalar("SELECT last_sequence FROM proj_agent_team_runs WHERE run_id = ?")
-            .bind(run_id)
+        sqlx::query_scalar("SELECT last_sequence FROM proj_agent_team_workers WHERE worker_id = ?")
+            .bind(worker_id)
             .fetch_optional(&mut **transaction)
             .await?;
     let Some(last_sequence) = last_sequence else {
@@ -631,10 +1152,10 @@ async fn insert_agent_team_item_in_tx(
     let next_sequence = last_sequence.saturating_add(1);
     sqlx::query(
         "INSERT INTO proj_agent_team_items \
-         (run_id, sequence, kind, text, tool_name, created_at) \
+         (worker_id, sequence, kind, text, tool_name, created_at) \
          VALUES (?, ?, ?, ?, ?, ?)",
     )
-    .bind(run_id)
+    .bind(worker_id)
     .bind(next_sequence)
     .bind(kind.as_str())
     .bind(text)
@@ -643,15 +1164,15 @@ async fn insert_agent_team_item_in_tx(
     .execute(&mut **transaction)
     .await?;
     sqlx::query(
-        "UPDATE proj_agent_team_runs SET item_count = item_count + 1, last_sequence = ? \
-         WHERE run_id = ?",
+        "UPDATE proj_agent_team_workers SET item_count = item_count + 1, last_sequence = ? \
+         WHERE worker_id = ?",
     )
     .bind(next_sequence)
-    .bind(run_id)
+    .bind(worker_id)
     .execute(&mut **transaction)
     .await?;
-    Ok(AgentTeamRunItem {
-        run_id: run_id.to_owned(),
+    Ok(AgentTeamWorkerItem {
+        worker_id: worker_id.to_owned(),
         sequence: next_sequence,
         kind,
         text: text.to_owned(),
@@ -662,16 +1183,16 @@ async fn insert_agent_team_item_in_tx(
 
 async fn cancel_agent_team_pending_approvals_in_tx(
     transaction: &mut Transaction<'_, Sqlite>,
-    run_id: &str,
+    worker_id: &str,
     now: i64,
 ) -> Result<Vec<Approval>, CoreError> {
     let sql = format!(
         "SELECT {APPROVAL_COLUMNS} FROM proj_approvals \
-         WHERE agent_team_run_id = ? AND status = 'pending' \
+         WHERE agent_team_worker_id = ? AND status = 'pending' \
          ORDER BY created_at, approval_id"
     );
     let rows = sqlx::query(AssertSqlSafe(sql))
-        .bind(run_id)
+        .bind(worker_id)
         .fetch_all(&mut **transaction)
         .await?;
     let decision = ApprovalDecision {
@@ -703,50 +1224,50 @@ async fn cancel_agent_team_pending_approvals_in_tx(
 }
 
 /// Cancel every active or queued Agent Team child run of a thread inside a caller transaction.
-pub(super) async fn cancel_agent_team_runs_for_thread_in_tx(
+pub(super) async fn cancel_agent_team_workers_for_thread_in_tx(
     transaction: &mut Transaction<'_, Sqlite>,
     parent_thread_id: &str,
     now: i64,
-) -> Result<(Vec<AgentTeamRunSummary>, Vec<Approval>), CoreError> {
+) -> Result<(Vec<AgentTeamWorkerSummary>, Vec<Approval>), CoreError> {
     let sql = format!(
-        "SELECT {AGENT_TEAM_RUN_COLUMNS} FROM proj_agent_team_runs \
+        "SELECT {AGENT_TEAM_WORKER_COLUMNS} FROM proj_agent_team_workers \
          WHERE parent_thread_id = ? AND status IN \
          ('queued', 'preparing', 'running', 'waiting_approval') \
-         ORDER BY created_at ASC, run_id ASC"
+         ORDER BY created_at ASC, worker_id ASC"
     );
     let rows = sqlx::query(AssertSqlSafe(sql))
         .bind(parent_thread_id)
         .fetch_all(&mut **transaction)
         .await?;
-    let mut runs = Vec::with_capacity(rows.len());
+    let mut workers = Vec::with_capacity(rows.len());
     let mut approvals = Vec::new();
     for row in &rows {
-        let mut run = agent_team_run_from_row(row)?;
+        let mut run = agent_team_worker_from_row(row)?;
         let cancelled = sqlx::query(
-            "UPDATE proj_agent_team_runs SET status = 'cancelled', finished_at = ? \
-             WHERE run_id = ? AND status NOT IN \
+            "UPDATE proj_agent_team_workers SET status = 'cancelled', finished_at = ? \
+             WHERE worker_id = ? AND status NOT IN \
              ('completed', 'failed', 'cancelled', 'interrupted')",
         )
         .bind(now)
-        .bind(&run.run_id)
+        .bind(&run.worker_id)
         .execute(&mut **transaction)
         .await?;
         if cancelled.rows_affected() == 0 {
             continue;
         }
-        run.status = AgentTeamRunStatus::Cancelled;
+        run.status = AgentTeamWorkerStatus::Cancelled;
         run.finished_at = Some(now);
         approvals.extend(
-            cancel_agent_team_pending_approvals_in_tx(transaction, &run.run_id, now).await?,
+            cancel_agent_team_pending_approvals_in_tx(transaction, &run.worker_id, now).await?,
         );
-        runs.push(run);
+        workers.push(run);
     }
-    Ok((runs, approvals))
+    Ok((workers, approvals))
 }
 
 struct ResolvedAgentTeamTarget {
-    role_id: Option<String>,
-    role_display_name: Option<String>,
+    agent_id: Option<String>,
+    agent_display_name: Option<String>,
     title: Option<String>,
     provider: String,
     model: String,
@@ -755,43 +1276,17 @@ struct ResolvedAgentTeamTarget {
     task_packet: AgentTeamTaskPacket,
     is_review: bool,
     auto_feedback: Option<bool>,
-}
-
-/// Clamp a child run's permission policy to what its delegating parent may grant.
-///
-/// A read-only parent can never dispatch a writing child, an isolated-write parent keeps write
-/// children inside their own worktree, and an auto-write parent cannot widen a child to full
-/// access. Only a full-access parent may grant the requested full-access policy.
-fn clamp_child_permission(
-    parent: AgentTeamPermissionPolicy,
-    child: AgentTeamPermissionPolicy,
-) -> AgentTeamPermissionPolicy {
-    let child = match child {
-        AgentTeamPermissionPolicy::Unknown => AgentTeamPermissionPolicy::ReadOnly,
-        other => other,
-    };
-    match parent {
-        AgentTeamPermissionPolicy::ReadOnly | AgentTeamPermissionPolicy::Unknown => {
-            AgentTeamPermissionPolicy::ReadOnly
-        }
-        AgentTeamPermissionPolicy::IsolatedWrite => match child {
-            AgentTeamPermissionPolicy::AutoWrite
-            | AgentTeamPermissionPolicy::IsolatedWrite
-            | AgentTeamPermissionPolicy::FullAccess => AgentTeamPermissionPolicy::IsolatedWrite,
-            _ => AgentTeamPermissionPolicy::ReadOnly,
-        },
-        AgentTeamPermissionPolicy::AutoWrite => match child {
-            AgentTeamPermissionPolicy::FullAccess => AgentTeamPermissionPolicy::AutoWrite,
-            other => other,
-        },
-        AgentTeamPermissionPolicy::FullAccess => child,
-    }
+    routing_note: Option<String>,
+    requested_isolation: Option<AgentTeamIsolationMode>,
 }
 
 /// Whether a run targeted by a caller is inside that caller's direct child subtree.
-fn agent_team_run_in_caller_scope(run: &AgentTeamRunSummary, caller_run_id: Option<&str>) -> bool {
+fn agent_team_worker_in_caller_scope(
+    run: &AgentTeamWorkerSummary,
+    caller_run_id: Option<&str>,
+) -> bool {
     match caller_run_id {
-        Some(parent_run_id) => run.parent_run_id.as_deref() == Some(parent_run_id),
+        Some(parent_worker_id) => run.parent_worker_id.as_deref() == Some(parent_worker_id),
         None => true,
     }
 }
@@ -813,7 +1308,7 @@ fn default_model_for_provider(
 }
 
 fn default_title_for_target(
-    role_display_name: Option<&str>,
+    agent_display_name: Option<&str>,
     provider: &str,
     task_packet: &AgentTeamTaskPacket,
 ) -> String {
@@ -831,15 +1326,15 @@ fn default_title_for_target(
         }
         return goal[..end].to_owned();
     }
-    if let Some(display) = role_display_name.filter(|name| !name.trim().is_empty()) {
+    if let Some(display) = agent_display_name.filter(|name| !name.trim().is_empty()) {
         return format!("{} run", display.trim());
     }
     format!("{provider} run")
 }
 
-fn synthetic_agent_team_profile(run: &AgentTeamRunSummary) -> AgentTeamRoleProfile {
-    AgentTeamRoleProfile {
-        role_id: run.role_id.clone().unwrap_or_else(|| "custom".to_owned()),
+fn synthetic_agent_team_profile(run: &AgentTeamWorkerSummary) -> AgentTeamAgentProfile {
+    AgentTeamAgentProfile {
+        agent_id: run.agent_id.clone().unwrap_or_else(|| "custom".to_owned()),
         display_name: run.title.clone(),
         builtin: false,
         provider: run.provider.clone(),
@@ -851,22 +1346,6 @@ fn synthetic_agent_team_profile(run: &AgentTeamRunSummary) -> AgentTeamRoleProfi
         updated_at: run.created_at,
         can_delegate: false,
         max_child_depth: 0,
-    }
-}
-
-fn parse_verdict(expected: Option<&str>) -> AgentTeamVerdict {
-    match expected
-        .map(str::trim)
-        .unwrap_or_default()
-        .to_ascii_lowercase()
-        .replace(['-', ' '], "_")
-        .as_str()
-    {
-        "blocked" => AgentTeamVerdict::Blocked,
-        "gap" => AgentTeamVerdict::Gap,
-        "approved" => AgentTeamVerdict::Approved,
-        "changes_requested" => AgentTeamVerdict::ChangesRequested,
-        _ => AgentTeamVerdict::Done,
     }
 }
 
@@ -1314,12 +1793,12 @@ struct PlannedAgentTeamFeedback {
 }
 
 /// Build the structured lead feedback message for one finished Agent Team run.
-fn agent_team_feedback_message(run: &AgentTeamRunSummary) -> String {
+fn agent_team_feedback_message(run: &AgentTeamWorkerSummary) -> String {
     let mut message = format!(
-        "[Agent Team feedback: {} ({})]\nRole: {}\nProvider: {} / {}\nStatus: {}\n",
+        "[Agent Team feedback: {} ({})]\nAgent: {}\nProvider: {} / {}\nStatus: {}\n",
         run.title,
-        run.run_id,
-        run.role_id.as_deref().unwrap_or("direct"),
+        run.worker_id,
+        run.agent_id.as_deref().unwrap_or("direct"),
         run.provider,
         run.model,
         run.status.as_str(),
@@ -1368,16 +1847,20 @@ impl Actor {
         }
     }
 
-    pub(super) async fn handle_agent_team_run_history(
+    pub(super) async fn handle_agent_team_worker_history(
         &self,
         command_id: String,
-        params: AgentTeamRunHistoryParams,
+        params: AgentTeamWorkerHistoryParams,
         caller_run_id: Option<&str>,
     ) -> Result<CommandResponse, CoreError> {
-        let run = match self.storage.get_agent_team_run(&params.run_id).await? {
+        let run = match self
+            .storage
+            .get_agent_team_worker(&params.worker_id)
+            .await?
+        {
             Some(run)
                 if run.parent_thread_id == params.thread_id
-                    && agent_team_run_in_caller_scope(&run, caller_run_id) =>
+                    && agent_team_worker_in_caller_scope(&run, caller_run_id) =>
             {
                 run
             }
@@ -1385,7 +1868,7 @@ impl Actor {
                 return Ok(rejected_response(
                     command_id,
                     ErrorCode::NotFound,
-                    format!("agent_team run `{}` not found", params.run_id),
+                    format!("agent_team run `{}` not found", params.worker_id),
                 ));
             }
         };
@@ -1393,7 +1876,7 @@ impl Actor {
         let after_sequence = params.after_sequence.max(0);
         let (items, has_more) = self
             .storage
-            .list_agent_team_items(&run.run_id, after_sequence, limit)
+            .list_agent_team_worker_items(&run.worker_id, after_sequence, limit)
             .await?;
         let next_after_sequence = items
             .last()
@@ -1402,8 +1885,8 @@ impl Actor {
         Ok(CommandResponse {
             command_id,
             status: CommandStatus::Accepted,
-            data: serde_json::to_value(AgentTeamRunHistoryResult {
-                run_id: run.run_id,
+            data: serde_json::to_value(AgentTeamWorkerHistoryResult {
+                worker_id: run.worker_id,
                 items,
                 has_more,
                 next_after_sequence,
@@ -1412,12 +1895,233 @@ impl Actor {
         })
     }
 
-    pub(super) async fn plan_agent_team_run_spawn(
+    pub(super) async fn handle_thread_artifact_list(
+        &self,
+        command_id: String,
+        params: ThreadArtifactListParams,
+    ) -> Result<CommandResponse, CoreError> {
+        if self.storage.get_thread(&params.thread_id).await?.is_none() {
+            return Ok(rejected_response(
+                command_id,
+                ErrorCode::NotFound,
+                format!("thread `{}` not found", params.thread_id),
+            ));
+        }
+        let artifacts = self
+            .storage
+            .list_thread_artifacts(&params.thread_id)
+            .await?;
+        Ok(CommandResponse {
+            command_id,
+            status: CommandStatus::Accepted,
+            data: serde_json::to_value(ThreadArtifactListResult { artifacts })?,
+            error: None,
+        })
+    }
+
+    pub(super) async fn plan_thread_artifact_upsert(
         &self,
         transaction: &mut Transaction<'_, Sqlite>,
-        params: AgentTeamRunSpawnParams,
+        params: ThreadArtifactUpsertParams,
+        now: i64,
+    ) -> Result<Outcome, CoreError> {
+        if load_thread(transaction, &params.thread_id).await?.is_none() {
+            return Ok(Outcome::rejected_with(
+                &params.thread_id,
+                ErrorCode::NotFound,
+                format!("thread `{}` not found", params.thread_id),
+            ));
+        }
+        let input = crate::storage::ThreadArtifactUpsert {
+            artifact_id: params.artifact_id.as_deref(),
+            path: &params.path,
+            title: &params.title,
+            kind: params.kind,
+            source: params.source,
+            source_worker_id: params.source_worker_id.as_deref(),
+            pinned: params.pinned,
+        };
+        let artifact = match crate::storage::artifacts::upsert_thread_artifact_on(
+            transaction,
+            &params.thread_id,
+            &input,
+            now,
+        )
+        .await
+        {
+            Ok(artifact) => artifact,
+            Err(CoreError::InvalidInput(message)) => {
+                return Ok(Outcome::rejected_with(
+                    &params.thread_id,
+                    ErrorCode::InvalidRequest,
+                    message,
+                ));
+            }
+            Err(CoreError::NotFound) => {
+                return Ok(Outcome::rejected_with(
+                    &params.thread_id,
+                    ErrorCode::NotFound,
+                    format!("thread `{}` not found", params.thread_id),
+                ));
+            }
+            Err(error) => return Err(error),
+        };
+        let mut outcome = Outcome::accepted(&params.thread_id);
+        outcome.events.push((
+            "thread_artifact_updated",
+            ServerEvent::ThreadArtifactUpdated {
+                artifact: artifact.clone(),
+            },
+        ));
+        outcome.data = serde_json::to_value(ThreadArtifactUpsertResult { artifact })?;
+        Ok(outcome)
+    }
+
+    pub(super) async fn plan_thread_artifact_set_pinned(
+        &self,
+        transaction: &mut Transaction<'_, Sqlite>,
+        params: ThreadArtifactSetPinnedParams,
+        now: i64,
+    ) -> Result<Outcome, CoreError> {
+        let affected = sqlx::query(
+            "UPDATE proj_thread_artifacts SET pinned = ?, updated_at = ? \
+             WHERE artifact_id = ? AND thread_id = ?",
+        )
+        .bind(i64::from(params.pinned))
+        .bind(now)
+        .bind(&params.artifact_id)
+        .bind(&params.thread_id)
+        .execute(&mut **transaction)
+        .await?
+        .rows_affected();
+        let sql = format!(
+            "SELECT {} FROM proj_thread_artifacts WHERE artifact_id = ? AND thread_id = ?",
+            crate::storage::artifacts::THREAD_ARTIFACT_COLUMNS
+        );
+        let row = sqlx::query(AssertSqlSafe(sql))
+            .bind(&params.artifact_id)
+            .bind(&params.thread_id)
+            .fetch_optional(&mut **transaction)
+            .await?;
+        let Some(row) = row else {
+            return Ok(Outcome::rejected_with(
+                &params.thread_id,
+                ErrorCode::NotFound,
+                format!("thread artifact `{}` not found", params.artifact_id),
+            ));
+        };
+        let _ = affected;
+        let artifact = crate::storage::artifacts::thread_artifact_from_row(&row)?;
+        let mut outcome = Outcome::accepted(&params.thread_id);
+        outcome.events.push((
+            "thread_artifact_updated",
+            ServerEvent::ThreadArtifactUpdated {
+                artifact: artifact.clone(),
+            },
+        ));
+        outcome.data = serde_json::to_value(ThreadArtifactSetPinnedResult { artifact })?;
+        Ok(outcome)
+    }
+
+    pub(super) async fn plan_thread_artifact_delete(
+        &self,
+        transaction: &mut Transaction<'_, Sqlite>,
+        params: ThreadArtifactDeleteParams,
+        _now: i64,
+    ) -> Result<Outcome, CoreError> {
+        let affected = sqlx::query(
+            "DELETE FROM proj_thread_artifacts WHERE artifact_id = ? AND thread_id = ?",
+        )
+        .bind(&params.artifact_id)
+        .bind(&params.thread_id)
+        .execute(&mut **transaction)
+        .await?
+        .rows_affected();
+        if affected == 0 {
+            return Ok(Outcome::rejected_with(
+                &params.thread_id,
+                ErrorCode::NotFound,
+                format!("thread artifact `{}` not found", params.artifact_id),
+            ));
+        }
+        let mut outcome = Outcome::accepted(&params.thread_id);
+        outcome.events.push((
+            "thread_artifact_deleted",
+            ServerEvent::ThreadArtifactDeleted {
+                thread_id: params.thread_id,
+                artifact_id: params.artifact_id,
+            },
+        ));
+        outcome.data = serde_json::to_value(ThreadArtifactDeleteResult { deleted: true })?;
+        Ok(outcome)
+    }
+
+    pub(super) async fn handle_agent_team_worker_turns(
+        &self,
+        command_id: String,
+        params: braid_protocol::rpc::AgentTeamWorkerTurnsParams,
+        caller_worker_id: Option<&str>,
+    ) -> Result<CommandResponse, CoreError> {
+        let Some(worker) = self
+            .storage
+            .get_agent_team_worker(&params.worker_id)
+            .await?
+        else {
+            return Ok(rejected_response(
+                command_id,
+                ErrorCode::NotFound,
+                format!("agent_team worker `{}` not found", params.worker_id),
+            ));
+        };
+        if worker.parent_thread_id != params.thread_id
+            || !agent_team_worker_in_caller_scope(&worker, caller_worker_id)
+        {
+            return Ok(rejected_response(
+                command_id,
+                ErrorCode::NotFound,
+                format!("agent_team worker `{}` not found", params.worker_id),
+            ));
+        }
+        let turns = self
+            .storage
+            .list_agent_team_worker_turns(&worker.worker_id)
+            .await?;
+        let hot = self
+            .worker_turn_states
+            .lock_or_recover()
+            .get(&worker.worker_id)
+            .map(|state| state.buffer.hot_snapshot());
+        Ok(CommandResponse {
+            command_id,
+            status: CommandStatus::Accepted,
+            data: serde_json::to_value(braid_protocol::rpc::AgentTeamWorkerTurnsResult {
+                worker_id: worker.worker_id,
+                turns,
+                hot,
+            })?,
+            error: None,
+        })
+    }
+
+    pub(super) async fn plan_agent_team_worker_spawn(
+        &self,
+        transaction: &mut Transaction<'_, Sqlite>,
+        params: AgentTeamWorkerSpawnParams,
         now: i64,
         caller_run_id: Option<String>,
+    ) -> Result<Outcome, CoreError> {
+        self.plan_agent_team_worker_spawn_inner(transaction, params, now, caller_run_id, None)
+            .await
+    }
+
+    /// Shared spawn planner used by the public spawn command and playbook stages.
+    pub(super) async fn plan_agent_team_worker_spawn_inner(
+        &self,
+        transaction: &mut Transaction<'_, Sqlite>,
+        params: AgentTeamWorkerSpawnParams,
+        now: i64,
+        caller_run_id: Option<String>,
+        playbook_run_id: Option<String>,
     ) -> Result<Outcome, CoreError> {
         let Some(mut thread) = load_thread(transaction, &params.thread_id).await? else {
             return Ok(thread_not_found(&params.thread_id));
@@ -1426,14 +2130,14 @@ impl Actor {
             return Ok(Outcome::rejected_with(
                 &params.thread_id,
                 ErrorCode::InvalidState,
-                "an archived thread cannot spawn Agent Team runs",
+                "an archived thread cannot spawn Agent Team workers",
             ));
         }
         if params.targets.is_empty() {
             return Ok(Outcome::rejected_with(
                 &params.thread_id,
                 ErrorCode::ValidationFailed,
-                "at least one Agent Team run target is required",
+                "at least one Agent Team worker target is required",
             ));
         }
         let permission_mode_changed = match params.permission_mode {
@@ -1453,15 +2157,16 @@ impl Actor {
             _ => false,
         };
         let summaries = self.providers.summaries();
-        let records = list_role_records_in_tx(transaction).await?;
+        let records = list_agent_records_in_tx(transaction).await?;
         let caller_parent = match caller_run_id.as_deref() {
-            Some(parent_run_id) => {
-                let Some(parent) = load_agent_team_run_in_tx(transaction, parent_run_id).await?
+            Some(parent_worker_id) => {
+                let Some(parent) =
+                    load_agent_team_worker_in_tx(transaction, parent_worker_id).await?
                 else {
                     return Ok(Outcome::rejected_with(
                         &params.thread_id,
                         ErrorCode::NotFound,
-                        format!("parent agent_team run `{parent_run_id}` not found"),
+                        format!("parent agent_team worker `{parent_worker_id}` not found"),
                     ));
                 };
                 if parent.parent_thread_id != params.thread_id {
@@ -1469,32 +2174,32 @@ impl Actor {
                         &params.thread_id,
                         ErrorCode::InvalidState,
                         format!(
-                            "parent agent_team run `{parent_run_id}` belongs to another thread"
+                            "parent agent_team worker `{parent_worker_id}` belongs to another thread"
                         ),
                     ));
                 }
                 if !matches!(
                     parent.status,
-                    AgentTeamRunStatus::Preparing
-                        | AgentTeamRunStatus::Running
-                        | AgentTeamRunStatus::WaitingApproval
+                    AgentTeamWorkerStatus::Preparing
+                        | AgentTeamWorkerStatus::Running
+                        | AgentTeamWorkerStatus::WaitingApproval
                 ) {
                     return Ok(Outcome::rejected_with(
                         &params.thread_id,
                         ErrorCode::InvalidState,
                         format!(
-                            "parent agent_team run `{parent_run_id}` is not active for delegation"
+                            "parent agent_team worker `{parent_worker_id}` is not active for delegation"
                         ),
                     ));
                 }
-                let Some(parent_profile) = parent.role_id.as_deref().and_then(|role_id| {
-                    agent_team_roles::resolve_effective_role(role_id, &records, &summaries)
+                let Some(parent_profile) = parent.agent_id.as_deref().and_then(|agent_id| {
+                    agent_team_agents::resolve_effective_agent(agent_id, &records, &summaries)
                 }) else {
                     return Ok(Outcome::rejected_with(
                         &params.thread_id,
                         ErrorCode::InvalidState,
                         format!(
-                            "parent agent_team run `{parent_run_id}` has no delegating role profile"
+                            "parent agent_team worker `{parent_worker_id}` has no delegating agent profile"
                         ),
                     ));
                 };
@@ -1503,8 +2208,8 @@ impl Actor {
                         &params.thread_id,
                         ErrorCode::InvalidState,
                         format!(
-                            "parent agent_team run `{parent_run_id}` with role `{}` cannot delegate child runs",
-                            parent_profile.role_id
+                            "parent agent_team worker `{parent_worker_id}` with agent `{}` cannot delegate child workers",
+                            parent_profile.agent_id
                         ),
                     ));
                 }
@@ -1513,7 +2218,7 @@ impl Actor {
                         &params.thread_id,
                         ErrorCode::InvalidState,
                         format!(
-                            "parent agent_team run `{parent_run_id}` reached max child depth {}",
+                            "parent agent_team worker `{parent_worker_id}` reached max child depth {}",
                             parent_profile.max_child_depth
                         ),
                     ));
@@ -1522,18 +2227,15 @@ impl Actor {
             }
             None => None,
         };
-        let inherited_policy = match &caller_parent {
-            Some(parent) => parent.permission_policy,
-            None => agent_team_policy_for_permission_mode(thread.permission_mode),
-        };
         let mut resolved = Vec::with_capacity(params.targets.len());
         for target in &params.targets {
-            let AgentTeamRunSpawnTarget {
-                role_id,
+            let AgentTeamWorkerSpawnTarget {
+                agent_id,
                 provider,
                 model,
                 reasoning_effort,
                 permission_policy,
+                isolation_mode: requested_isolation,
                 title,
                 auto_feedback,
                 task_packet,
@@ -1549,14 +2251,31 @@ impl Actor {
                     "unknown agent_team permission_policy",
                 ));
             }
-            let requested_role = non_empty_trimmed(role_id.as_deref()).map(str::to_owned);
+            if let Err(CoreError::InvalidInput(message)) =
+                normalize_upstream_worker_ids_in_tx(transaction, &thread.thread_id, &task_packet)
+                    .await
+            {
+                return Ok(Outcome::rejected_with(
+                    &params.thread_id,
+                    ErrorCode::ValidationFailed,
+                    message,
+                ));
+            }
+            let mut task_packet = task_packet;
+            let upstream_summaries = load_upstream_worker_summaries_in_tx(
+                transaction,
+                &thread.thread_id,
+                &mut task_packet,
+            )
+            .await?;
+            let requested_agent = non_empty_trimmed(agent_id.as_deref()).map(str::to_owned);
             let explicit_provider = non_empty_trimmed(provider.as_deref()).map(str::to_owned);
             let explicit_model = non_empty_trimmed(model.as_deref()).map(str::to_owned);
             let explicit_effort = non_empty_trimmed(reasoning_effort.as_deref()).map(str::to_owned);
-            let (resolved_role_id, display_name, provider_id, model_id, effort, policy) =
-                if let Some(role_id) = requested_role {
+            let (resolved_agent_id, display_name, provider_id, model_id, effort, routing_note) =
+                if let Some(agent_id) = requested_agent {
                     if let Err(CoreError::InvalidInput(message)) =
-                        agent_team_roles::validate_role_id(&role_id)
+                        agent_team_agents::validate_agent_id(&agent_id)
                     {
                         return Ok(Outcome::rejected_with(
                             &params.thread_id,
@@ -1565,14 +2284,15 @@ impl Actor {
                         ));
                     }
                     let Some(profile) =
-                        agent_team_roles::resolve_effective_role(&role_id, &records, &summaries)
+                        agent_team_agents::resolve_effective_agent(&agent_id, &records, &summaries)
                     else {
                         return Ok(Outcome::rejected_with(
                             &params.thread_id,
                             ErrorCode::NotFound,
-                            format!("agent_team role `{role_id}` does not exist"),
+                            format!("agent_team agent `{agent_id}` does not exist"),
                         ));
                     };
+                    let mut routing_note = None;
                     let (provider_id, model_id, effort) = if let Some(explicit_provider) =
                         explicit_provider
                     {
@@ -1591,8 +2311,12 @@ impl Actor {
                         });
                         (explicit_provider, model_id, effort)
                     } else if profile.prefer_heterogeneous {
-                        let avoid = vec![thread.provider.clone()];
-                        let choice = agent_team_roles::select_heterogeneous_provider(
+                        let avoid = build_avoid_providers(
+                            &upstream_summaries,
+                            &thread.provider,
+                            caller_parent.as_ref(),
+                        );
+                        let choice = agent_team_agents::select_heterogeneous_provider(
                             &profile.provider,
                             &profile.model,
                             profile.reasoning_effort.as_deref(),
@@ -1600,6 +2324,7 @@ impl Actor {
                             &avoid,
                             &summaries,
                         );
+                        routing_note = choice.heterogeneous_note.clone();
                         let model_id = explicit_model
                             .clone()
                             .unwrap_or_else(|| choice.model.clone());
@@ -1616,56 +2341,72 @@ impl Actor {
                             .or_else(|| profile.reasoning_effort.clone());
                         (profile.provider.clone(), model_id, effort)
                     };
-                    let policy = explicit_permission.unwrap_or(inherited_policy);
-                    let policy = if policy == AgentTeamPermissionPolicy::Unknown {
-                        AgentTeamPermissionPolicy::ReadOnly
-                    } else {
-                        policy
-                    };
                     (
-                        Some(role_id),
+                        Some(agent_id),
                         Some(profile.display_name.clone()),
                         provider_id,
                         model_id,
                         effort,
-                        policy,
+                        routing_note,
                     )
                 } else {
                     let Some(provider_id) = explicit_provider else {
                         return Ok(Outcome::rejected_with(
                             &params.thread_id,
                             ErrorCode::ValidationFailed,
-                            "each agent_team target needs a role_id or an explicit provider",
+                            "each agent_team target needs an agent_id or an explicit provider",
                         ));
                     };
                     let model_id = explicit_model
                         .clone()
                         .or_else(|| default_model_for_provider(&summaries, &provider_id))
                         .unwrap_or_else(|| "default".to_owned());
-                    let policy = explicit_permission.unwrap_or(inherited_policy);
-                    let policy = if policy == AgentTeamPermissionPolicy::Unknown {
-                        AgentTeamPermissionPolicy::ReadOnly
-                    } else {
-                        policy
-                    };
                     (
                         None,
                         None,
                         provider_id,
                         model_id,
                         explicit_effort.clone(),
-                        policy,
+                        None,
                     )
                 };
-            let is_review = resolved_role_id.as_deref() == Some(BUILTIN_ROLE_REVIEWER)
+            let is_review = resolved_agent_id.as_deref() == Some(BUILTIN_AGENT_REVIEWER)
                 || params.trigger_source == AgentTeamTriggerSource::CrossReview;
-            let policy = match &caller_parent {
-                Some(parent) => clamp_child_permission(parent.permission_policy, policy),
-                None => policy,
-            };
+            let policy = agent_team_agents::resolve_worker_permission(
+                resolved_agent_id.as_deref(),
+                explicit_permission,
+                thread.permission_mode,
+                caller_parent
+                    .as_ref()
+                    .map(|parent| parent.permission_policy),
+            );
+            if is_review
+                && let Err(CoreError::InvalidInput(message)) = resolve_review_source_worker_in_tx(
+                    transaction,
+                    &thread.thread_id,
+                    &mut task_packet,
+                )
+                .await
+            {
+                return Ok(Outcome::rejected_with(
+                    &params.thread_id,
+                    ErrorCode::ValidationFailed,
+                    message,
+                ));
+            }
+            enrich_task_packet_context_in_tx(
+                transaction,
+                &thread,
+                &mut task_packet,
+                params.parent_turn_id.as_deref(),
+                caller_parent.is_none(),
+                &upstream_summaries,
+                now,
+            )
+            .await?;
             resolved.push(ResolvedAgentTeamTarget {
-                role_id: resolved_role_id,
-                role_display_name: display_name,
+                agent_id: resolved_agent_id,
+                agent_display_name: display_name,
                 title: non_empty_trimmed(title.as_deref()).map(str::to_owned),
                 provider: provider_id,
                 model: model_id,
@@ -1674,6 +2415,8 @@ impl Actor {
                 task_packet,
                 is_review,
                 auto_feedback,
+                routing_note,
+                requested_isolation,
             });
         }
 
@@ -1704,9 +2447,10 @@ impl Actor {
             });
         }
 
-        let active_runs =
-            list_agent_team_runs_by_status_in_tx(transaction, &thread.thread_id).await?;
-        let queued_runs = list_queued_agent_team_runs_in_tx(transaction, &thread.thread_id).await?;
+        let active_workers =
+            list_agent_team_workers_by_status_in_tx(transaction, &thread.thread_id).await?;
+        let queued_workers =
+            list_queued_agent_team_workers_in_tx(transaction, &thread.thread_id).await?;
         let active_main_turns: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM proj_turns \
              WHERE thread_id = ? AND status IN ('preparing', 'running', 'waiting_approval')",
@@ -1715,14 +2459,18 @@ impl Actor {
         .fetch_one(&mut **transaction)
         .await?;
         let has_active_main_turn = active_main_turns > 0;
-        let has_active_write_child = active_runs.iter().chain(queued_runs.iter()).any(|run| {
-            matches!(
-                run.permission_policy,
-                AgentTeamPermissionPolicy::AutoWrite
-                    | AgentTeamPermissionPolicy::IsolatedWrite
-                    | AgentTeamPermissionPolicy::FullAccess
-            )
-        });
+        let has_active_write_child =
+            active_workers
+                .iter()
+                .chain(queued_workers.iter())
+                .any(|run| {
+                    matches!(
+                        run.permission_policy,
+                        AgentTeamPermissionPolicy::AutoWrite
+                            | AgentTeamPermissionPolicy::IsolatedWrite
+                            | AgentTeamPermissionPolicy::FullAccess
+                    )
+                });
         let batch_write_count = resolved
             .iter()
             .filter(|target| {
@@ -1735,8 +2483,8 @@ impl Actor {
             })
             .count();
         let max_concurrency = policy.max_concurrency.max(1) as usize;
-        let mut active_slots = active_runs.len();
-        let mut runs = Vec::with_capacity(resolved.len());
+        let mut active_slots = active_workers.len();
+        let mut workers = Vec::with_capacity(resolved.len());
         let mut actions = Vec::new();
         let mut events: Vec<(&'static str, ServerEvent)> = Vec::new();
         if permission_mode_changed {
@@ -1750,7 +2498,7 @@ impl Actor {
         let mut next_review_round = review_rounds_used;
 
         for target in resolved {
-            let isolation_mode = match target.permission_policy {
+            let default_isolation = match target.permission_policy {
                 AgentTeamPermissionPolicy::ReadOnly | AgentTeamPermissionPolicy::Unknown => {
                     AgentTeamIsolationMode::SharedRead
                 }
@@ -1765,22 +2513,47 @@ impl Actor {
                     }
                 }
             };
+            let isolation_mode = match target.permission_policy {
+                AgentTeamPermissionPolicy::ReadOnly | AgentTeamPermissionPolicy::Unknown => {
+                    AgentTeamIsolationMode::SharedRead
+                }
+                AgentTeamPermissionPolicy::IsolatedWrite => {
+                    AgentTeamIsolationMode::IsolatedWorktree
+                }
+                AgentTeamPermissionPolicy::AutoWrite | AgentTeamPermissionPolicy::FullAccess => {
+                    match target.requested_isolation {
+                        Some(AgentTeamIsolationMode::IsolatedWorktree) => {
+                            AgentTeamIsolationMode::IsolatedWorktree
+                        }
+                        Some(AgentTeamIsolationMode::SharedWrite) => {
+                            AgentTeamIsolationMode::SharedWrite
+                        }
+                        _ => default_isolation,
+                    }
+                }
+            };
             let worktree_merge_state = if isolation_mode == AgentTeamIsolationMode::IsolatedWorktree
             {
                 AgentTeamWorktreeMergeState::Pending
             } else {
                 AgentTeamWorktreeMergeState::None
             };
-            let workspace_id = if isolation_mode == AgentTeamIsolationMode::IsolatedWorktree {
+            let workspace_id = if let Some(source_worker_id) =
+                target.task_packet.workspace_from_worker_id.as_deref()
+                && let Some(source) =
+                    load_agent_team_worker_in_tx(transaction, source_worker_id).await?
+            {
+                source.workspace_id
+            } else if isolation_mode == AgentTeamIsolationMode::IsolatedWorktree {
                 uuid::Uuid::now_v7().to_string()
             } else {
                 thread.workspace_id.clone()
             };
             let status = if active_slots < max_concurrency {
                 active_slots += 1;
-                AgentTeamRunStatus::Preparing
+                AgentTeamWorkerStatus::Preparing
             } else {
-                AgentTeamRunStatus::Queued
+                AgentTeamWorkerStatus::Queued
             };
             let review_round = if target.is_review {
                 next_review_round += 1;
@@ -1788,25 +2561,28 @@ impl Actor {
             } else {
                 0
             };
-            let run_id = uuid::Uuid::now_v7().to_string();
+            let worker_id = uuid::Uuid::now_v7().to_string();
+            let short_id = worker_id.chars().take(8).collect::<String>();
             let title = target.title.unwrap_or_else(|| {
                 default_title_for_target(
-                    target.role_display_name.as_deref(),
+                    target.agent_display_name.as_deref(),
                     &target.provider,
                     &target.task_packet,
                 )
             });
-            let (parent_run_id, depth, auto_feedback) = match &caller_parent {
-                Some(parent) => (Some(parent.run_id.clone()), parent.depth + 1, false),
+            let (parent_worker_id, depth, auto_feedback) = match &caller_parent {
+                Some(parent) => (Some(parent.worker_id.clone()), parent.depth + 1, false),
                 None => (None, 0, target.auto_feedback.unwrap_or(true)),
             };
-            let run = AgentTeamRunSummary {
-                run_id: run_id.clone(),
+            let turn_id = uuid::Uuid::now_v7().to_string();
+            let mut worker = AgentTeamWorkerSummary {
+                worker_id: worker_id.clone(),
+                short_id,
                 parent_thread_id: thread.thread_id.clone(),
                 parent_turn_id: params.parent_turn_id.clone(),
                 trigger_source: params.trigger_source,
-                role_id: target.role_id,
-                title,
+                agent_id: target.agent_id,
+                title: title.clone(),
                 provider: target.provider,
                 provider_session_id: None,
                 model: target.model,
@@ -1817,36 +2593,65 @@ impl Actor {
                 worktree_branch: None,
                 worktree_merge_state,
                 merge_conflict: None,
-                task_packet: target.task_packet,
+                task_packet: target.task_packet.clone(),
                 status,
                 verdict: None,
                 result_summary: None,
                 error_code: None,
                 error_message: None,
                 usage: None,
+                total_usage: None,
                 changed_files: Vec::new(),
+                verification_results: Vec::new(),
+                routing_note: target.routing_note,
                 review_round,
                 summarized_to_lead: false,
+                consumed_by_wait: false,
                 item_count: 0,
+                turn_count: 0,
                 last_sequence: 0,
                 created_at: now,
                 started_at: None,
                 finished_at: None,
-                parent_run_id,
+                parent_worker_id,
                 depth,
                 auto_feedback,
+                playbook_run_id: playbook_run_id.clone(),
             };
-            insert_agent_team_run_in_tx(transaction, &run).await?;
+            insert_agent_team_worker_in_tx(transaction, &worker).await?;
+            let turn = initial_worker_turn(
+                &turn_id,
+                &worker_id,
+                1,
+                match status {
+                    AgentTeamWorkerStatus::Preparing => {
+                        braid_protocol::domain::TurnStatus::Preparing
+                    }
+                    _ => braid_protocol::domain::TurnStatus::Queued,
+                },
+                &target.task_packet,
+                &title,
+                now,
+            );
+            crate::storage::agent_team::write_agent_team_worker_turn_on(transaction, &turn, true)
+                .await?;
+            worker.turn_count = 1;
             events.push((
-                "agent_team_run_updated",
-                ServerEvent::AgentTeamRunUpdated { run: run.clone() },
+                "agent_team_worker_updated",
+                ServerEvent::AgentTeamWorkerUpdated {
+                    worker: worker.clone(),
+                },
             ));
-            if status == AgentTeamRunStatus::Preparing {
+            events.push((
+                "agent_team_worker_turn_updated",
+                ServerEvent::AgentTeamWorkerTurnUpdated { turn },
+            ));
+            if status == AgentTeamWorkerStatus::Preparing {
                 actions.push(Action::AgentTeamDispatch {
-                    run_id: run_id.clone(),
+                    worker_id: worker_id.clone(),
                 });
             }
-            runs.push(run);
+            workers.push(worker);
         }
 
         if review_count > 0 {
@@ -1860,46 +2665,56 @@ impl Actor {
             .await?;
         }
 
+        if params.trigger_source == AgentTeamTriggerSource::UserMention
+            && caller_run_id.is_none()
+            && let Some(turn) =
+                insert_delegation_record_turn_in_tx(transaction, &thread, &workers, now).await?
+        {
+            events.push(("turn_completed", ServerEvent::TurnCompleted { turn }));
+        }
+
         let mut outcome = Outcome::accepted(&params.thread_id);
         outcome.events = events;
         outcome.actions = actions;
-        outcome.data = serde_json::to_value(AgentTeamRunSpawnResult { runs: runs.clone() })?;
+        outcome.data = serde_json::to_value(AgentTeamWorkerSpawnResult {
+            workers: workers.clone(),
+        })?;
         Ok(outcome)
     }
 
-    pub(super) async fn plan_agent_team_run_steer(
+    pub(super) async fn plan_agent_team_worker_steer(
         &self,
         transaction: &mut Transaction<'_, Sqlite>,
-        params: AgentTeamRunSteerParams,
+        params: AgentTeamWorkerSteerParams,
         now: i64,
         caller_run_id: Option<&str>,
     ) -> Result<Outcome, CoreError> {
-        let Some(run) = load_agent_team_run_in_tx(transaction, &params.run_id).await? else {
+        let Some(run) = load_agent_team_worker_in_tx(transaction, &params.worker_id).await? else {
             return Ok(Outcome::rejected_with(
                 &params.thread_id,
                 ErrorCode::NotFound,
-                format!("agent_team run `{}` not found", params.run_id),
+                format!("agent_team run `{}` not found", params.worker_id),
             ));
         };
         if run.parent_thread_id != params.thread_id
-            || !agent_team_run_in_caller_scope(&run, caller_run_id)
+            || !agent_team_worker_in_caller_scope(&run, caller_run_id)
         {
             return Ok(Outcome::rejected_with(
                 &params.thread_id,
                 ErrorCode::NotFound,
-                format!("agent_team run `{}` not found", params.run_id),
+                format!("agent_team run `{}` not found", params.worker_id),
             ));
         }
         if !matches!(
             run.status,
-            AgentTeamRunStatus::Preparing
-                | AgentTeamRunStatus::Running
-                | AgentTeamRunStatus::WaitingApproval
+            AgentTeamWorkerStatus::Preparing
+                | AgentTeamWorkerStatus::Running
+                | AgentTeamWorkerStatus::WaitingApproval
         ) {
             return Ok(Outcome::rejected_with(
                 &params.thread_id,
                 ErrorCode::InvalidState,
-                format!("agent_team run `{}` is not active", params.run_id),
+                format!("agent_team run `{}` is not active", params.worker_id),
             ));
         }
         let text = params.text.trim();
@@ -1912,43 +2727,43 @@ impl Actor {
         }
         let item = insert_agent_team_item_in_tx(
             transaction,
-            &run.run_id,
-            AgentTeamItemKind::UserSteer,
+            &run.worker_id,
+            AgentTeamWorkerItemKind::UserSteer,
             text,
             None,
             now,
         )
         .await?;
-        let updated = load_agent_team_run_in_tx(transaction, &run.run_id)
+        let updated = load_agent_team_worker_in_tx(transaction, &run.worker_id)
             .await?
             .ok_or(CoreError::NotFound)?;
         let mut outcome = Outcome::accepted(&params.thread_id);
         outcome.events.push((
-            "agent_team_run_item_appended",
-            ServerEvent::AgentTeamRunItemAppended { item },
+            "agent_team_worker_item_appended",
+            ServerEvent::AgentTeamWorkerItemAppended { item },
         ));
         outcome.events.push((
-            "agent_team_run_updated",
-            ServerEvent::AgentTeamRunUpdated {
-                run: updated.clone(),
+            "agent_team_worker_updated",
+            ServerEvent::AgentTeamWorkerUpdated {
+                worker: updated.clone(),
             },
         ));
         outcome.actions.push(Action::AgentTeamSteer {
-            run_id: run.run_id,
+            worker_id: run.worker_id,
             text: text.to_owned(),
         });
         outcome.data = serde_json::to_value(updated)?;
         Ok(outcome)
     }
 
-    pub(super) async fn plan_agent_team_run_followup(
+    pub(super) async fn plan_agent_team_worker_followup(
         &self,
         transaction: &mut Transaction<'_, Sqlite>,
-        params: AgentTeamRunFollowupParams,
+        params: AgentTeamWorkerFollowupParams,
         now: i64,
         caller_run_id: Option<&str>,
     ) -> Result<Outcome, CoreError> {
-        if self.reservation_held(&Self::agent_team_merge_operation_key(&params.run_id)) {
+        if self.reservation_held(&Self::agent_team_merge_operation_key(&params.worker_id)) {
             return Err(CoreError::InvalidRequest(
                 "agent_team worktree merge in progress".to_owned(),
             ));
@@ -1958,32 +2773,33 @@ impl Actor {
         };
         if thread.archived_at.is_some() {
             return Err(CoreError::InvalidRequest(
-                "cannot resume agent_team run on archived thread".to_owned(),
+                "cannot resume agent_team worker on archived thread".to_owned(),
             ));
         }
-        let Some(run) = load_agent_team_run_in_tx(transaction, &params.run_id).await? else {
+        let Some(worker) = load_agent_team_worker_in_tx(transaction, &params.worker_id).await?
+        else {
             return Ok(Outcome::rejected_with(
                 &params.thread_id,
                 ErrorCode::NotFound,
-                format!("agent_team run `{}` not found", params.run_id),
+                format!("agent_team worker `{}` not found", params.worker_id),
             ));
         };
-        if run.parent_thread_id != params.thread_id
-            || !agent_team_run_in_caller_scope(&run, caller_run_id)
+        if worker.parent_thread_id != params.thread_id
+            || !agent_team_worker_in_caller_scope(&worker, caller_run_id)
         {
             return Ok(Outcome::rejected_with(
                 &params.thread_id,
                 ErrorCode::NotFound,
-                format!("agent_team run `{}` not found", params.run_id),
+                format!("agent_team worker `{}` not found", params.worker_id),
             ));
         }
-        if !agent_team_run_is_terminal(run.status) {
+        if !agent_team_worker_is_terminal(worker.status) {
             return Ok(Outcome::rejected_with(
                 &params.thread_id,
                 ErrorCode::InvalidState,
                 format!(
-                    "agent_team run `{}` must be terminal before a follow-up",
-                    params.run_id
+                    "agent_team worker `{}` must be terminal before a follow-up",
+                    params.worker_id
                 ),
             ));
         }
@@ -1997,8 +2813,8 @@ impl Actor {
         }
         let item = insert_agent_team_item_in_tx(
             transaction,
-            &run.run_id,
-            AgentTeamItemKind::UserFollowup,
+            &worker.worker_id,
+            AgentTeamWorkerItemKind::UserFollowup,
             text,
             None,
             now,
@@ -2006,102 +2822,148 @@ impl Actor {
         .await?;
         let policy = load_global_agent_team_policy_in_tx(transaction).await?;
         let max_concurrency = policy.max_concurrency.max(1) as usize;
-        let active_count = list_agent_team_runs_by_status_in_tx(transaction, &params.thread_id)
+        let active_count = list_agent_team_workers_by_status_in_tx(transaction, &params.thread_id)
             .await?
             .len();
         let status = if active_count < max_concurrency {
-            AgentTeamRunStatus::Preparing
+            AgentTeamWorkerStatus::Preparing
         } else {
-            AgentTeamRunStatus::Queued
+            AgentTeamWorkerStatus::Queued
         };
-        let worktree_merge_state = if run.isolation_mode == AgentTeamIsolationMode::IsolatedWorktree
-        {
-            AgentTeamWorktreeMergeState::Pending
-        } else {
-            AgentTeamWorktreeMergeState::None
-        };
+        let worktree_merge_state =
+            if worker.isolation_mode == AgentTeamIsolationMode::IsolatedWorktree {
+                AgentTeamWorktreeMergeState::Pending
+            } else {
+                AgentTeamWorktreeMergeState::None
+            };
         sqlx::query(
-            "UPDATE proj_agent_team_runs SET status = ?, finished_at = NULL, started_at = NULL, \
+            "UPDATE proj_agent_team_workers SET status = ?, finished_at = NULL, started_at = NULL, \
              verdict = NULL, result_summary = NULL, error_code = NULL, error_message = NULL, \
              usage_json = NULL, worktree_merge_state = ?, merge_conflict_json = NULL, \
-             summarized_to_lead = 0 WHERE run_id = ?",
+             summarized_to_lead = 0, consumed_by_wait = 0 WHERE worker_id = ?",
         )
         .bind(status.as_str())
         .bind(worktree_merge_state.as_str())
-        .bind(&run.run_id)
+        .bind(&worker.worker_id)
         .execute(&mut **transaction)
         .await?;
-        let updated = load_agent_team_run_in_tx(transaction, &run.run_id)
+        let previous_ordinal = latest_worker_turn_in_tx(transaction, &worker.worker_id)
+            .await?
+            .map(|turn| turn.ordinal)
+            .unwrap_or(worker.turn_count);
+        let turn_id = uuid::Uuid::now_v7().to_string();
+        let mut turn = AgentTeamWorkerTurn {
+            turn_id: turn_id.clone(),
+            worker_id: worker.worker_id.clone(),
+            ordinal: previous_ordinal.saturating_add(1),
+            status: match status {
+                AgentTeamWorkerStatus::Preparing => braid_protocol::domain::TurnStatus::Preparing,
+                _ => braid_protocol::domain::TurnStatus::Queued,
+            },
+            user_message: UserMessage {
+                text: text.to_owned(),
+                attachments: Vec::new(),
+            },
+            created_at: now,
+            ..AgentTeamWorkerTurn::default()
+        };
+        crate::storage::agent_team::write_agent_team_worker_turn_on(transaction, &turn, true)
+            .await?;
+        let updated = load_agent_team_worker_in_tx(transaction, &worker.worker_id)
             .await?
             .ok_or(CoreError::NotFound)?;
+        turn.status = updated_status_to_turn_status(status);
         let mut outcome = Outcome::accepted(&params.thread_id);
         outcome.events.push((
-            "agent_team_run_item_appended",
-            ServerEvent::AgentTeamRunItemAppended { item },
+            "agent_team_worker_item_appended",
+            ServerEvent::AgentTeamWorkerItemAppended { item },
         ));
         outcome.events.push((
-            "agent_team_run_updated",
-            ServerEvent::AgentTeamRunUpdated {
-                run: updated.clone(),
+            "agent_team_worker_updated",
+            ServerEvent::AgentTeamWorkerUpdated {
+                worker: updated.clone(),
             },
         ));
-        if status == AgentTeamRunStatus::Preparing {
+        outcome.events.push((
+            "agent_team_worker_turn_updated",
+            ServerEvent::AgentTeamWorkerTurnUpdated { turn },
+        ));
+        if status == AgentTeamWorkerStatus::Preparing {
             outcome.actions.push(Action::AgentTeamDispatch {
-                run_id: run.run_id.clone(),
+                worker_id: worker.worker_id.clone(),
             });
         }
         outcome.data = serde_json::to_value(updated)?;
         Ok(outcome)
     }
 
-    pub(super) async fn plan_agent_team_run_cancel(
+    pub(super) async fn plan_agent_team_worker_cancel(
         &self,
         transaction: &mut Transaction<'_, Sqlite>,
-        params: AgentTeamRunCancelParams,
+        params: AgentTeamWorkerCancelParams,
         now: i64,
         caller_run_id: Option<&str>,
     ) -> Result<Outcome, CoreError> {
-        let Some(run) = load_agent_team_run_in_tx(transaction, &params.run_id).await? else {
+        let Some(worker) = load_agent_team_worker_in_tx(transaction, &params.worker_id).await?
+        else {
             return Ok(Outcome::rejected_with(
                 &params.thread_id,
                 ErrorCode::NotFound,
-                format!("agent_team run `{}` not found", params.run_id),
+                format!("agent_team worker `{}` not found", params.worker_id),
             ));
         };
-        if run.parent_thread_id != params.thread_id
-            || !agent_team_run_in_caller_scope(&run, caller_run_id)
+        if worker.parent_thread_id != params.thread_id
+            || !agent_team_worker_in_caller_scope(&worker, caller_run_id)
         {
             return Ok(Outcome::rejected_with(
                 &params.thread_id,
                 ErrorCode::NotFound,
-                format!("agent_team run `{}` not found", params.run_id),
+                format!("agent_team worker `{}` not found", params.worker_id),
             ));
         }
-        if agent_team_run_is_terminal(run.status) {
+        if agent_team_worker_is_terminal(worker.status) {
             return Ok(Outcome::rejected_with(
                 &params.thread_id,
                 ErrorCode::InvalidState,
-                format!("agent_team run `{}` is already terminal", params.run_id),
+                format!(
+                    "agent_team worker `{}` is already terminal",
+                    params.worker_id
+                ),
             ));
         }
         let was_active = matches!(
-            run.status,
-            AgentTeamRunStatus::Preparing
-                | AgentTeamRunStatus::Running
-                | AgentTeamRunStatus::WaitingApproval
+            worker.status,
+            AgentTeamWorkerStatus::Preparing
+                | AgentTeamWorkerStatus::Running
+                | AgentTeamWorkerStatus::WaitingApproval
         );
         sqlx::query(
-            "UPDATE proj_agent_team_runs SET status = 'cancelled', finished_at = ? \
-             WHERE run_id = ? AND status NOT IN \
+            "UPDATE proj_agent_team_workers SET status = 'cancelled', finished_at = ? \
+             WHERE worker_id = ? AND status NOT IN \
              ('completed', 'failed', 'cancelled', 'interrupted')",
         )
         .bind(now)
-        .bind(&run.run_id)
+        .bind(&worker.worker_id)
         .execute(&mut **transaction)
         .await?;
+        let cancelled_turn = match active_worker_turn_in_tx(transaction, &worker.worker_id).await? {
+            Some(mut turn) => {
+                turn.status = braid_protocol::domain::TurnStatus::Cancelled;
+                turn.finished_at = Some(now);
+                crate::storage::agent_team::write_agent_team_worker_turn_on(
+                    transaction,
+                    &turn,
+                    true,
+                )
+                .await?;
+                Some(turn)
+            }
+            None => None,
+        };
         let approvals =
-            cancel_agent_team_pending_approvals_in_tx(transaction, &run.run_id, now).await?;
-        let updated = load_agent_team_run_in_tx(transaction, &run.run_id)
+            cancel_agent_team_pending_approvals_in_tx(transaction, &worker.worker_id, now).await?;
+        self.remove_active_worker_turn_state(&worker.worker_id);
+        let updated = load_agent_team_worker_in_tx(transaction, &worker.worker_id)
             .await?
             .ok_or(CoreError::NotFound)?;
         let mut outcome = Outcome::accepted(&params.thread_id);
@@ -2114,14 +2976,20 @@ impl Actor {
             ));
         }
         outcome.events.push((
-            "agent_team_run_updated",
-            ServerEvent::AgentTeamRunUpdated {
-                run: updated.clone(),
+            "agent_team_worker_updated",
+            ServerEvent::AgentTeamWorkerUpdated {
+                worker: updated.clone(),
             },
         ));
+        if let Some(turn) = cancelled_turn {
+            outcome.events.push((
+                "agent_team_worker_turn_updated",
+                ServerEvent::AgentTeamWorkerTurnUpdated { turn },
+            ));
+        }
         if was_active {
             outcome.actions.push(Action::AgentTeamCancel {
-                run_id: run.run_id.clone(),
+                worker_id: worker.worker_id.clone(),
             });
         }
         if !approvals.is_empty() {
@@ -2137,14 +3005,14 @@ impl Actor {
         Ok(outcome)
     }
 
-    pub(super) async fn plan_agent_team_run_retry(
+    pub(super) async fn plan_agent_team_worker_retry(
         &self,
         transaction: &mut Transaction<'_, Sqlite>,
-        params: AgentTeamRunRetryParams,
+        params: AgentTeamWorkerRetryParams,
         now: i64,
         caller_run_id: Option<&str>,
     ) -> Result<Outcome, CoreError> {
-        if self.reservation_held(&Self::agent_team_merge_operation_key(&params.run_id)) {
+        if self.reservation_held(&Self::agent_team_merge_operation_key(&params.worker_id)) {
             return Err(CoreError::InvalidRequest(
                 "agent_team worktree merge in progress".to_owned(),
             ));
@@ -2154,32 +3022,32 @@ impl Actor {
         };
         if thread.archived_at.is_some() {
             return Err(CoreError::InvalidRequest(
-                "cannot resume agent_team run on archived thread".to_owned(),
+                "cannot resume agent_team worker on archived thread".to_owned(),
             ));
         }
-        let Some(run) = load_agent_team_run_in_tx(transaction, &params.run_id).await? else {
+        let Some(run) = load_agent_team_worker_in_tx(transaction, &params.worker_id).await? else {
             return Ok(Outcome::rejected_with(
                 &params.thread_id,
                 ErrorCode::NotFound,
-                format!("agent_team run `{}` not found", params.run_id),
+                format!("agent_team run `{}` not found", params.worker_id),
             ));
         };
         if run.parent_thread_id != params.thread_id
-            || !agent_team_run_in_caller_scope(&run, caller_run_id)
+            || !agent_team_worker_in_caller_scope(&run, caller_run_id)
         {
             return Ok(Outcome::rejected_with(
                 &params.thread_id,
                 ErrorCode::NotFound,
-                format!("agent_team run `{}` not found", params.run_id),
+                format!("agent_team run `{}` not found", params.worker_id),
             ));
         }
-        if !agent_team_run_is_terminal(run.status) {
+        if !agent_team_worker_is_terminal(run.status) {
             return Ok(Outcome::rejected_with(
                 &params.thread_id,
                 ErrorCode::InvalidState,
                 format!(
                     "agent_team run `{}` must be terminal before retry",
-                    params.run_id
+                    params.worker_id
                 ),
             ));
         }
@@ -2211,107 +3079,129 @@ impl Actor {
         };
         let policy = load_global_agent_team_policy_in_tx(transaction).await?;
         let max_concurrency = policy.max_concurrency.max(1) as usize;
-        let active_count = list_agent_team_runs_by_status_in_tx(transaction, &params.thread_id)
+        let active_count = list_agent_team_workers_by_status_in_tx(transaction, &params.thread_id)
             .await?
             .len();
         let status = if active_count < max_concurrency {
-            AgentTeamRunStatus::Preparing
+            AgentTeamWorkerStatus::Preparing
         } else {
-            AgentTeamRunStatus::Queued
+            AgentTeamWorkerStatus::Queued
         };
         let note = format!("Retry requested with provider `{provider}` and model `{model}`.");
         let item = insert_agent_team_item_in_tx(
             transaction,
-            &run.run_id,
-            AgentTeamItemKind::SystemNote,
+            &run.worker_id,
+            AgentTeamWorkerItemKind::SystemNote,
             &note,
             None,
             now,
         )
         .await?;
         sqlx::query(
-            "UPDATE proj_agent_team_runs SET provider = ?, model = ?, reasoning_effort = ?, \
+            "UPDATE proj_agent_team_workers SET provider = ?, model = ?, reasoning_effort = ?, \
              provider_session_id = NULL, worktree_merge_state = ?, merge_conflict_json = NULL, \
              status = ?, verdict = NULL, result_summary = NULL, error_code = NULL, \
-             error_message = NULL, usage_json = NULL, summarized_to_lead = 0, started_at = NULL, \
-             finished_at = NULL WHERE run_id = ?",
+             error_message = NULL, usage_json = NULL, summarized_to_lead = 0, consumed_by_wait = 0, \
+             started_at = NULL, finished_at = NULL WHERE worker_id = ?",
         )
         .bind(&provider)
         .bind(&model)
         .bind(reasoning_effort.as_deref())
         .bind(worktree_merge_state.as_str())
         .bind(status.as_str())
-        .bind(&run.run_id)
+        .bind(&run.worker_id)
         .execute(&mut **transaction)
         .await?;
-        let updated = load_agent_team_run_in_tx(transaction, &run.run_id)
+        let previous_ordinal = latest_worker_turn_in_tx(transaction, &run.worker_id)
+            .await?
+            .map(|turn| turn.ordinal)
+            .unwrap_or(run.turn_count);
+        let retry_turn = initial_worker_turn(
+            &uuid::Uuid::now_v7().to_string(),
+            &run.worker_id,
+            previous_ordinal.saturating_add(1),
+            updated_status_to_turn_status(status),
+            &run.task_packet,
+            &run.title,
+            now,
+        );
+        crate::storage::agent_team::write_agent_team_worker_turn_on(transaction, &retry_turn, true)
+            .await?;
+        let updated = load_agent_team_worker_in_tx(transaction, &run.worker_id)
             .await?
             .ok_or(CoreError::NotFound)?;
         let mut outcome = Outcome::accepted(&params.thread_id);
         outcome.events.push((
-            "agent_team_run_item_appended",
-            ServerEvent::AgentTeamRunItemAppended { item },
+            "agent_team_worker_item_appended",
+            ServerEvent::AgentTeamWorkerItemAppended { item },
         ));
         outcome.events.push((
-            "agent_team_run_updated",
-            ServerEvent::AgentTeamRunUpdated {
-                run: updated.clone(),
+            "agent_team_worker_updated",
+            ServerEvent::AgentTeamWorkerUpdated {
+                worker: updated.clone(),
             },
         ));
-        if status == AgentTeamRunStatus::Preparing {
+        outcome.events.push((
+            "agent_team_worker_turn_updated",
+            ServerEvent::AgentTeamWorkerTurnUpdated { turn: retry_turn },
+        ));
+        if status == AgentTeamWorkerStatus::Preparing {
             outcome.actions.push(Action::AgentTeamDispatch {
-                run_id: run.run_id.clone(),
+                worker_id: run.worker_id.clone(),
             });
         }
         outcome.data = serde_json::to_value(updated)?;
         Ok(outcome)
     }
 
-    pub(super) async fn plan_agent_team_run_handoff(
+    pub(super) async fn plan_agent_team_worker_handoff(
         &self,
         transaction: &mut Transaction<'_, Sqlite>,
-        params: AgentTeamRunHandoffParams,
+        params: AgentTeamWorkerHandoffParams,
         now: i64,
         caller_run_id: Option<&str>,
     ) -> Result<Outcome, CoreError> {
-        let Some(run) = load_agent_team_run_in_tx(transaction, &params.run_id).await? else {
+        let Some(run) = load_agent_team_worker_in_tx(transaction, &params.worker_id).await? else {
             return Ok(Outcome::rejected_with(
                 &params.thread_id,
                 ErrorCode::NotFound,
-                format!("agent_team run `{}` not found", params.run_id),
+                format!("agent_team run `{}` not found", params.worker_id),
             ));
         };
         if run.parent_thread_id != params.thread_id
-            || !agent_team_run_in_caller_scope(&run, caller_run_id)
+            || !agent_team_worker_in_caller_scope(&run, caller_run_id)
         {
             return Ok(Outcome::rejected_with(
                 &params.thread_id,
                 ErrorCode::NotFound,
-                format!("agent_team run `{}` not found", params.run_id),
+                format!("agent_team run `{}` not found", params.worker_id),
             ));
         }
-        if !agent_team_run_is_terminal(run.status) {
+        if !agent_team_worker_is_terminal(run.status) {
             return Ok(Outcome::rejected_with(
                 &params.thread_id,
                 ErrorCode::InvalidState,
                 format!(
                     "agent_team run `{}` must be terminal before handoff",
-                    params.run_id
+                    params.worker_id
                 ),
             ));
         }
-        if run.summarized_to_lead {
+        if run.summarized_to_lead && !run.consumed_by_wait {
             return Ok(Outcome::rejected_with(
                 &params.thread_id,
                 ErrorCode::InvalidState,
-                format!("agent_team run `{}` was already handed off", params.run_id),
+                format!(
+                    "agent_team worker `{}` was already handed off",
+                    params.worker_id
+                ),
             ));
         }
         let mut message_text = format!(
-            "[Agent Team handoff: {} ({})]\nRole: {}\nProvider: {} / {}\n",
+            "[Agent Team handoff: {} ({})]\nAgent: {}\nProvider: {} / {}\n",
             run.title,
-            run.run_id,
-            run.role_id.as_deref().unwrap_or("direct"),
+            run.worker_id,
+            run.agent_id.as_deref().unwrap_or("direct"),
             run.provider,
             run.model
         );
@@ -2356,11 +3246,14 @@ impl Actor {
         if submitted.status != CommandStatus::Accepted {
             return Ok(submitted);
         }
-        sqlx::query("UPDATE proj_agent_team_runs SET summarized_to_lead = 1 WHERE run_id = ?")
-            .bind(&run.run_id)
-            .execute(&mut **transaction)
-            .await?;
-        let updated = load_agent_team_run_in_tx(transaction, &run.run_id)
+        sqlx::query(
+            "UPDATE proj_agent_team_workers SET summarized_to_lead = 1, consumed_by_wait = 0 \
+             WHERE worker_id = ?",
+        )
+        .bind(&run.worker_id)
+        .execute(&mut **transaction)
+        .await?;
+        let updated = load_agent_team_worker_in_tx(transaction, &run.worker_id)
             .await?
             .ok_or(CoreError::NotFound)?;
         let mut outcome = Outcome::accepted(&params.thread_id);
@@ -2370,75 +3263,132 @@ impl Actor {
         outcome.actions = submitted.actions;
         outcome.terminal_cleanup = submitted.terminal_cleanup;
         outcome.events.push((
-            "agent_team_run_updated",
-            ServerEvent::AgentTeamRunUpdated {
-                run: updated.clone(),
+            "agent_team_worker_updated",
+            ServerEvent::AgentTeamWorkerUpdated {
+                worker: updated.clone(),
             },
         ));
         outcome.data = serde_json::to_value(updated)?;
         Ok(outcome)
     }
 
-    /// Dispatch one committed Agent Team child run in `preparing`.
-    pub(super) async fn dispatch_agent_team_run_by_id(
+    /// Dispatch one committed Agent Team worker in `preparing`.
+    pub(super) async fn dispatch_agent_team_worker_by_id(
         &self,
-        run_id: &str,
+        worker_id: &str,
     ) -> Result<(), CoreError> {
-        let Some(run) = self.storage.get_agent_team_run(run_id).await? else {
+        let Some(worker) = self.storage.get_agent_team_worker(worker_id).await? else {
             return Ok(());
         };
-        self.dispatch_agent_team_run(run).await
+        self.dispatch_agent_team_worker(worker).await
     }
 
-    async fn dispatch_agent_team_run(&self, run: AgentTeamRunSummary) -> Result<(), CoreError> {
-        if run.status != AgentTeamRunStatus::Preparing {
+    async fn dispatch_agent_team_worker(
+        &self,
+        worker: AgentTeamWorkerSummary,
+    ) -> Result<(), CoreError> {
+        if worker.status != AgentTeamWorkerStatus::Preparing {
             return Ok(());
         }
-        let Some(thread) = self.storage.get_thread(&run.parent_thread_id).await? else {
+        let Some(thread) = self.storage.get_thread(&worker.parent_thread_id).await? else {
             return Ok(());
         };
         let Some(parent_workspace) = self.storage.get_workspace(&thread.workspace_id).await? else {
             return Ok(());
         };
-        let (run, workspace) = self
-            .prepare_agent_team_execution_workspace(run, &thread, &parent_workspace)
+        let (worker, workspace) = self
+            .prepare_agent_team_execution_workspace(worker, &thread, &parent_workspace)
             .await?;
-        let records = self.storage.list_agent_team_role_profiles().await?;
+        let records = self.storage.list_agent_team_agent_profiles().await?;
         let summaries = self.providers.summaries();
-        let mut profile = run
-            .role_id
+        let mut profile = worker
+            .agent_id
             .as_deref()
-            .and_then(|role_id| {
-                agent_team_roles::resolve_effective_role(role_id, &records, &summaries)
+            .and_then(|agent_id| {
+                agent_team_agents::resolve_effective_agent(agent_id, &records, &summaries)
             })
-            .unwrap_or_else(|| synthetic_agent_team_profile(&run));
-        profile.permission_policy = run.permission_policy;
-        let effective_prompt = agent_team_roles::compose_effective_prompt_at_depth(
+            .unwrap_or_else(|| synthetic_agent_team_profile(&worker));
+        profile.permission_policy = worker.permission_policy;
+        let mut effective_prompt = agent_team_agents::compose_effective_prompt_at_depth(
             &profile,
-            &run.task_packet,
-            run.isolation_mode,
-            run.depth,
+            &worker.task_packet,
+            worker.isolation_mode,
+            worker.depth,
         );
-        let mut user_text = effective_prompt.clone();
-        if run.last_sequence > 0 {
-            let (items, _) = self
+        let mut cwd = PathBuf::from(&workspace.worktree_path);
+        let mut review_context = None;
+        if let Some(source_worker_id) = worker.task_packet.workspace_from_worker_id.as_deref() {
+            let project_root = self
                 .storage
-                .list_agent_team_items(&run.run_id, run.last_sequence - 1, 1)
-                .await?;
-            if let Some(item) = items.first()
-                && item.kind == AgentTeamItemKind::UserFollowup
-                && !item.text.trim().is_empty()
-            {
-                user_text = item.text.clone();
+                .get_project(&thread.project_id)
+                .await?
+                .map(|project| PathBuf::from(project.root_path))
+                .unwrap_or_default();
+            let source_worker = self.storage.get_agent_team_worker(source_worker_id).await?;
+            let source_workspace = match source_worker.as_ref() {
+                Some(worker) => self.storage.get_workspace(&worker.workspace_id).await?,
+                None => None,
+            };
+            let mounted = self
+                .ports
+                .git
+                .agent_team_review_mount_path(&project_root, source_worker_id)
+                .ok()
+                .filter(|path| path.is_dir())
+                .or_else(|| {
+                    source_workspace
+                        .as_ref()
+                        .map(|workspace| PathBuf::from(&workspace.worktree_path))
+                        .filter(|path| path.is_dir())
+                });
+            if let Some(mount_path) = mounted {
+                let base_ref = source_workspace
+                    .as_ref()
+                    .and_then(|workspace| workspace.base_branch.clone());
+                let diff_stat = self
+                    .ports
+                    .git
+                    .agent_team_worktree_diff_stat(&project_root, &mount_path, base_ref.as_deref())
+                    .await
+                    .unwrap_or_default();
+                review_context = Some(format_review_workspace_context(
+                    source_worker_id,
+                    &mount_path,
+                    &diff_stat,
+                ));
+                cwd = mount_path;
             }
         }
+        if let Some(review_context) = review_context {
+            effective_prompt.push_str("\n\n");
+            effective_prompt.push_str(&review_context);
+        }
+        let mut user_text = effective_prompt.clone();
+        let turns = self
+            .storage
+            .list_agent_team_worker_turns(&worker.worker_id)
+            .await?;
+        if let Some(turn) = turns.iter().rev().find(|turn| turn.ordinal > 1)
+            && !turn.user_message.text.trim().is_empty()
+        {
+            user_text = turn.user_message.text.clone();
+        }
+        let resolved_attachments = if worker.task_packet.attachment_ids.is_empty() {
+            Vec::new()
+        } else {
+            self.storage
+                .resolve_attachments(&thread.thread_id, &worker.task_packet.attachment_ids)
+                .await
+                .unwrap_or_default()
+        };
         let launch = AgentTeamWorkerLaunch {
-            run,
+            worker,
             effective_prompt,
             user_text,
-            cwd: PathBuf::from(workspace.worktree_path),
+            cwd,
             workspace_id: workspace.workspace_id,
             project_id: thread.project_id,
+            resolved_attachments,
             agent_team_can_delegate: profile.can_delegate,
             agent_team_max_child_depth: profile.max_child_depth,
         };
@@ -2448,10 +3398,10 @@ impl Actor {
     /// Resolve the checkout one child run executes in, creating its isolated worktree on demand.
     async fn prepare_agent_team_execution_workspace(
         &self,
-        run: AgentTeamRunSummary,
+        run: AgentTeamWorkerSummary,
         thread: &Thread,
         parent_workspace: &Workspace,
-    ) -> Result<(AgentTeamRunSummary, Workspace), CoreError> {
+    ) -> Result<(AgentTeamWorkerSummary, Workspace), CoreError> {
         if run.isolation_mode != AgentTeamIsolationMode::IsolatedWorktree {
             return Ok((run, parent_workspace.clone()));
         }
@@ -2470,23 +3420,23 @@ impl Actor {
             let now = crate::now_ms();
             let mut transaction = self.storage.begin_write().await?;
             sqlx::query(
-                "UPDATE proj_agent_team_runs SET worktree_branch = ?, worktree_merge_state = 'pending' \
-                 WHERE run_id = ?",
+                "UPDATE proj_agent_team_workers SET worktree_branch = ?, worktree_merge_state = 'pending' \
+                 WHERE worker_id = ?",
             )
             .bind(&workspace.branch_name)
-            .bind(&run.run_id)
+            .bind(&run.worker_id)
             .execute(&mut *transaction)
             .await?;
-            let updated = load_agent_team_run_in_tx(&mut transaction, &run.run_id)
+            let updated = load_agent_team_worker_in_tx(&mut transaction, &run.worker_id)
                 .await?
                 .ok_or(CoreError::NotFound)?;
             self.finalize(
                 transaction,
                 &run.parent_thread_id,
                 &[(
-                    "agent_team_run_updated",
-                    ServerEvent::AgentTeamRunUpdated {
-                        run: updated.clone(),
+                    "agent_team_worker_updated",
+                    ServerEvent::AgentTeamWorkerUpdated {
+                        worker: updated.clone(),
                     },
                 )],
                 None,
@@ -2515,7 +3465,7 @@ impl Actor {
                 project_id: thread.project_id.clone(),
                 repository_root,
                 base_branch: Some(parent_workspace.branch_name.clone()),
-                thread_id: crate::ports::agent_team_worktree_id(&run.run_id),
+                thread_id: crate::ports::agent_team_worktree_id(&run.worker_id),
                 workspace_id: child_workspace_id.clone(),
             })
             .await;
@@ -2523,7 +3473,7 @@ impl Actor {
             Ok(checkout) => checkout,
             Err(error) => {
                 tracing::warn!(
-                    run_id = %run.run_id,
+                    worker_id = %run.worker_id,
                     %error,
                     "creating an Agent Team run worktree failed; falling back to shared write"
                 );
@@ -2550,24 +3500,24 @@ impl Actor {
         let mut transaction = self.storage.begin_write().await?;
         insert_workspace(&mut transaction, &workspace).await?;
         sqlx::query(
-            "UPDATE proj_agent_team_runs SET workspace_id = ?, worktree_branch = ?, \
-             worktree_merge_state = 'pending' WHERE run_id = ?",
+            "UPDATE proj_agent_team_workers SET workspace_id = ?, worktree_branch = ?, \
+             worktree_merge_state = 'pending' WHERE worker_id = ?",
         )
         .bind(&workspace.workspace_id)
         .bind(&workspace.branch_name)
-        .bind(&run.run_id)
+        .bind(&run.worker_id)
         .execute(&mut *transaction)
         .await?;
-        let updated = load_agent_team_run_in_tx(&mut transaction, &run.run_id)
+        let updated = load_agent_team_worker_in_tx(&mut transaction, &run.worker_id)
             .await?
             .ok_or(CoreError::NotFound)?;
         self.finalize(
             transaction,
             &run.parent_thread_id,
             &[(
-                "agent_team_run_updated",
-                ServerEvent::AgentTeamRunUpdated {
-                    run: updated.clone(),
+                "agent_team_worker_updated",
+                ServerEvent::AgentTeamWorkerUpdated {
+                    worker: updated.clone(),
                 },
             )],
             None,
@@ -2580,19 +3530,19 @@ impl Actor {
     /// Record the graceful shared-write fallback when isolation cannot create a worktree.
     async fn fallback_agent_team_to_shared_write(
         &self,
-        run: &AgentTeamRunSummary,
+        run: &AgentTeamWorkerSummary,
         thread: &Thread,
         reason: &str,
-    ) -> Result<AgentTeamRunSummary, CoreError> {
+    ) -> Result<AgentTeamWorkerSummary, CoreError> {
         let now = crate::now_ms();
         let mut transaction = self.storage.begin_write().await?;
         sqlx::query(
-            "UPDATE proj_agent_team_runs SET isolation_mode = 'shared_write', workspace_id = ?, \
+            "UPDATE proj_agent_team_workers SET isolation_mode = 'shared_write', workspace_id = ?, \
              worktree_branch = NULL, worktree_merge_state = 'none', merge_conflict_json = NULL \
-             WHERE run_id = ?",
+             WHERE worker_id = ?",
         )
         .bind(&thread.workspace_id)
-        .bind(&run.run_id)
+        .bind(&run.worker_id)
         .execute(&mut *transaction)
         .await?;
         let note = format!(
@@ -2600,14 +3550,14 @@ impl Actor {
         );
         let item = insert_agent_team_item_in_tx(
             &mut transaction,
-            &run.run_id,
-            AgentTeamItemKind::SystemNote,
+            &run.worker_id,
+            AgentTeamWorkerItemKind::SystemNote,
             &note,
             None,
             now,
         )
         .await?;
-        let updated = load_agent_team_run_in_tx(&mut transaction, &run.run_id)
+        let updated = load_agent_team_worker_in_tx(&mut transaction, &run.worker_id)
             .await?
             .ok_or(CoreError::NotFound)?;
         self.finalize(
@@ -2615,13 +3565,13 @@ impl Actor {
             &run.parent_thread_id,
             &[
                 (
-                    "agent_team_run_item_appended",
-                    ServerEvent::AgentTeamRunItemAppended { item },
+                    "agent_team_worker_item_appended",
+                    ServerEvent::AgentTeamWorkerItemAppended { item },
                 ),
                 (
-                    "agent_team_run_updated",
-                    ServerEvent::AgentTeamRunUpdated {
-                        run: updated.clone(),
+                    "agent_team_worker_updated",
+                    ServerEvent::AgentTeamWorkerUpdated {
+                        worker: updated.clone(),
                     },
                 ),
             ],
@@ -2683,7 +3633,7 @@ impl Actor {
                 }
                 let keys = vec![
                     Self::project_operation_key(&plan.project_id),
-                    Self::agent_team_merge_operation_key(&plan.run.run_id),
+                    Self::agent_team_merge_operation_key(&plan.run.worker_id),
                 ];
                 if !self.reserve_operation(&command_id, &keys) {
                     let response = self
@@ -2724,27 +3674,28 @@ impl Actor {
         now: i64,
         caller_run_id: Option<&str>,
     ) -> Result<Preflight<AgentTeamWorktreeMergePlan>, CoreError> {
-        if self.reservation_held(&Self::agent_team_merge_operation_key(&params.run_id)) {
+        if self.reservation_held(&Self::agent_team_merge_operation_key(&params.worker_id)) {
             return Ok(Preflight::complete(Outcome::rejected_with(
                 &params.thread_id,
                 ErrorCode::InvalidState,
                 "agent_team worktree merge in progress",
             )));
         }
-        let Some(mut run) = load_agent_team_run_in_tx(transaction, &params.run_id).await? else {
+        let Some(mut run) = load_agent_team_worker_in_tx(transaction, &params.worker_id).await?
+        else {
             return Ok(Preflight::complete(Outcome::rejected_with(
                 &params.thread_id,
                 ErrorCode::NotFound,
-                format!("agent_team run `{}` not found", params.run_id),
+                format!("agent_team run `{}` not found", params.worker_id),
             )));
         };
         if run.parent_thread_id != params.thread_id
-            || !agent_team_run_in_caller_scope(&run, caller_run_id)
+            || !agent_team_worker_in_caller_scope(&run, caller_run_id)
         {
             return Ok(Preflight::complete(Outcome::rejected_with(
                 &params.thread_id,
                 ErrorCode::NotFound,
-                format!("agent_team run `{}` not found", params.run_id),
+                format!("agent_team run `{}` not found", params.worker_id),
             )));
         }
         if run.isolation_mode != AgentTeamIsolationMode::IsolatedWorktree {
@@ -2754,7 +3705,7 @@ impl Actor {
                 "only an isolated worktree agent_team run can be merged",
             )));
         }
-        if run.status != AgentTeamRunStatus::Completed {
+        if run.status != AgentTeamWorkerStatus::Completed {
             return Ok(Preflight::complete(Outcome::rejected_with(
                 &params.thread_id,
                 ErrorCode::InvalidState,
@@ -2809,11 +3760,13 @@ impl Actor {
         }
         if run.worktree_branch.is_none() {
             let branch_name = child_workspace.branch_name.clone();
-            sqlx::query("UPDATE proj_agent_team_runs SET worktree_branch = ? WHERE run_id = ?")
-                .bind(&branch_name)
-                .bind(&run.run_id)
-                .execute(&mut **transaction)
-                .await?;
+            sqlx::query(
+                "UPDATE proj_agent_team_workers SET worktree_branch = ? WHERE worker_id = ?",
+            )
+            .bind(&branch_name)
+            .bind(&run.worker_id)
+            .execute(&mut **transaction)
+            .await?;
             run.worktree_branch = Some(branch_name);
         }
         Ok(Preflight::External(AgentTeamWorktreeMergePlan {
@@ -2837,18 +3790,19 @@ impl Actor {
         result: AgentTeamWorktreeMergeExecution,
     ) -> Result<CommandResponse, CoreError> {
         let mut transaction = self.storage.begin_write().await?;
-        let run_id = plan.run.run_id.clone();
-        let Some(current) = load_agent_team_run_in_tx(&mut transaction, &run_id).await? else {
+        let worker_id = plan.run.worker_id.clone();
+        let Some(current) = load_agent_team_worker_in_tx(&mut transaction, &worker_id).await?
+        else {
             let outcome = Outcome::rejected_with(
                 &plan.thread.thread_id,
                 ErrorCode::NotFound,
-                format!("agent_team run `{run_id}` no longer exists"),
+                format!("agent_team run `{worker_id}` no longer exists"),
             );
             return self
                 .commit_command_outcome(&command_id, transaction, outcome, plan.now)
                 .await;
         };
-        let still_mergeable = current.status == AgentTeamRunStatus::Completed
+        let still_mergeable = current.status == AgentTeamWorkerStatus::Completed
             && current.isolation_mode == AgentTeamIsolationMode::IsolatedWorktree
             && !matches!(
                 current.worktree_merge_state,
@@ -2858,7 +3812,7 @@ impl Actor {
             let outcome = Outcome::rejected_with(
                 &plan.thread.thread_id,
                 ErrorCode::InvalidState,
-                format!("agent_team run `{run_id}` is no longer in a mergeable completed state"),
+                format!("agent_team run `{worker_id}` is no longer in a mergeable completed state"),
             );
             return self
                 .commit_command_outcome(&command_id, transaction, outcome, plan.now)
@@ -2881,16 +3835,16 @@ impl Actor {
                     .await?;
                 if let Some(error) = cleanup_error {
                     tracing::warn!(
-                        run_id = %run_id,
+                        worker_id = %worker_id,
                         %error,
                         "cleaning a merged Agent Team worktree failed"
                     );
                 }
                 sqlx::query(
-                    "UPDATE proj_agent_team_runs SET worktree_merge_state = 'merged', \
-                     merge_conflict_json = NULL WHERE run_id = ?",
+                    "UPDATE proj_agent_team_workers SET worktree_merge_state = 'merged', \
+                     merge_conflict_json = NULL WHERE worker_id = ?",
                 )
-                .bind(&run_id)
+                .bind(&worker_id)
                 .execute(&mut *transaction)
                 .await?;
                 sqlx::query(
@@ -2902,18 +3856,18 @@ impl Actor {
                 .bind(&plan.child_workspace.workspace_id)
                 .execute(&mut *transaction)
                 .await?;
-                let updated = load_agent_team_run_in_tx(&mut transaction, &run_id)
+                let updated = load_agent_team_worker_in_tx(&mut transaction, &worker_id)
                     .await?
                     .ok_or(CoreError::NotFound)?;
                 let mut outcome = Outcome::accepted(&plan.thread.thread_id);
                 outcome.events.push((
-                    "agent_team_run_updated",
-                    ServerEvent::AgentTeamRunUpdated {
-                        run: updated.clone(),
+                    "agent_team_worker_updated",
+                    ServerEvent::AgentTeamWorkerUpdated {
+                        worker: updated.clone(),
                     },
                 ));
                 outcome.data = serde_json::to_value(AgentTeamWorktreeMergeResult {
-                    run: updated,
+                    worker: updated,
                     checkpoint_id: Some(plan.checkpoint_id.clone()),
                     merged: true,
                     conflict: None,
@@ -2928,25 +3882,25 @@ impl Actor {
                     at: plan.now,
                 };
                 sqlx::query(
-                    "UPDATE proj_agent_team_runs SET worktree_merge_state = 'conflict', \
-                     merge_conflict_json = ? WHERE run_id = ?",
+                    "UPDATE proj_agent_team_workers SET worktree_merge_state = 'conflict', \
+                     merge_conflict_json = ? WHERE worker_id = ?",
                 )
                 .bind(serde_json::to_string(&conflict)?)
-                .bind(&run_id)
+                .bind(&worker_id)
                 .execute(&mut *transaction)
                 .await?;
-                let updated = load_agent_team_run_in_tx(&mut transaction, &run_id)
+                let updated = load_agent_team_worker_in_tx(&mut transaction, &worker_id)
                     .await?
                     .ok_or(CoreError::NotFound)?;
                 let mut outcome = Outcome::accepted(&plan.thread.thread_id);
                 outcome.events.push((
-                    "agent_team_run_updated",
-                    ServerEvent::AgentTeamRunUpdated {
-                        run: updated.clone(),
+                    "agent_team_worker_updated",
+                    ServerEvent::AgentTeamWorkerUpdated {
+                        worker: updated.clone(),
                     },
                 ));
                 outcome.data = serde_json::to_value(AgentTeamWorktreeMergeResult {
-                    run: updated,
+                    worker: updated,
                     checkpoint_id: Some(plan.checkpoint_id.clone()),
                     merged: false,
                     conflict: Some(conflict),
@@ -3054,25 +4008,25 @@ impl Actor {
         now: i64,
         caller_run_id: Option<&str>,
     ) -> Result<Preflight<AgentTeamWorktreeDiscardPlan>, CoreError> {
-        if self.reservation_held(&Self::agent_team_merge_operation_key(&params.run_id)) {
+        if self.reservation_held(&Self::agent_team_merge_operation_key(&params.worker_id)) {
             return Err(CoreError::InvalidRequest(
                 "agent_team worktree merge in progress".to_owned(),
             ));
         }
-        let Some(run) = load_agent_team_run_in_tx(transaction, &params.run_id).await? else {
+        let Some(run) = load_agent_team_worker_in_tx(transaction, &params.worker_id).await? else {
             return Ok(Preflight::complete(Outcome::rejected_with(
                 &params.thread_id,
                 ErrorCode::NotFound,
-                format!("agent_team run `{}` not found", params.run_id),
+                format!("agent_team run `{}` not found", params.worker_id),
             )));
         };
         if run.parent_thread_id != params.thread_id
-            || !agent_team_run_in_caller_scope(&run, caller_run_id)
+            || !agent_team_worker_in_caller_scope(&run, caller_run_id)
         {
             return Ok(Preflight::complete(Outcome::rejected_with(
                 &params.thread_id,
                 ErrorCode::NotFound,
-                format!("agent_team run `{}` not found", params.run_id),
+                format!("agent_team run `{}` not found", params.worker_id),
             )));
         }
         if run.isolation_mode != AgentTeamIsolationMode::IsolatedWorktree {
@@ -3082,7 +4036,7 @@ impl Actor {
                 "only an isolated worktree agent_team run can be discarded",
             )));
         }
-        if !agent_team_run_is_terminal(run.status) {
+        if !agent_team_worker_is_terminal(run.status) {
             return Ok(Preflight::complete(Outcome::rejected_with(
                 &params.thread_id,
                 ErrorCode::InvalidState,
@@ -3131,15 +4085,15 @@ impl Actor {
         result: Result<(), crate::ports::PortError>,
     ) -> Result<CommandResponse, CoreError> {
         let mut transaction = self.storage.begin_write().await?;
-        let run_id = plan.run.run_id.clone();
+        let worker_id = plan.run.worker_id.clone();
         let outcome = match result {
             Err(error) => Outcome::rejected_with(&plan.parent_thread_id, error.code, error.message),
             Ok(()) => {
                 sqlx::query(
-                    "UPDATE proj_agent_team_runs SET worktree_merge_state = 'discarded', \
-                     merge_conflict_json = NULL WHERE run_id = ?",
+                    "UPDATE proj_agent_team_workers SET worktree_merge_state = 'discarded', \
+                     merge_conflict_json = NULL WHERE worker_id = ?",
                 )
-                .bind(&run_id)
+                .bind(&worker_id)
                 .execute(&mut *transaction)
                 .await?;
                 sqlx::query(
@@ -3151,14 +4105,14 @@ impl Actor {
                 .bind(&plan.child_workspace.workspace_id)
                 .execute(&mut *transaction)
                 .await?;
-                let updated = load_agent_team_run_in_tx(&mut transaction, &run_id)
+                let updated = load_agent_team_worker_in_tx(&mut transaction, &worker_id)
                     .await?
                     .ok_or(CoreError::NotFound)?;
                 let mut outcome = Outcome::accepted(&plan.parent_thread_id);
                 outcome.events.push((
-                    "agent_team_run_updated",
-                    ServerEvent::AgentTeamRunUpdated {
-                        run: updated.clone(),
+                    "agent_team_worker_updated",
+                    ServerEvent::AgentTeamWorkerUpdated {
+                        worker: updated.clone(),
                     },
                 ));
                 outcome.data = serde_json::to_value(updated)?;
@@ -3169,11 +4123,11 @@ impl Actor {
             .await
     }
 
-    /// Promote queued Agent Team child runs of every unarchived thread at startup.
-    pub(super) async fn schedule_queued_agent_team_runs(&self) -> Result<usize, CoreError> {
+    /// Promote queued Agent Team child workers of every unarchived thread at startup.
+    pub(super) async fn schedule_queued_agent_team_workers(&self) -> Result<usize, CoreError> {
         let thread_ids: Vec<String> = sqlx::query_scalar(
             "SELECT DISTINCT t.thread_id FROM proj_threads t \
-             JOIN proj_agent_team_runs r ON r.parent_thread_id = t.thread_id \
+             JOIN proj_agent_team_workers r ON r.parent_thread_id = t.thread_id \
              WHERE t.archived_at IS NULL AND r.status = 'queued' \
              ORDER BY t.thread_id",
         )
@@ -3186,7 +4140,7 @@ impl Actor {
         Ok(scheduled)
     }
 
-    /// Promote queued Agent Team child runs of a thread while a concurrency slot is free.
+    /// Promote queued Agent Team child workers of a thread while a concurrency slot is free.
     pub(super) async fn schedule_agent_team_queue(
         &self,
         parent_thread_id: &str,
@@ -3205,13 +4159,13 @@ impl Actor {
             let policy = load_global_agent_team_policy_in_tx(&mut transaction).await?;
             let max_concurrency = policy.max_concurrency.max(1) as usize;
             let active =
-                list_agent_team_runs_by_status_in_tx(&mut transaction, parent_thread_id).await?;
+                list_agent_team_workers_by_status_in_tx(&mut transaction, parent_thread_id).await?;
             if active.len() >= max_concurrency {
                 transaction.rollback().await?;
                 return Ok(());
             }
             let queued =
-                list_queued_agent_team_runs_in_tx(&mut transaction, parent_thread_id).await?;
+                list_queued_agent_team_workers_in_tx(&mut transaction, parent_thread_id).await?;
             let Some(mut next) = queued.into_iter().next() else {
                 transaction.rollback().await?;
                 return Ok(());
@@ -3239,19 +4193,19 @@ impl Actor {
                 && (has_active_main_turn || has_active_write_child);
             let claimed = if upgrade_isolation {
                 sqlx::query(
-                    "UPDATE proj_agent_team_runs SET status = 'preparing', \
+                    "UPDATE proj_agent_team_workers SET status = 'preparing', \
                      isolation_mode = 'isolated_worktree', worktree_merge_state = 'pending' \
-                     WHERE run_id = ? AND status = 'queued'",
+                     WHERE worker_id = ? AND status = 'queued'",
                 )
-                .bind(&next.run_id)
+                .bind(&next.worker_id)
                 .execute(&mut *transaction)
                 .await?
             } else {
                 sqlx::query(
-                    "UPDATE proj_agent_team_runs SET status = 'preparing' \
-                     WHERE run_id = ? AND status = 'queued'",
+                    "UPDATE proj_agent_team_workers SET status = 'preparing' \
+                     WHERE worker_id = ? AND status = 'queued'",
                 )
-                .bind(&next.run_id)
+                .bind(&next.worker_id)
                 .execute(&mut *transaction)
                 .await?
             };
@@ -3259,73 +4213,200 @@ impl Actor {
                 transaction.rollback().await?;
                 continue;
             }
-            next.status = AgentTeamRunStatus::Preparing;
+            next.status = AgentTeamWorkerStatus::Preparing;
             if upgrade_isolation {
                 next.isolation_mode = AgentTeamIsolationMode::IsolatedWorktree;
                 next.worktree_merge_state = AgentTeamWorktreeMergeState::Pending;
             }
-            self.finalize(
-                transaction,
-                parent_thread_id,
-                &[(
-                    "agent_team_run_updated",
-                    ServerEvent::AgentTeamRunUpdated { run: next.clone() },
-                )],
-                None,
-                now,
-            )
-            .await?;
-            self.dispatch_agent_team_run(next).await?;
+            let mut turn_events: Vec<(&'static str, ServerEvent)> = vec![(
+                "agent_team_worker_updated",
+                ServerEvent::AgentTeamWorkerUpdated {
+                    worker: next.clone(),
+                },
+            )];
+            if let Some(mut turn) =
+                active_worker_turn_in_tx(&mut transaction, &next.worker_id).await?
+                && (turn.status == TurnStatus::Queued || turn.status == TurnStatus::Preparing)
+            {
+                turn.status = TurnStatus::Preparing;
+                crate::storage::agent_team::write_agent_team_worker_turn_on(
+                    &mut transaction,
+                    &turn,
+                    true,
+                )
+                .await?;
+                turn_events.push((
+                    "agent_team_worker_turn_updated",
+                    ServerEvent::AgentTeamWorkerTurnUpdated { turn },
+                ));
+            }
+            self.finalize(transaction, parent_thread_id, &turn_events, None, now)
+                .await?;
+            self.dispatch_agent_team_worker(next).await?;
         }
     }
 
-    async fn append_agent_team_item_and_broadcast(
+    async fn active_worker_turn_state(
         &self,
-        run: &AgentTeamRunSummary,
-        kind: AgentTeamItemKind,
-        text: String,
-        tool_name: Option<String>,
-        now: i64,
-    ) -> Result<(), CoreError> {
-        if text.is_empty()
-            && matches!(
-                kind,
-                AgentTeamItemKind::AssistantText | AgentTeamItemKind::Reasoning
-            )
+        worker: &AgentTeamWorkerSummary,
+    ) -> Result<ActiveWorkerTurn, CoreError> {
+        if let Some(state) = self
+            .worker_turn_states
+            .lock_or_recover()
+            .get(&worker.worker_id)
+            .cloned()
         {
-            return Ok(());
+            return Ok(state);
         }
-        let mut transaction = self.storage.begin_write().await?;
-        let Some(current) = load_agent_team_run_in_tx(&mut transaction, &run.run_id).await? else {
-            return Ok(());
+        let turns = self
+            .storage
+            .list_agent_team_worker_turns(&worker.worker_id)
+            .await?;
+        let turn = match turns
+            .iter()
+            .rev()
+            .find(|turn| !turn_status_is_terminal(turn.status))
+            .cloned()
+        {
+            Some(turn) => turn,
+            None => {
+                let now = crate::now_ms();
+                let ordinal = turns
+                    .last()
+                    .map(|turn| turn.ordinal.saturating_add(1))
+                    .unwrap_or(1);
+                let turn = AgentTeamWorkerTurn {
+                    turn_id: uuid::Uuid::now_v7().to_string(),
+                    worker_id: worker.worker_id.clone(),
+                    ordinal,
+                    status: updated_status_to_turn_status(worker.status),
+                    user_message: UserMessage {
+                        text: worker.task_packet.goal.clone(),
+                        attachments: worker.task_packet.attachment_ids.clone(),
+                    },
+                    created_at: now,
+                    ..AgentTeamWorkerTurn::default()
+                };
+                self.storage.upsert_agent_team_worker_turn(&turn).await?
+            }
         };
-        if agent_team_run_is_terminal(current.status) {
-            return Ok(());
+        let state = ActiveWorkerTurn::from_persisted(turn, worker.last_sequence);
+        self.worker_turn_states
+            .lock_or_recover()
+            .insert(worker.worker_id.clone(), state.clone());
+        Ok(state)
+    }
+
+    fn store_active_worker_turn_state(&self, state: ActiveWorkerTurn) {
+        self.worker_turn_states
+            .lock_or_recover()
+            .insert(state.turn.worker_id.clone(), state);
+    }
+
+    fn remove_active_worker_turn_state(&self, worker_id: &str) {
+        self.worker_turn_states.lock_or_recover().remove(worker_id);
+    }
+
+    fn broadcast_worker_transient(&self, thread_id: &str, event: ServerEvent) {
+        self.bus.broadcast(EventEnvelope {
+            seq: 0,
+            stream_id: crate::runtime::event_bus::thread_stream_id(thread_id),
+            event,
+            hook_event_id: None,
+        });
+    }
+
+    async fn persist_worker_turn_transition(
+        &self,
+        thread_id: &str,
+        state: &mut ActiveWorkerTurn,
+        status: TurnStatus,
+        now: i64,
+        delta: Option<AgentTeamWorkerTurnDelta>,
+    ) -> Result<AgentTeamWorkerTurn, CoreError> {
+        state.buffer.apply_to_turn(&mut state.turn, status, now);
+        if state.turn.started_at.is_none() {
+            state.turn.started_at = Some(now);
         }
-        let item = insert_agent_team_item_in_tx(
-            &mut transaction,
-            &run.run_id,
-            kind,
-            &text,
-            tool_name.as_deref(),
+        let persisted = self
+            .storage
+            .upsert_agent_team_worker_turn(&state.turn)
+            .await?;
+        state.turn = persisted.clone();
+        if let Some(delta) = delta {
+            self.broadcast_worker_transient(
+                thread_id,
+                ServerEvent::AgentTeamWorkerTurnDelta { delta },
+            );
+        }
+        let transaction = self.storage.begin_write().await?;
+        self.finalize(
+            transaction,
+            thread_id,
+            &[(
+                "agent_team_worker_turn_updated",
+                ServerEvent::AgentTeamWorkerTurnUpdated {
+                    turn: persisted.clone(),
+                },
+            )],
+            None,
             now,
         )
         .await?;
-        let updated = load_agent_team_run_in_tx(&mut transaction, &run.run_id)
-            .await?
-            .ok_or(CoreError::NotFound)?;
+        Ok(persisted)
+    }
+
+    async fn agent_team_turn_started(
+        &self,
+        worker: AgentTeamWorkerSummary,
+        provider_session_id: Option<String>,
+        now: i64,
+    ) -> Result<(), CoreError> {
+        let mut state = self.active_worker_turn_state(&worker).await?;
+        state.buffer.apply_to_turn(
+            &mut state.turn,
+            braid_protocol::domain::TurnStatus::Running,
+            now,
+        );
+        state.turn.status = braid_protocol::domain::TurnStatus::Running;
+        state.turn.started_at = Some(now);
+        let persisted_turn = self
+            .storage
+            .upsert_agent_team_worker_turn(&state.turn)
+            .await?;
+        state.turn = persisted_turn.clone();
+        self.store_active_worker_turn_state(state);
+        let mut transaction = self.storage.begin_write().await?;
+        let Some(mut current) =
+            load_agent_team_worker_in_tx(&mut transaction, &worker.worker_id).await?
+        else {
+            return Ok(());
+        };
+        if agent_team_worker_is_terminal(current.status) {
+            return Ok(());
+        }
+        current.status = AgentTeamWorkerStatus::Running;
+        if let Some(session_id) = provider_session_id {
+            current.provider_session_id = Some(session_id);
+        }
+        if current.started_at.is_none() {
+            current.started_at = Some(now);
+        }
+        save_agent_team_worker_in_tx(&mut transaction, &current).await?;
         self.finalize(
             transaction,
-            &updated.parent_thread_id,
+            &worker.parent_thread_id,
             &[
                 (
-                    "agent_team_run_item_appended",
-                    ServerEvent::AgentTeamRunItemAppended { item },
+                    "agent_team_worker_updated",
+                    ServerEvent::AgentTeamWorkerUpdated {
+                        worker: current.clone(),
+                    },
                 ),
                 (
-                    "agent_team_run_updated",
-                    ServerEvent::AgentTeamRunUpdated {
-                        run: updated.clone(),
+                    "agent_team_worker_turn_updated",
+                    ServerEvent::AgentTeamWorkerTurnUpdated {
+                        turn: persisted_turn,
                     },
                 ),
             ],
@@ -3335,98 +4416,62 @@ impl Actor {
         .await
     }
 
-    async fn agent_team_turn_started(
-        &self,
-        run: AgentTeamRunSummary,
-        provider_session_id: Option<String>,
-        now: i64,
-    ) -> Result<(), CoreError> {
-        let mut transaction = self.storage.begin_write().await?;
-        let claimed = sqlx::query(
-            "UPDATE proj_agent_team_runs SET status = 'running', \
-             provider_session_id = COALESCE(?, provider_session_id), \
-             started_at = COALESCE(started_at, ?) \
-             WHERE run_id = ? AND status NOT IN \
-             ('completed', 'failed', 'cancelled', 'interrupted')",
-        )
-        .bind(provider_session_id.as_deref())
-        .bind(now)
-        .bind(&run.run_id)
-        .execute(&mut *transaction)
-        .await?;
-        if claimed.rows_affected() == 0 {
-            return Ok(());
-        }
-        let updated = load_agent_team_run_in_tx(&mut transaction, &run.run_id)
-            .await?
-            .ok_or(CoreError::NotFound)?;
-        self.finalize(
-            transaction,
-            &run.parent_thread_id,
-            &[(
-                "agent_team_run_updated",
-                ServerEvent::AgentTeamRunUpdated {
-                    run: updated.clone(),
-                },
-            )],
-            None,
-            now,
-        )
-        .await
-    }
-
     async fn agent_team_approval_requested(
         &self,
-        run: AgentTeamRunSummary,
+        worker: AgentTeamWorkerSummary,
+        subagent_id: Option<String>,
         request_id: String,
         kind: ApprovalKind,
         request: ApprovalRequest,
         now: i64,
     ) -> Result<(), CoreError> {
+        let mut state = self.active_worker_turn_state(&worker).await?;
+        let worker_turn_id = state.turn.turn_id.clone();
         if let Some((reason, detail)) =
-            agent_team_guardrail_violation(run.permission_policy, kind, &request)
+            agent_team_guardrail_violation(worker.permission_policy, kind, &request)
         {
             let mut transaction = self.storage.begin_write().await?;
-            let Some(current) = load_agent_team_run_in_tx(&mut transaction, &run.run_id).await?
+            let Some(current) =
+                load_agent_team_worker_in_tx(&mut transaction, &worker.worker_id).await?
             else {
                 return Ok(());
             };
-            if agent_team_run_is_terminal(current.status) {
+            if agent_team_worker_is_terminal(current.status) {
                 return Ok(());
             }
             let text = format!("Blocked by read-only guardrail: {detail}");
             let item = insert_agent_team_item_in_tx(
                 &mut transaction,
-                &run.run_id,
-                AgentTeamItemKind::GuardrailBlocked,
+                &worker.worker_id,
+                AgentTeamWorkerItemKind::GuardrailBlocked,
                 &text,
                 request.tool_name.as_deref(),
                 now,
             )
             .await?;
-            let updated = load_agent_team_run_in_tx(&mut transaction, &run.run_id)
+            let updated = load_agent_team_worker_in_tx(&mut transaction, &worker.worker_id)
                 .await?
                 .ok_or(CoreError::NotFound)?;
             self.finalize(
                 transaction,
-                &run.parent_thread_id,
+                &worker.parent_thread_id,
                 &[
                     (
-                        "agent_team_run_item_appended",
-                        ServerEvent::AgentTeamRunItemAppended { item },
+                        "agent_team_worker_item_appended",
+                        ServerEvent::AgentTeamWorkerItemAppended { item },
                     ),
                     (
                         "agent_team_guardrail_blocked",
                         ServerEvent::AgentTeamGuardrailBlocked {
-                            run_id: run.run_id.clone(),
+                            worker_id: worker.worker_id.clone(),
                             reason,
                             detail,
                         },
                     ),
                     (
-                        "agent_team_run_updated",
-                        ServerEvent::AgentTeamRunUpdated {
-                            run: updated.clone(),
+                        "agent_team_worker_updated",
+                        ServerEvent::AgentTeamWorkerUpdated {
+                            worker: updated.clone(),
                         },
                     ),
                 ],
@@ -3435,7 +4480,7 @@ impl Actor {
             )
             .await?;
             self.supervisor.respond_agent_team_approval(
-                &run.run_id,
+                &worker.worker_id,
                 &request_id,
                 ApprovalDecision {
                     outcome: ApprovalOutcome::Denied,
@@ -3447,16 +4492,16 @@ impl Actor {
             );
             return Ok(());
         }
-        let approval_id = format!("{}:{request_id}", run.run_id);
+        let approval_id = format!("{}:{request_id}", worker.worker_id);
         let approval = Approval {
             approval_id: approval_id.clone(),
-            thread_id: run.parent_thread_id.clone(),
-            turn_id: run
+            thread_id: worker.parent_thread_id.clone(),
+            turn_id: worker
                 .parent_turn_id
                 .clone()
-                .unwrap_or_else(|| run.run_id.clone()),
-            subagent_id: None,
-            agent_team_run_id: Some(run.run_id.clone()),
+                .unwrap_or_else(|| worker.worker_id.clone()),
+            subagent_id: subagent_id.clone(),
+            agent_team_worker_id: Some(worker.worker_id.clone()),
             kind,
             status: ApprovalStatus::Pending,
             request: request.clone(),
@@ -3465,42 +4510,84 @@ impl Actor {
             created_at: now,
             resolved_at: None,
         };
+        state.buffer.apply_to_turn(
+            &mut state.turn,
+            braid_protocol::domain::TurnStatus::WaitingApproval,
+            now,
+        );
+        let persisted_turn = self
+            .storage
+            .upsert_agent_team_worker_turn(&state.turn)
+            .await?;
+        state.turn = persisted_turn.clone();
+        self.store_active_worker_turn_state(state);
         let mut transaction = self.storage.begin_write().await?;
-        let Some(current) = load_agent_team_run_in_tx(&mut transaction, &run.run_id).await? else {
+        let Some(mut current) =
+            load_agent_team_worker_in_tx(&mut transaction, &worker.worker_id).await?
+        else {
             return Ok(());
         };
-        if agent_team_run_is_terminal(current.status) {
+        if agent_team_worker_is_terminal(current.status) {
             return Ok(());
+        }
+        if let Some(subagent_id) = subagent_id.as_deref()
+            && crate::storage::Storage::get_subagent_in_tx(&mut transaction, subagent_id)
+                .await?
+                .is_none()
+        {
+            let placeholder = braid_protocol::domain::SubagentRun {
+                subagent_id: subagent_id.to_owned(),
+                thread_id: worker.parent_thread_id.clone(),
+                parent_turn_id: Some(
+                    worker
+                        .parent_turn_id
+                        .clone()
+                        .unwrap_or_else(|| worker.worker_id.clone()),
+                ),
+                parent_tool_call_id: None,
+                provider: worker.provider.clone(),
+                model: worker.model.clone(),
+                title: "Agent Worker child".to_owned(),
+                prompt: String::new(),
+                status: braid_protocol::domain::SubagentStatus::Running,
+                progress: None,
+                result_preview: None,
+                error_code: None,
+                started_at: now,
+                finished_at: None,
+                capabilities: braid_protocol::domain::SubagentCapabilities::default(),
+                item_count: 0,
+                last_sequence: 0,
+                changed_files: Vec::new(),
+                browser_session_id: None,
+                browser_run_id: None,
+                isolated_browser_only: false,
+            };
+            crate::storage::Storage::insert_subagent_run_in_tx(&mut transaction, &placeholder)
+                .await?;
         }
         sqlx::query(
             "INSERT INTO proj_approvals \
-             (approval_id, thread_id, turn_id, subagent_id, agent_team_run_id, kind, status, \
-              request_json, created_at) \
-             VALUES (?, ?, ?, NULL, ?, ?, 'pending', ?, ?)",
+             (approval_id, thread_id, turn_id, subagent_id, agent_team_worker_id, worker_turn_id, \
+              kind, status, request_json, created_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)",
         )
         .bind(&approval_id)
         .bind(&approval.thread_id)
         .bind(&approval.turn_id)
-        .bind(approval.agent_team_run_id.as_deref())
+        .bind(subagent_id.as_deref())
+        .bind(approval.agent_team_worker_id.as_deref())
+        .bind(&worker_turn_id)
         .bind(kind.as_str())
         .bind(serde_json::to_string(&request)?)
         .bind(now)
         .execute(&mut *transaction)
         .await?;
-        sqlx::query(
-            "UPDATE proj_agent_team_runs SET status = 'waiting_approval' \
-             WHERE run_id = ? AND status NOT IN \
-             ('completed', 'failed', 'cancelled', 'interrupted')",
-        )
-        .bind(&run.run_id)
-        .execute(&mut *transaction)
-        .await?;
-        let updated = load_agent_team_run_in_tx(&mut transaction, &run.run_id)
-            .await?
-            .ok_or(CoreError::NotFound)?;
+        current.status = AgentTeamWorkerStatus::WaitingApproval;
+        save_agent_team_worker_in_tx(&mut transaction, &current).await?;
         self.finalize(
             transaction,
-            &run.parent_thread_id,
+            &worker.parent_thread_id,
             &[
                 (
                     "approval_requested",
@@ -3509,9 +4596,15 @@ impl Actor {
                     },
                 ),
                 (
-                    "agent_team_run_updated",
-                    ServerEvent::AgentTeamRunUpdated {
-                        run: updated.clone(),
+                    "agent_team_worker_updated",
+                    ServerEvent::AgentTeamWorkerUpdated {
+                        worker: current.clone(),
+                    },
+                ),
+                (
+                    "agent_team_worker_turn_updated",
+                    ServerEvent::AgentTeamWorkerTurnUpdated {
+                        turn: persisted_turn,
                     },
                 ),
             ],
@@ -3523,26 +4616,25 @@ impl Actor {
         Ok(())
     }
 
-    /// Plan the automatic lead feedback turn for a finished root Agent Team run.
-    ///
-    /// The wake key is deterministic per run and the summarized flag is set in the same
-    /// transaction, so repeated terminal projections and retries never create a duplicate wake
-    /// turn. When the lead thread is busy or its queue is held the wake queues at the tail and
-    /// never preempts the active turn.
+    /// Plan the automatic lead feedback turn for a finished root Agent Team worker.
     async fn plan_agent_team_auto_feedback_in_tx(
         &self,
         transaction: &mut Transaction<'_, Sqlite>,
-        run: &AgentTeamRunSummary,
+        worker: &AgentTeamWorkerSummary,
         now: i64,
     ) -> Result<PlannedAgentTeamFeedback, CoreError> {
-        if run.parent_run_id.is_some() || !run.auto_feedback || run.summarized_to_lead {
+        if worker.parent_worker_id.is_some()
+            || !worker.auto_feedback
+            || worker.summarized_to_lead
+            || worker.consumed_by_wait
+        {
             return Ok(PlannedAgentTeamFeedback::default());
         }
         let policy = load_global_agent_team_policy_in_tx(transaction).await?;
         if !policy.auto_feedback_to_lead {
             return Ok(PlannedAgentTeamFeedback::default());
         }
-        let Some(thread) = load_thread(transaction, &run.parent_thread_id).await? else {
+        let Some(thread) = load_thread(transaction, &worker.parent_thread_id).await? else {
             return Ok(PlannedAgentTeamFeedback::default());
         };
         if thread.archived_at.is_some() {
@@ -3555,17 +4647,19 @@ impl Actor {
         {
             return Ok(PlannedAgentTeamFeedback::default());
         }
-        let wake_key = format!("agent-team-feedback:{}", run.run_id);
+        let wake_key = format!("agent-team-feedback:{}", worker.worker_id);
         let duplicate: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM proj_turns WHERE wake_key = ?")
                 .bind(&wake_key)
                 .fetch_one(&mut **transaction)
                 .await?;
         if duplicate > 0 {
-            sqlx::query("UPDATE proj_agent_team_runs SET summarized_to_lead = 1 WHERE run_id = ?")
-                .bind(&run.run_id)
-                .execute(&mut **transaction)
-                .await?;
+            sqlx::query(
+                "UPDATE proj_agent_team_workers SET summarized_to_lead = 1 WHERE worker_id = ?",
+            )
+            .bind(&worker.worker_id)
+            .execute(&mut **transaction)
+            .await?;
             return Ok(PlannedAgentTeamFeedback {
                 marked_summarized: true,
                 events: Vec::new(),
@@ -3573,18 +4667,18 @@ impl Actor {
             });
         }
         let message = UserMessage {
-            text: agent_team_feedback_message(run),
+            text: agent_team_feedback_message(worker),
             attachments: Vec::new(),
         };
-        let turns = list_turns(transaction, &run.parent_thread_id).await?;
+        let turns = list_turns(transaction, &worker.parent_thread_id).await?;
         let active = active_turn(&turns, |turn_id| self.supervisor.is_active(turn_id));
         let ordinal = turns.iter().map(|turn| turn.ordinal).max().unwrap_or(0) + 1;
         let mut events: Vec<(&'static str, ServerEvent)> = Vec::new();
         let dispatch;
         if active.is_some() || thread.queue_held {
-            let queue_position = next_queue_position(transaction, &run.parent_thread_id).await?;
+            let queue_position = next_queue_position(transaction, &worker.parent_thread_id).await?;
             let mut turn = build_turn(
-                &run.parent_thread_id,
+                &worker.parent_thread_id,
                 ordinal,
                 TurnStatus::Queued,
                 Some(queue_position),
@@ -3596,21 +4690,27 @@ impl Actor {
                 now,
             );
             turn.origin = Some(TurnOrigin::DirectedWake);
-            turn.wake_of_turn_id = run.parent_turn_id.clone();
+            turn.wake_source = Some(braid_protocol::domain::DirectedWakeSource::AgentTeamFeedback);
+            turn.wake_of_turn_id = worker.parent_turn_id.clone();
             insert_turn(transaction, &turn).await?;
-            sqlx::query("UPDATE proj_turns SET wake_key = ? WHERE turn_id = ?")
-                .bind(&wake_key)
-                .bind(&turn.turn_id)
-                .execute(&mut **transaction)
-                .await?;
-            sqlx::query("UPDATE proj_agent_team_runs SET summarized_to_lead = 1 WHERE run_id = ?")
-                .bind(&run.run_id)
-                .execute(&mut **transaction)
-                .await?;
-            let thread_after = load_thread(transaction, &run.parent_thread_id)
+            sqlx::query(
+                "UPDATE proj_turns SET wake_key = ?, wake_source = 'agent_team_feedback' \
+                 WHERE turn_id = ?",
+            )
+            .bind(&wake_key)
+            .bind(&turn.turn_id)
+            .execute(&mut **transaction)
+            .await?;
+            sqlx::query(
+                "UPDATE proj_agent_team_workers SET summarized_to_lead = 1 WHERE worker_id = ?",
+            )
+            .bind(&worker.worker_id)
+            .execute(&mut **transaction)
+            .await?;
+            let thread_after = load_thread(transaction, &worker.parent_thread_id)
                 .await?
                 .ok_or(CoreError::NotFound)?;
-            let queued_turn_ids = queued_ids(transaction, &run.parent_thread_id).await?;
+            let queued_turn_ids = queued_ids(transaction, &worker.parent_thread_id).await?;
             events.push(("turn_queued", ServerEvent::TurnQueued { turn }));
             events.push((
                 "thread_updated",
@@ -3621,7 +4721,7 @@ impl Actor {
             events.push((
                 "queue_changed",
                 ServerEvent::QueueChanged {
-                    thread_id: run.parent_thread_id.clone(),
+                    thread_id: worker.parent_thread_id.clone(),
                     queue_held: thread_after.queue_held,
                     queued_turn_ids,
                 },
@@ -3629,7 +4729,7 @@ impl Actor {
             dispatch = None;
         } else {
             let mut turn = build_turn(
-                &run.parent_thread_id,
+                &worker.parent_thread_id,
                 ordinal,
                 TurnStatus::Preparing,
                 None,
@@ -3641,26 +4741,32 @@ impl Actor {
                 now,
             );
             turn.origin = Some(TurnOrigin::DirectedWake);
-            turn.wake_of_turn_id = run.parent_turn_id.clone();
+            turn.wake_source = Some(braid_protocol::domain::DirectedWakeSource::AgentTeamFeedback);
+            turn.wake_of_turn_id = worker.parent_turn_id.clone();
             insert_turn(transaction, &turn).await?;
-            sqlx::query("UPDATE proj_turns SET wake_key = ? WHERE turn_id = ?")
-                .bind(&wake_key)
-                .bind(&turn.turn_id)
-                .execute(&mut **transaction)
-                .await?;
-            sqlx::query("UPDATE proj_agent_team_runs SET summarized_to_lead = 1 WHERE run_id = ?")
-                .bind(&run.run_id)
-                .execute(&mut **transaction)
-                .await?;
+            sqlx::query(
+                "UPDATE proj_turns SET wake_key = ?, wake_source = 'agent_team_feedback' \
+                 WHERE turn_id = ?",
+            )
+            .bind(&wake_key)
+            .bind(&turn.turn_id)
+            .execute(&mut **transaction)
+            .await?;
+            sqlx::query(
+                "UPDATE proj_agent_team_workers SET summarized_to_lead = 1 WHERE worker_id = ?",
+            )
+            .bind(&worker.worker_id)
+            .execute(&mut **transaction)
+            .await?;
             sqlx::query(
                 "UPDATE proj_threads SET status = 'preparing', completed_at = NULL, updated_at = ? \
                  WHERE thread_id = ?",
             )
             .bind(now)
-            .bind(&run.parent_thread_id)
+            .bind(&worker.parent_thread_id)
             .execute(&mut **transaction)
             .await?;
-            let thread_after = load_thread(transaction, &run.parent_thread_id)
+            let thread_after = load_thread(transaction, &worker.parent_thread_id)
                 .await?
                 .ok_or(CoreError::NotFound)?;
             let cwd = thread_cwd(transaction, &thread_after).await?;
@@ -3689,69 +4795,235 @@ impl Actor {
 
     async fn agent_team_turn_completed(
         &self,
-        run: AgentTeamRunSummary,
+        worker: AgentTeamWorkerSummary,
         usage: Option<braid_protocol::domain::TurnUsage>,
         now: i64,
     ) -> Result<(), CoreError> {
-        let mut transaction = self.storage.begin_write().await?;
-        let rows: Vec<(String, String)> = sqlx::query_as(
-            "SELECT kind, text FROM proj_agent_team_items \
-             WHERE run_id = ? ORDER BY sequence ASC",
-        )
-        .bind(&run.run_id)
-        .fetch_all(&mut *transaction)
-        .await?;
-        let mut joined = String::new();
-        for (kind, text) in rows {
-            if kind == "user_followup" || kind == "system_note" {
-                joined.clear();
-            } else if kind == "assistant_text" {
-                joined.push_str(&text);
-            }
+        let mut state = self.active_worker_turn_state(&worker).await?;
+        state.buffer.apply_to_turn(
+            &mut state.turn,
+            braid_protocol::domain::TurnStatus::Completed,
+            now,
+        );
+        state.turn.status = braid_protocol::domain::TurnStatus::Completed;
+        state.turn.usage = usage.clone();
+        state.turn.finished_at = Some(now);
+        let assistant_text = state
+            .turn
+            .assistant_message
+            .clone()
+            .or_else(|| {
+                state
+                    .buffer
+                    .items
+                    .iter()
+                    .filter(|item| item.kind == TurnItemKind::AssistantText)
+                    .filter_map(|item| item.text.as_deref())
+                    .collect::<String>()
+                    .trim()
+                    .to_owned()
+                    .into()
+            })
+            .filter(|text| !text.trim().is_empty());
+        state.turn.assistant_message = assistant_text.clone();
+        let verdict = crate::runtime::agent_team_verification::parse_agent_team_verdict(
+            assistant_text.as_deref().unwrap_or_default(),
+            worker.task_packet.expected_verdict.as_deref(),
+        );
+
+        let tool_files =
+            crate::runtime::orchestrator::agent_team_worker_turns::collect_tool_changed_files(
+                &state.turn.tool_calls,
+            );
+        let cwd = self.resolve_worker_working_directory(&worker).await;
+        let mut worktree_files = Vec::new();
+        if worker.isolation_mode == AgentTeamIsolationMode::IsolatedWorktree
+            && let Some(thread) = self.storage.get_thread(&worker.parent_thread_id).await?
+            && let Some(project) = self.storage.get_project(&thread.project_id).await?
+            && let Some(workspace) = self.storage.get_workspace(&worker.workspace_id).await?
+        {
+            worktree_files = self
+                .ports
+                .git
+                .agent_team_worktree_changed_files(
+                    Path::new(&project.root_path),
+                    Path::new(&workspace.worktree_path),
+                    workspace.base_branch.as_deref(),
+                )
+                .await
+                .unwrap_or_default();
         }
-        let result_summary = (!joined.trim().is_empty()).then(|| joined.trim().to_owned());
-        let verdict = parse_verdict(run.task_packet.expected_verdict.as_deref());
-        let usage_json = match &usage {
-            Some(usage) => Some(serde_json::to_string(usage)?),
-            None => None,
+        let mut tool_files = tool_files;
+        tool_files.extend(worker.changed_files.clone());
+        let changed_files =
+            crate::runtime::orchestrator::agent_team_worker_turns::merge_changed_files(
+                worktree_files,
+                tool_files,
+            );
+        let verification_results = if worker.task_packet.verify_commands.is_empty() {
+            Vec::new()
+        } else {
+            crate::runtime::agent_team_verification::run_verification_commands(
+                &worker.task_packet.verify_commands,
+                &cwd,
+            )
+            .await
         };
-        let claimed = sqlx::query(
-            "UPDATE proj_agent_team_runs SET status = 'completed', finished_at = ?, \
-             result_summary = ?, verdict = ?, error_code = NULL, error_message = NULL, \
-             usage_json = ? WHERE run_id = ? AND status NOT IN \
-             ('completed', 'failed', 'cancelled', 'interrupted')",
-        )
-        .bind(now)
-        .bind(result_summary.as_deref())
-        .bind(verdict.as_str())
-        .bind(usage_json.as_deref())
-        .bind(&run.run_id)
-        .execute(&mut *transaction)
-        .await?;
-        if claimed.rows_affected() == 0 {
+
+        let mut transaction = self.storage.begin_write().await?;
+        let Some(mut current) =
+            load_agent_team_worker_in_tx(&mut transaction, &worker.worker_id).await?
+        else {
+            return Ok(());
+        };
+        if agent_team_worker_is_terminal(current.status) {
             return Ok(());
         }
+        let persisted_turn = crate::storage::agent_team::write_agent_team_worker_turn_on(
+            &mut transaction,
+            &state.turn,
+            true,
+        )
+        .await?;
+        let summary = state
+            .turn
+            .assistant_message
+            .as_deref()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(|text| truncate_chars(text, 4000));
+        let total_usage = add_turn_usage(current.total_usage.clone(), usage.clone());
+        current.status = AgentTeamWorkerStatus::Completed;
+        current.finished_at = Some(now);
+        current.result_summary = summary;
+        current.verdict = Some(verdict);
+        current.error_code = None;
+        current.error_message = None;
+        current.usage = usage.clone();
+        current.total_usage = total_usage;
+        current.changed_files = changed_files.clone();
+        current.verification_results = verification_results;
+        save_agent_team_worker_in_tx(&mut transaction, &current).await?;
+
+        // Append aggregated legacy trace items once per completed turn instead of per token.
+        let mut item_events: Vec<ServerEvent> = Vec::new();
+        for item in &state.buffer.items {
+            let (kind, text, tool_name) = match item.kind {
+                TurnItemKind::AssistantText => (
+                    AgentTeamWorkerItemKind::AssistantText,
+                    item.text.clone().unwrap_or_default(),
+                    None,
+                ),
+                TurnItemKind::Reasoning => (
+                    AgentTeamWorkerItemKind::Reasoning,
+                    item.text.clone().unwrap_or_default(),
+                    None,
+                ),
+                TurnItemKind::ToolCall => {
+                    let tool = item.tool_call_id.as_deref().and_then(|id| {
+                        state
+                            .buffer
+                            .tool_calls
+                            .iter()
+                            .find(|tool| tool.tool_call_id == id)
+                    });
+                    let text = tool
+                        .and_then(|tool| tool.output_preview.clone())
+                        .or_else(|| tool.map(|tool| tool.name.clone()))
+                        .unwrap_or_default();
+                    (
+                        AgentTeamWorkerItemKind::ToolCall,
+                        text,
+                        tool.map(|tool| tool.name.clone()),
+                    )
+                }
+                _ => continue,
+            };
+            if text.trim().is_empty() {
+                continue;
+            }
+            let item = insert_agent_team_item_in_tx(
+                &mut transaction,
+                &worker.worker_id,
+                kind,
+                &text,
+                tool_name.as_deref(),
+                now,
+            )
+            .await?;
+            item_events.push(ServerEvent::AgentTeamWorkerItemAppended { item });
+        }
+
+        // Automatically collect newly produced documents into persisted thread artifacts.
+        let mut artifact_events: Vec<ServerEvent> = Vec::new();
+        for file in &changed_files {
+            if !is_document_path(&file.path) || file.is_new == Some(false) {
+                continue;
+            }
+            let title = document_title_for_path(&file.path);
+            let artifact = crate::storage::artifacts::upsert_thread_artifact_on(
+                &mut transaction,
+                &worker.parent_thread_id,
+                &crate::storage::ThreadArtifactUpsert {
+                    artifact_id: None,
+                    path: &file.path,
+                    title: &title,
+                    kind: document_kind_for_path(&file.path),
+                    source: braid_protocol::agent_team::ThreadArtifactSource::AgentWorker,
+                    source_worker_id: Some(&worker.worker_id),
+                    pinned: false,
+                },
+                now,
+            )
+            .await?;
+            artifact_events.push(ServerEvent::ThreadArtifactUpdated { artifact });
+        }
+
         let approvals =
-            cancel_agent_team_pending_approvals_in_tx(&mut transaction, &run.run_id, now).await?;
-        let updated = load_agent_team_run_in_tx(&mut transaction, &run.run_id)
+            cancel_agent_team_pending_approvals_in_tx(&mut transaction, &worker.worker_id, now)
+                .await?;
+        let updated = load_agent_team_worker_in_tx(&mut transaction, &worker.worker_id)
             .await?
             .ok_or(CoreError::NotFound)?;
         let planned = self
             .plan_agent_team_auto_feedback_in_tx(&mut transaction, &updated, now)
             .await?;
         let updated = if planned.marked_summarized {
-            load_agent_team_run_in_tx(&mut transaction, &run.run_id)
+            load_agent_team_worker_in_tx(&mut transaction, &worker.worker_id)
                 .await?
                 .ok_or(CoreError::NotFound)?
         } else {
             updated
         };
+        let playbook_progression = if updated.playbook_run_id.is_some() {
+            self.advance_playbook_after_worker_terminal_in_tx(&mut transaction, &updated, now)
+                .await?
+        } else {
+            Default::default()
+        };
+        let terminal_delta = state
+            .buffer
+            .status_delta(braid_protocol::domain::TurnStatus::Completed);
         let mut events: Vec<(&'static str, ServerEvent)> = vec![(
-            "agent_team_run_updated",
-            ServerEvent::AgentTeamRunUpdated {
-                run: updated.clone(),
+            "agent_team_worker_updated",
+            ServerEvent::AgentTeamWorkerUpdated {
+                worker: updated.clone(),
             },
         )];
+        events.push((
+            "agent_team_worker_turn_updated",
+            ServerEvent::AgentTeamWorkerTurnUpdated {
+                turn: persisted_turn,
+            },
+        ));
+        for event in item_events {
+            if let ServerEvent::AgentTeamWorkerItemAppended { .. } = event {
+                events.push(("agent_team_worker_item_appended", event));
+            }
+        }
+        for event in artifact_events {
+            events.push(("thread_artifact_updated", event));
+        }
         for approval in &approvals {
             events.push((
                 "approval_resolved",
@@ -3761,9 +5033,122 @@ impl Actor {
             ));
         }
         events.extend(planned.events);
-        self.finalize(transaction, &run.parent_thread_id, &events, None, now)
+        events.extend(playbook_progression.events);
+        self.broadcast_worker_transient(
+            &worker.parent_thread_id,
+            ServerEvent::AgentTeamWorkerTurnDelta {
+                delta: terminal_delta,
+            },
+        );
+        self.finalize(transaction, &worker.parent_thread_id, &events, None, now)
             .await?;
-        self.release_agent_team_approval_waiters(&run.parent_thread_id, &approvals)
+        self.remove_active_worker_turn_state(&worker.worker_id);
+        let mut outcome_actions = playbook_progression.actions;
+        if let Some(dispatch) = planned.dispatch {
+            self.dispatch_action(
+                dispatch.thread,
+                dispatch.turn,
+                dispatch.cwd,
+                None,
+                false,
+                None,
+            )
+            .await;
+        }
+        for action in outcome_actions.drain(..) {
+            self.execute(vec![action]).await;
+        }
+        self.release_agent_team_approval_waiters(&worker.parent_thread_id, &approvals)
+            .await;
+        self.schedule_agent_team_queue(&worker.parent_thread_id)
+            .await?;
+        Ok(())
+    }
+
+    async fn agent_team_turn_failed_with(
+        &self,
+        worker: AgentTeamWorkerSummary,
+        error_code: String,
+        message: String,
+        auth_required: bool,
+        now: i64,
+    ) -> Result<(), CoreError> {
+        let mut state = self.active_worker_turn_state(&worker).await?;
+        state.buffer.apply_to_turn(
+            &mut state.turn,
+            braid_protocol::domain::TurnStatus::Failed,
+            now,
+        );
+        state.turn.status = braid_protocol::domain::TurnStatus::Failed;
+        state.turn.error_code = Some(error_code.clone());
+        state.turn.error_message = Some(message.clone());
+        state.turn.auth_required = auth_required;
+        state.turn.finished_at = Some(now);
+        let mut transaction = self.storage.begin_write().await?;
+        let Some(mut current) =
+            load_agent_team_worker_in_tx(&mut transaction, &worker.worker_id).await?
+        else {
+            return Ok(());
+        };
+        if agent_team_worker_is_terminal(current.status) {
+            return Ok(());
+        }
+        let persisted_turn = crate::storage::agent_team::write_agent_team_worker_turn_on(
+            &mut transaction,
+            &state.turn,
+            true,
+        )
+        .await?;
+        current.status = AgentTeamWorkerStatus::Failed;
+        current.finished_at = Some(now);
+        current.error_code = Some(error_code);
+        current.error_message = Some(message);
+        current.usage = state.turn.usage.clone();
+        current.total_usage = add_turn_usage(current.total_usage.clone(), state.turn.usage.clone());
+        save_agent_team_worker_in_tx(&mut transaction, &current).await?;
+        let approvals =
+            cancel_agent_team_pending_approvals_in_tx(&mut transaction, &worker.worker_id, now)
+                .await?;
+        let updated = load_agent_team_worker_in_tx(&mut transaction, &worker.worker_id)
+            .await?
+            .ok_or(CoreError::NotFound)?;
+        let planned = self
+            .plan_agent_team_auto_feedback_in_tx(&mut transaction, &updated, now)
+            .await?;
+        let updated = if planned.marked_summarized {
+            load_agent_team_worker_in_tx(&mut transaction, &worker.worker_id)
+                .await?
+                .ok_or(CoreError::NotFound)?
+        } else {
+            updated
+        };
+        let mut events: Vec<(&'static str, ServerEvent)> = vec![
+            (
+                "agent_team_worker_updated",
+                ServerEvent::AgentTeamWorkerUpdated {
+                    worker: updated.clone(),
+                },
+            ),
+            (
+                "agent_team_worker_turn_updated",
+                ServerEvent::AgentTeamWorkerTurnUpdated {
+                    turn: persisted_turn,
+                },
+            ),
+        ];
+        for approval in &approvals {
+            events.push((
+                "approval_resolved",
+                ServerEvent::ApprovalResolved {
+                    approval: approval.clone(),
+                },
+            ));
+        }
+        events.extend(planned.events);
+        self.finalize(transaction, &worker.parent_thread_id, &events, None, now)
+            .await?;
+        self.remove_active_worker_turn_state(&worker.worker_id);
+        self.release_agent_team_approval_waiters(&worker.parent_thread_id, &approvals)
             .await;
         if let Some(dispatch) = planned.dispatch {
             self.dispatch_action(
@@ -3776,92 +5161,53 @@ impl Actor {
             )
             .await;
         }
-        self.schedule_agent_team_queue(&run.parent_thread_id)
+        self.schedule_agent_team_queue(&worker.parent_thread_id)
             .await?;
         Ok(())
     }
 
     async fn agent_team_turn_failed(
         &self,
-        run: AgentTeamRunSummary,
+        worker: AgentTeamWorkerSummary,
         error_code: String,
         message: String,
         now: i64,
     ) -> Result<(), CoreError> {
-        let mut transaction = self.storage.begin_write().await?;
-        let claimed = sqlx::query(
-            "UPDATE proj_agent_team_runs SET status = 'failed', finished_at = ?, error_code = ?, \
-             error_message = ? WHERE run_id = ? AND status NOT IN \
-             ('completed', 'failed', 'cancelled', 'interrupted')",
-        )
-        .bind(now)
-        .bind(&error_code)
-        .bind(&message)
-        .bind(&run.run_id)
-        .execute(&mut *transaction)
-        .await?;
-        if claimed.rows_affected() == 0 {
-            return Ok(());
+        self.agent_team_turn_failed_with(worker, error_code, message, false, now)
+            .await
+    }
+
+    async fn resolve_worker_working_directory(&self, worker: &AgentTeamWorkerSummary) -> PathBuf {
+        if let Some(source_worker_id) = worker.task_packet.workspace_from_worker_id.as_deref()
+            && let Ok(thread) = self.storage.get_thread(&worker.parent_thread_id).await
+            && let Some(thread) = thread
+            && let Ok(Some(project)) = self.storage.get_project(&thread.project_id).await
+            && let Ok(path) = self
+                .ports
+                .git
+                .agent_team_review_mount_path(Path::new(&project.root_path), source_worker_id)
+            && path.is_dir()
+        {
+            return path;
         }
-        let approvals =
-            cancel_agent_team_pending_approvals_in_tx(&mut transaction, &run.run_id, now).await?;
-        let updated = load_agent_team_run_in_tx(&mut transaction, &run.run_id)
-            .await?
-            .ok_or(CoreError::NotFound)?;
-        let planned = self
-            .plan_agent_team_auto_feedback_in_tx(&mut transaction, &updated, now)
-            .await?;
-        let updated = if planned.marked_summarized {
-            load_agent_team_run_in_tx(&mut transaction, &run.run_id)
-                .await?
-                .ok_or(CoreError::NotFound)?
-        } else {
-            updated
-        };
-        let mut events: Vec<(&'static str, ServerEvent)> = vec![(
-            "agent_team_run_updated",
-            ServerEvent::AgentTeamRunUpdated {
-                run: updated.clone(),
-            },
-        )];
-        for approval in &approvals {
-            events.push((
-                "approval_resolved",
-                ServerEvent::ApprovalResolved {
-                    approval: approval.clone(),
-                },
-            ));
-        }
-        events.extend(planned.events);
-        self.finalize(transaction, &run.parent_thread_id, &events, None, now)
-            .await?;
-        self.release_agent_team_approval_waiters(&run.parent_thread_id, &approvals)
-            .await;
-        if let Some(dispatch) = planned.dispatch {
-            self.dispatch_action(
-                dispatch.thread,
-                dispatch.turn,
-                dispatch.cwd,
-                None,
-                false,
-                None,
-            )
-            .await;
-        }
-        self.schedule_agent_team_queue(&run.parent_thread_id)
-            .await?;
-        Ok(())
+        self.storage
+            .get_workspace(&worker.workspace_id)
+            .await
+            .ok()
+            .flatten()
+            .map(|workspace| PathBuf::from(workspace.worktree_path))
+            .unwrap_or_else(|| PathBuf::from("."))
     }
 
     pub(super) async fn handle_agent_team_agent(
         &self,
-        run_id: String,
+        worker_id: String,
         event: NormalizedAgentEvent,
     ) -> Result<(), CoreError> {
-        let Some(run) = self.storage.get_agent_team_run(&run_id).await? else {
+        let Some(worker) = self.storage.get_agent_team_worker(&worker_id).await? else {
             return Ok(());
         };
-        if agent_team_run_is_terminal(run.status) {
+        if agent_team_worker_is_terminal(worker.status) {
             return Ok(());
         }
         let now = crate::now_ms();
@@ -3869,90 +5215,188 @@ impl Actor {
             NormalizedAgentEvent::TurnStarted {
                 provider_session_id,
             } => {
-                self.agent_team_turn_started(run, provider_session_id, now)
+                self.agent_team_turn_started(worker, provider_session_id, now)
                     .await
             }
-            NormalizedAgentEvent::TextDelta { text, .. } => {
-                self.append_agent_team_item_and_broadcast(
-                    &run,
-                    AgentTeamItemKind::AssistantText,
-                    text,
-                    None,
-                    now,
-                )
-                .await
+            NormalizedAgentEvent::TextDelta { text, segment_id } => {
+                let mut state = self.active_worker_turn_state(&worker).await?;
+                let delta = state
+                    .buffer
+                    .push_text_delta(&text, segment_id.as_deref(), now);
+                let snapshot = if state.buffer.snapshot_due(now) {
+                    state.buffer.mark_snapshot_broadcast(now);
+                    Some(state.buffer.hot_snapshot())
+                } else {
+                    None
+                };
+                self.store_active_worker_turn_state(state);
+                self.broadcast_worker_transient(
+                    &worker.parent_thread_id,
+                    ServerEvent::AgentTeamWorkerTurnDelta { delta },
+                );
+                if let Some(snapshot) = snapshot {
+                    self.broadcast_worker_transient(
+                        &worker.parent_thread_id,
+                        ServerEvent::AgentTeamWorkerHotSnapshot { snapshot },
+                    );
+                }
+                Ok(())
             }
-            NormalizedAgentEvent::ReasoningDelta { text, .. } => {
-                self.append_agent_team_item_and_broadcast(
-                    &run,
-                    AgentTeamItemKind::Reasoning,
-                    text,
-                    None,
-                    now,
-                )
-                .await
+            NormalizedAgentEvent::ReasoningDelta { text, segment_id } => {
+                let mut state = self.active_worker_turn_state(&worker).await?;
+                let delta = state
+                    .buffer
+                    .push_reasoning_delta(&text, segment_id.as_deref(), now);
+                let snapshot = if state.buffer.snapshot_due(now) {
+                    state.buffer.mark_snapshot_broadcast(now);
+                    Some(state.buffer.hot_snapshot())
+                } else {
+                    None
+                };
+                self.store_active_worker_turn_state(state);
+                self.broadcast_worker_transient(
+                    &worker.parent_thread_id,
+                    ServerEvent::AgentTeamWorkerTurnDelta { delta },
+                );
+                if let Some(snapshot) = snapshot {
+                    self.broadcast_worker_transient(
+                        &worker.parent_thread_id,
+                        ServerEvent::AgentTeamWorkerHotSnapshot { snapshot },
+                    );
+                }
+                Ok(())
             }
             NormalizedAgentEvent::ToolStarted {
                 tool_call_id,
                 name,
                 input,
             } => {
-                let text = match input {
-                    serde_json::Value::Null => tool_call_id,
-                    other => other.to_string(),
-                };
-                self.append_agent_team_item_and_broadcast(
-                    &run,
-                    AgentTeamItemKind::ToolCall,
-                    text,
-                    Some(name),
+                let mut state = self.active_worker_turn_state(&worker).await?;
+                let delta = state
+                    .buffer
+                    .push_tool_started(&tool_call_id, &name, &input, now);
+                self.persist_worker_turn_transition(
+                    &worker.parent_thread_id,
+                    &mut state,
+                    braid_protocol::domain::TurnStatus::Running,
                     now,
+                    Some(delta),
                 )
-                .await
+                .await?;
+                self.store_active_worker_turn_state(state);
+                Ok(())
+            }
+            NormalizedAgentEvent::ToolInput {
+                tool_call_id,
+                input,
+            } => {
+                let mut state = self.active_worker_turn_state(&worker).await?;
+                let delta = state.buffer.push_tool_input(&tool_call_id, &input, now);
+                self.persist_worker_turn_transition(
+                    &worker.parent_thread_id,
+                    &mut state,
+                    braid_protocol::domain::TurnStatus::Running,
+                    now,
+                    Some(delta),
+                )
+                .await?;
+                self.store_active_worker_turn_state(state);
+                Ok(())
+            }
+            NormalizedAgentEvent::ToolOutput {
+                tool_call_id,
+                chunk,
+            } => {
+                let mut state = self.active_worker_turn_state(&worker).await?;
+                let delta = state.buffer.push_tool_output(&tool_call_id, &chunk, now);
+                let snapshot = if state.buffer.snapshot_due(now) {
+                    state.buffer.mark_snapshot_broadcast(now);
+                    Some(state.buffer.hot_snapshot())
+                } else {
+                    None
+                };
+                self.store_active_worker_turn_state(state);
+                self.broadcast_worker_transient(
+                    &worker.parent_thread_id,
+                    ServerEvent::AgentTeamWorkerTurnDelta { delta },
+                );
+                if let Some(snapshot) = snapshot {
+                    self.broadcast_worker_transient(
+                        &worker.parent_thread_id,
+                        ServerEvent::AgentTeamWorkerHotSnapshot { snapshot },
+                    );
+                }
+                Ok(())
             }
             NormalizedAgentEvent::ToolCompleted {
                 tool_call_id,
                 status,
                 output_preview,
-                ..
+                exit_code,
+                metadata,
             } => {
-                let text = output_preview
-                    .filter(|preview| !preview.trim().is_empty())
-                    .unwrap_or_else(|| format!("{tool_call_id} ({})", status.as_str()));
-                self.append_agent_team_item_and_broadcast(
-                    &run,
-                    AgentTeamItemKind::ToolCall,
-                    text,
-                    None,
+                let mut state = self.active_worker_turn_state(&worker).await?;
+                let delta = state.buffer.push_tool_completed(
+                    &tool_call_id,
+                    status,
+                    output_preview,
+                    exit_code,
+                    metadata,
                     now,
+                );
+                self.persist_worker_turn_transition(
+                    &worker.parent_thread_id,
+                    &mut state,
+                    braid_protocol::domain::TurnStatus::Running,
+                    now,
+                    Some(delta),
                 )
-                .await
+                .await?;
+                self.store_active_worker_turn_state(state);
+                Ok(())
             }
             NormalizedAgentEvent::ApprovalRequested {
                 request_id,
                 kind,
                 request,
             } => {
-                self.agent_team_approval_requested(run, request_id, kind, request, now)
+                self.agent_team_approval_requested(worker, None, request_id, kind, request, now)
                     .await
             }
             NormalizedAgentEvent::ChildApprovalRequested {
+                subagent_id,
                 request_id,
                 kind,
                 request,
-                ..
             } => {
-                self.agent_team_approval_requested(run, request_id, kind, request, now)
-                    .await
+                self.agent_team_approval_requested(
+                    worker,
+                    Some(subagent_id),
+                    request_id,
+                    kind,
+                    request,
+                    now,
+                )
+                .await
+            }
+            NormalizedAgentEvent::AuthRequired { message } => {
+                self.agent_team_turn_failed_with(
+                    worker,
+                    "auth_required".to_owned(),
+                    message,
+                    true,
+                    now,
+                )
+                .await
             }
             NormalizedAgentEvent::TurnCompleted { usage } => {
-                self.agent_team_turn_completed(run, usage, now).await
+                self.agent_team_turn_completed(worker, usage, now).await
             }
             NormalizedAgentEvent::TurnFailed {
                 error_code,
                 message,
             } => {
-                self.agent_team_turn_failed(run, error_code, message, now)
+                self.agent_team_turn_failed(worker, error_code, message, now)
                     .await
             }
             _ => Ok(()),
@@ -3962,10 +5406,10 @@ impl Actor {
     pub(super) async fn handle_agent_team_slot_released(
         &self,
         parent_thread_id: &str,
-        run_id: &str,
+        worker_id: &str,
     ) -> Result<(), CoreError> {
-        if let Some(run) = self.storage.get_agent_team_run(run_id).await?
-            && !agent_team_run_is_terminal(run.status)
+        if let Some(run) = self.storage.get_agent_team_worker(worker_id).await?
+            && !agent_team_worker_is_terminal(run.status)
         {
             let now = crate::now_ms();
             self.agent_team_turn_failed(
@@ -3985,7 +5429,7 @@ impl Actor {
 pub(super) struct AgentTeamWorktreeMergePlan {
     pub(super) project_id: String,
     pub(super) thread: Thread,
-    pub(super) run: AgentTeamRunSummary,
+    pub(super) run: AgentTeamWorkerSummary,
     pub(super) child_workspace: Workspace,
     pub(super) parent_workspace: Workspace,
     pub(super) target_branch: String,
@@ -4015,7 +5459,7 @@ pub(super) enum AgentTeamWorktreeMergeExecution {
 pub(super) struct AgentTeamWorktreeDiscardPlan {
     pub(super) project_id: String,
     pub(super) parent_thread_id: String,
-    pub(super) run: AgentTeamRunSummary,
+    pub(super) run: AgentTeamWorkerSummary,
     pub(super) child_workspace: Workspace,
     pub(super) now: i64,
 }
@@ -4090,7 +5534,7 @@ async fn persist_merge_checkpoint_in_tx(
         .run
         .parent_turn_id
         .clone()
-        .unwrap_or_else(|| plan.run.run_id.clone());
+        .unwrap_or_else(|| plan.run.worker_id.clone());
     sqlx::query(
         "INSERT OR REPLACE INTO checkpoints \
          (checkpoint_id, thread_id, turn_id, kind, git_ref, commit_sha, skipped_files_json, \
@@ -4122,7 +5566,7 @@ pub(super) async fn load_orphaned_agent_team_worktrees(
 ) -> Result<Vec<OrphanedAgentTeamWorktree>, CoreError> {
     let rows = sqlx::query(
         "SELECT DISTINCT w.workspace_id, w.project_id, w.worktree_path \
-         FROM proj_agent_team_runs r \
+         FROM proj_agent_team_workers r \
          JOIN proj_workspaces w ON w.workspace_id = r.workspace_id \
          WHERE r.parent_thread_id = ? AND w.kind = 'worktree' AND w.status = 'active'",
     )
@@ -4157,6 +5601,126 @@ pub(super) async fn mark_agent_team_workspace_cleaned(
     .await?;
     transaction.commit().await?;
     Ok(())
+}
+
+fn turn_status_is_terminal(status: TurnStatus) -> bool {
+    matches!(
+        status,
+        TurnStatus::Completed
+            | TurnStatus::Failed
+            | TurnStatus::Cancelled
+            | TurnStatus::Interrupted
+    )
+}
+
+fn updated_status_to_turn_status(status: AgentTeamWorkerStatus) -> TurnStatus {
+    match status {
+        AgentTeamWorkerStatus::Queued => TurnStatus::Queued,
+        AgentTeamWorkerStatus::Preparing => TurnStatus::Preparing,
+        AgentTeamWorkerStatus::Running => TurnStatus::Running,
+        AgentTeamWorkerStatus::WaitingApproval => TurnStatus::WaitingApproval,
+        AgentTeamWorkerStatus::Completed => TurnStatus::Completed,
+        AgentTeamWorkerStatus::Failed => TurnStatus::Failed,
+        AgentTeamWorkerStatus::Cancelled => TurnStatus::Cancelled,
+        AgentTeamWorkerStatus::Interrupted => TurnStatus::Interrupted,
+        AgentTeamWorkerStatus::Unknown => TurnStatus::Unknown,
+    }
+}
+
+fn add_turn_usage(
+    previous: Option<braid_protocol::domain::TurnUsage>,
+    current: Option<braid_protocol::domain::TurnUsage>,
+) -> Option<braid_protocol::domain::TurnUsage> {
+    match (previous, current) {
+        (None, None) => None,
+        (Some(previous), None) => Some(previous),
+        (None, Some(current)) => Some(current),
+        (Some(previous), Some(current)) => Some(braid_protocol::domain::TurnUsage {
+            input_tokens: previous.input_tokens.saturating_add(current.input_tokens),
+            output_tokens: previous.output_tokens.saturating_add(current.output_tokens),
+            total_tokens: previous.total_tokens.saturating_add(current.total_tokens),
+            cost_usd: match (previous.cost_usd, current.cost_usd) {
+                (Some(left), Some(right)) => Some(left + right),
+                _ => None,
+            },
+            generation_ms: match (previous.generation_ms, current.generation_ms) {
+                (Some(left), Some(right)) => Some(left.saturating_add(right)),
+                (None, Some(right)) => Some(right),
+                (Some(left), None) => Some(left),
+                (None, None) => None,
+            },
+        }),
+    }
+}
+
+fn format_review_workspace_context(worker_id: &str, mount_path: &Path, diff_stat: &str) -> String {
+    let mut context = format!(
+        "[Review Workspace]\nRead-only worktree mount for worker `{worker_id}`: {}",
+        mount_path.display()
+    );
+    if !diff_stat.trim().is_empty() {
+        context.push_str("\nBaseline diff --stat:\n");
+        context.push_str(diff_stat.trim_end());
+    }
+    context
+}
+
+fn is_document_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    [
+        ".md",
+        ".mdx",
+        ".markdown",
+        ".txt",
+        ".text",
+        ".rst",
+        ".adoc",
+        ".html",
+        ".htm",
+        ".xhtml",
+        ".pdf",
+        ".doc",
+        ".docx",
+        ".xls",
+        ".xlsx",
+        ".ppt",
+        ".pptx",
+        ".csv",
+        ".tsv",
+        ".rtf",
+        ".odt",
+        ".ods",
+        ".odp",
+        ".epub",
+        ".pages",
+        ".numbers",
+        ".key",
+        ".tex",
+    ]
+    .iter()
+    .any(|extension| lower.ends_with(extension))
+}
+
+fn document_title_for_path(path: &str) -> String {
+    Path::new(path)
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .map(|stem| stem.trim().replace(['_', '-'], " "))
+        .filter(|title| !title.is_empty())
+        .unwrap_or_else(|| path.to_owned())
+}
+
+fn document_kind_for_path(path: &str) -> braid_protocol::agent_team::ThreadArtifactKind {
+    let lower = path.to_ascii_lowercase();
+    if lower.contains("spec") {
+        braid_protocol::agent_team::ThreadArtifactKind::Spec
+    } else if lower.contains("plan") {
+        braid_protocol::agent_team::ThreadArtifactKind::Plan
+    } else if lower.contains("report") || lower.contains("summary") || lower.contains("result") {
+        braid_protocol::agent_team::ThreadArtifactKind::Report
+    } else {
+        braid_protocol::agent_team::ThreadArtifactKind::Doc
+    }
 }
 
 fn provider_equals(left: &str, right: &str) -> bool {

@@ -466,9 +466,9 @@ fn error_body_round_trips_code_and_message() {
 }
 
 #[test]
-fn protocol_constants_match_v3_contract() {
-    assert_eq!(PROTOCOL_VERSION, 4);
-    assert_eq!(MIN_COMPATIBLE_PROTOCOL, 4);
+fn protocol_constants_match_v5_contract() {
+    assert_eq!(PROTOCOL_VERSION, 5);
+    assert_eq!(MIN_COMPATIBLE_PROTOCOL, 5);
     assert_eq!(WS_SUBPROTOCOL, "braid.v1");
 }
 
@@ -3769,4 +3769,249 @@ fn archived_session_cleanup_types_round_trip() {
     assert_eq!(value["deleted_threads"], json!(1));
     assert!(value.get("future_field").is_none());
     assert!(value["items"][0].get("future_field").is_none());
+}
+
+#[test]
+fn directed_wake_source_round_trips_on_turn() {
+    let turn: Turn = serde_json::from_value(json!({
+        "turn_id": "turn-wake",
+        "thread_id": "thread-1",
+        "status": "completed",
+        "origin": "directed_wake",
+        "wake_source": "agent_team_feedback"
+    }))
+    .unwrap();
+    assert_eq!(
+        turn.wake_source,
+        Some(braid_protocol::domain::DirectedWakeSource::AgentTeamFeedback)
+    );
+    let value = serde_json::to_value(&turn).unwrap();
+    assert_eq!(value["wake_source"], json!("agent_team_feedback"));
+
+    let background: Turn = serde_json::from_value(json!({
+        "turn_id": "turn-bg",
+        "thread_id": "thread-1",
+        "status": "completed",
+        "origin": "directed_wake",
+        "wake_source": "background_task"
+    }))
+    .unwrap();
+    assert_eq!(
+        background.wake_source,
+        Some(braid_protocol::domain::DirectedWakeSource::BackgroundTask)
+    );
+}
+
+#[test]
+fn agent_team_worker_turn_hot_snapshot_and_delta_round_trip() {
+    let turn: braid_protocol::AgentTeamWorkerTurn = serde_json::from_value(json!({
+        "turn_id": "wt-1",
+        "worker_id": "worker-1",
+        "ordinal": 1,
+        "status": "running",
+        "user_message": { "text": "implement cursor export" },
+        "items": [{
+            "item_id": "item-1",
+            "ordinal": 1,
+            "kind": "tool_call",
+            "segment_id": "seg-1",
+            "tool_call_id": "call-1",
+            "created_at": 10
+        }],
+        "tool_calls": [{
+            "tool_call_id": "call-1",
+            "name": "edit",
+            "status": "completed",
+            "output_preview": "ok",
+            "blob_sha256": null,
+            "exit_code": 0,
+            "metadata": {
+                "files": [{
+                    "path": "src/a.rs",
+                    "additions": 3,
+                    "deletions": 1,
+                    "diff": "+3 -1",
+                    "failed": false
+                }]
+            }
+        }],
+        "usage": { "input_tokens": 10, "output_tokens": 20, "total_tokens": 30, "cost_usd": 0.01 }
+    }))
+    .unwrap();
+    assert_eq!(turn.worker_id, "worker-1");
+    assert_eq!(turn.items[0].segment_id.as_deref(), Some("seg-1"));
+    assert_eq!(
+        turn.tool_calls[0].metadata.as_ref().unwrap().files[0].path,
+        "src/a.rs"
+    );
+    assert_eq!(turn.usage.unwrap().total_tokens, 30);
+
+    let snapshot: braid_protocol::AgentTeamWorkerHotSnapshot = serde_json::from_value(json!({
+        "worker_id": "worker-1",
+        "turn_id": "wt-1",
+        "delta_seq": 7,
+        "base_seq": 3,
+        "text": "hello",
+        "reasoning": "thinking",
+        "active_tools": [],
+        "approx_bytes": 42,
+        "overflow_truncated": false
+    }))
+    .unwrap();
+    assert_eq!(snapshot.delta_seq, 7);
+    assert_eq!(snapshot.text, "hello");
+
+    let delta: braid_protocol::AgentTeamWorkerTurnDelta = serde_json::from_value(json!({
+        "worker_id": "worker-1",
+        "turn_id": "wt-1",
+        "delta_seq": 8,
+        "kind": "text",
+        "segment_id": "seg-2",
+        "text_delta": " world",
+        "done": false
+    }))
+    .unwrap();
+    assert_eq!(delta.kind, braid_protocol::AgentTeamWorkerDeltaKind::Text);
+    assert_eq!(delta.segment_id.as_deref(), Some("seg-2"));
+
+    let event = ServerEvent::AgentTeamWorkerTurnDelta {
+        delta: delta.clone(),
+    };
+    let value = serde_json::to_value(&event).unwrap();
+    assert_eq!(value["type"], json!("agent_team_worker_turn_delta"));
+    let back: ServerEvent = serde_json::from_value(value).unwrap();
+    assert_eq!(back, ServerEvent::AgentTeamWorkerTurnDelta { delta });
+
+    let hot_event = ServerEvent::AgentTeamWorkerHotSnapshot { snapshot };
+    let value = serde_json::to_value(&hot_event).unwrap();
+    assert_eq!(value["type"], json!("agent_team_worker_hot_snapshot"));
+    let back: ServerEvent = serde_json::from_value(value).unwrap();
+    assert_eq!(back, hot_event);
+}
+
+#[test]
+fn thread_artifact_round_trips_as_generic_thread_domain_type() {
+    let artifact: braid_protocol::ThreadArtifact = serde_json::from_value(json!({
+        "artifact_id": "artifact-1",
+        "thread_id": "thread-1",
+        "path": ".ai-workflow/plans/x/plan.md",
+        "title": "order-export-plan.md",
+        "kind": "plan",
+        "source": "main_session",
+        "pinned": true,
+        "created_at": 1,
+        "updated_at": 2
+    }))
+    .unwrap();
+    assert_eq!(artifact.kind, braid_protocol::ThreadArtifactKind::Plan);
+    assert_eq!(
+        artifact.source,
+        braid_protocol::ThreadArtifactSource::MainSession
+    );
+    assert!(artifact.pinned);
+    let value = serde_json::to_value(&artifact).unwrap();
+    assert_eq!(value["kind"], json!("plan"));
+    assert_eq!(value["source"], json!("main_session"));
+
+    let response: braid_protocol::http::ThreadArtifactsResponse =
+        serde_json::from_value(json!({ "artifacts": [value] })).unwrap();
+    assert_eq!(response.artifacts.len(), 1);
+}
+
+#[test]
+fn agent_team_playbook_run_and_events_round_trip() {
+    let definition: braid_protocol::AgentTeamPlaybookDefinition = serde_json::from_value(json!({
+        "playbook_id": "feature-flow",
+        "display_name": "Feature Flow",
+        "description": "Scout, confirm plan, implement, review, merge.",
+        "builtin": true,
+        "stages": [
+            { "stage_id": "scout", "title": "Scout", "gate": "automatic", "agent_id": "scout" },
+            { "stage_id": "plan", "title": "Confirm Plan", "gate": "human_confirm" }
+        ]
+    }))
+    .unwrap();
+    assert_eq!(definition.stages.len(), 2);
+    assert_eq!(
+        definition.stages[0].gate,
+        braid_protocol::AgentTeamPlaybookGateKind::Automatic
+    );
+
+    let run: braid_protocol::AgentTeamPlaybookRun = serde_json::from_value(json!({
+        "playbook_run_id": "prun-1",
+        "thread_id": "thread-1",
+        "playbook_id": "feature-flow",
+        "status": "waiting_gate",
+        "current_stage_index": 1,
+        "stages": [
+            { "stage_id": "scout", "status": "completed" },
+            { "stage_id": "plan", "status": "waiting_gate" }
+        ],
+        "review_round": 0,
+        "review_rounds_limit": 2,
+        "started_at": 10,
+        "updated_at": 20
+    }))
+    .unwrap();
+    assert_eq!(
+        run.status,
+        braid_protocol::AgentTeamPlaybookRunStatus::WaitingGate
+    );
+    let event = ServerEvent::AgentTeamPlaybookRunUpdated { run };
+    let value = serde_json::to_value(&event).unwrap();
+    assert_eq!(value["type"], json!("agent_team_playbook_run_updated"));
+    let back: ServerEvent = serde_json::from_value(value).unwrap();
+    assert_eq!(back, event);
+}
+
+#[test]
+fn usage_summary_splits_sources_and_by_agent() {
+    let summary: UsageSummary = serde_json::from_value(json!({
+        "days": 30,
+        "totals": { "input_tokens": 100, "output_tokens": 50, "total_tokens": 150, "cost_usd": 1.5 },
+        "sources": [
+            { "source": "main_session", "usage": { "total_tokens": 50 }, "cost": { "reported_usd": 0.5, "reported_turns": 1, "missing_turns": 0 } },
+            { "source": "agent_team", "usage": { "total_tokens": 100 }, "cost": { "reported_usd": 1.0, "reported_turns": 2, "missing_turns": 0 } }
+        ],
+        "by_agent": [
+            { "key": "main_session", "usage": { "total_tokens": 50 }, "cost": { "reported_usd": 0.5 } },
+            { "key": "implementer", "usage": { "total_tokens": 100 }, "cost": { "reported_usd": 1.0 } }
+        ]
+    }))
+    .unwrap();
+    assert_eq!(summary.sources.len(), 2);
+    assert_eq!(
+        summary.sources[0].source,
+        braid_protocol::http::UsageSource::MainSession
+    );
+    assert_eq!(summary.by_agent[1].key, "implementer");
+}
+
+#[test]
+fn legacy_role_commands_are_unknown_in_protocol_v5() {
+    let old_role: Command = serde_json::from_value(json!({
+        "method": "agent_team_role_list",
+        "params": {}
+    }))
+    .unwrap();
+    assert_eq!(old_role, Command::Unknown);
+    let old_run: Command = serde_json::from_value(json!({
+        "method": "agent_team_run_spawn",
+        "params": {}
+    }))
+    .unwrap();
+    assert_eq!(old_run, Command::Unknown);
+
+    let list: Command = serde_json::from_value(json!({
+        "method": "agent_team_agent_list",
+        "params": {}
+    }))
+    .unwrap();
+    assert!(matches!(list, Command::AgentTeamAgentList(_)));
+    let spawn: Command = serde_json::from_value(json!({
+        "method": "agent_team_worker_spawn",
+        "params": { "thread_id": "thread-1", "targets": [] }
+    }))
+    .unwrap();
+    assert!(matches!(spawn, Command::AgentTeamWorkerSpawn(_)));
 }

@@ -1,26 +1,40 @@
 import type {
   ActionApprovalOutcome,
   ActionApprovalRespondResult,
+  AgentTeamAgentDeleteParams,
+  AgentTeamAgentDeleteResult,
+  AgentTeamAgentListParams,
+  AgentTeamAgentListResult,
+  AgentTeamAgentPreviewPromptParams,
+  AgentTeamAgentPreviewPromptResult,
+  AgentTeamAgentResetParams,
+  AgentTeamAgentResetResult,
+  AgentTeamAgentUpsertParams,
+  AgentTeamAgentUpsertResult,
+  AgentTeamPlaybookListParams,
+  AgentTeamPlaybookListResult,
+  AgentTeamPlaybookRunAdvanceParams,
+  AgentTeamPlaybookRunAdvanceResult,
+  AgentTeamPlaybookRunCancelParams,
+  AgentTeamPlaybookRunCancelResult,
+  AgentTeamPlaybookRunListParams,
+  AgentTeamPlaybookRunListResult,
+  AgentTeamPlaybookRunStartParams,
+  AgentTeamPlaybookRunStartResult,
   AgentTeamPolicy,
-  AgentTeamRoleDeleteParams,
-  AgentTeamRoleListParams,
-  AgentTeamRoleListResult,
-  AgentTeamRolePreviewPromptParams,
-  AgentTeamRolePreviewPromptResult,
-  AgentTeamRoleResetParams,
-  AgentTeamRoleResetResult,
-  AgentTeamRoleUpsertParams,
-  AgentTeamRoleUpsertResult,
-  AgentTeamRunCancelParams,
-  AgentTeamRunFollowupParams,
-  AgentTeamRunHandoffParams,
-  AgentTeamRunHistoryParams,
-  AgentTeamRunHistoryResult,
-  AgentTeamRunRetryParams,
-  AgentTeamRunSpawnParams,
-  AgentTeamRunSpawnResult,
-  AgentTeamRunSteerParams,
-  AgentTeamRunSummary,
+  AgentTeamPolicyUpdateParams,
+  AgentTeamWorkerCancelParams,
+  AgentTeamWorkerFollowupParams,
+  AgentTeamWorkerHandoffParams,
+  AgentTeamWorkerHistoryParams,
+  AgentTeamWorkerHistoryResult,
+  AgentTeamWorkerRetryParams,
+  AgentTeamWorkerSpawnParams,
+  AgentTeamWorkerSpawnResult,
+  AgentTeamWorkerSteerParams,
+  AgentTeamWorkerSummary,
+  AgentTeamWorkerTurnsParams,
+  AgentTeamWorkerTurnsResult,
   AgentTeamWorktreeDiscardParams,
   AgentTeamWorktreeMergeParams,
   AgentTeamWorktreeMergeResult,
@@ -41,6 +55,14 @@ import type {
   ServerEvent,
   SubagentHistoryResult,
   Thread,
+  ThreadArtifactDeleteParams,
+  ThreadArtifactDeleteResult,
+  ThreadArtifactListParams,
+  ThreadArtifactListResult,
+  ThreadArtifactSetPinnedParams,
+  ThreadArtifactSetPinnedResult,
+  ThreadArtifactUpsertParams,
+  ThreadArtifactUpsertResult,
   ThreadSubscribeParams,
   ThreadSubscribeResult,
   Turn,
@@ -63,9 +85,9 @@ export type RpcConnectionStatus =
   | "closed";
 
 /** Protocol version this client speaks. */
-const PROTOCOL_VERSION = 4;
+const PROTOCOL_VERSION = 5;
 /** Oldest host protocol this client can still interoperate with. */
-const MIN_COMPATIBLE_PROTOCOL = 4;
+const MIN_COMPATIBLE_PROTOCOL = 5;
 const CLIENT_NAME = "braid-client-runtime";
 const SUBPROTOCOL = "braid.v1";
 const SOCKET_OPEN = 1;
@@ -398,54 +420,54 @@ export class RpcClient {
     });
   }
 
-  /** Lists the global Agent Team role profiles. */
-  agentTeamRoleList(
-    _params: AgentTeamRoleListParams = {},
-  ): Promise<AgentTeamRoleListResult> {
-    return this.request("agent_team_role_list", {});
+  /** Lists the effective global Agent Team agent profiles. */
+  agentTeamAgentList(
+    _params: AgentTeamAgentListParams = {},
+  ): Promise<AgentTeamAgentListResult> {
+    return this.request("agent_team_agent_list", {});
   }
 
-  /** Creates or updates one Agent Team role profile override. */
-  agentTeamRoleUpsert(
-    params: AgentTeamRoleUpsertParams,
-  ): Promise<AgentTeamRoleUpsertResult> {
-    return this.request("agent_team_role_upsert", { input: params.input });
+  /** Creates or updates one Agent Team agent profile override. */
+  agentTeamAgentUpsert(
+    params: AgentTeamAgentUpsertParams,
+  ): Promise<AgentTeamAgentUpsertResult> {
+    return this.request("agent_team_agent_upsert", { input: params.input });
   }
 
-  /** Resets global Agent Team role overrides. */
-  agentTeamRoleReset(
-    params: AgentTeamRoleResetParams,
-  ): Promise<AgentTeamRoleResetResult> {
-    return this.request("agent_team_role_reset", {
-      role_id: params.role_id ?? null,
+  /** Resets global Agent Team agent overrides. */
+  agentTeamAgentReset(
+    params: AgentTeamAgentResetParams,
+  ): Promise<AgentTeamAgentResetResult> {
+    return this.request("agent_team_agent_reset", {
+      agent_id: params.agent_id ?? null,
     });
   }
 
-  /** Deletes one custom Agent Team role profile. */
-  agentTeamRoleDelete(
-    params: AgentTeamRoleDeleteParams,
-  ): Promise<{ role_id: string; deleted: boolean; deleted_count: number }> {
-    return this.request("agent_team_role_delete", {
-      role_id: params.role_id,
+  /** Deletes one custom Agent Team agent profile. */
+  agentTeamAgentDelete(
+    params: AgentTeamAgentDeleteParams,
+  ): Promise<AgentTeamAgentDeleteResult> {
+    return this.request("agent_team_agent_delete", {
+      agent_id: params.agent_id,
     });
   }
 
-  /** Previews the composed prompt and host guardrails of one role. */
-  agentTeamRolePreviewPrompt(
-    params: AgentTeamRolePreviewPromptParams,
-  ): Promise<AgentTeamRolePreviewPromptResult> {
-    return this.request("agent_team_role_preview_prompt", {
-      role_id: params.role_id,
+  /** Previews the composed prompt and host guardrails of one agent. */
+  agentTeamAgentPreviewPrompt(
+    params: AgentTeamAgentPreviewPromptParams,
+  ): Promise<AgentTeamAgentPreviewPromptResult> {
+    return this.request("agent_team_agent_preview_prompt", {
+      agent_id: params.agent_id,
       system_prompt_override: params.system_prompt_override ?? null,
       permission_policy_override: params.permission_policy_override ?? null,
     });
   }
 
-  /** Spawns one or more Agent Team child runs attached to a thread. */
-  agentTeamRunSpawn(
-    params: AgentTeamRunSpawnParams,
-  ): Promise<AgentTeamRunSpawnResult> {
-    return this.request("agent_team_run_spawn", {
+  /** Spawns one or more Agent Workers attached to a thread. */
+  agentTeamWorkerSpawn(
+    params: AgentTeamWorkerSpawnParams,
+  ): Promise<AgentTeamWorkerSpawnResult> {
+    return this.request("agent_team_worker_spawn", {
       thread_id: params.thread_id,
       parent_turn_id: params.parent_turn_id ?? null,
       trigger_source: params.trigger_source,
@@ -454,106 +476,204 @@ export class RpcClient {
     });
   }
 
-  /** Reads one page of trace items for an Agent Team child run. */
-  agentTeamRunHistory(
-    params: AgentTeamRunHistoryParams,
-  ): Promise<AgentTeamRunHistoryResult> {
-    return this.request("agent_team_run_history", {
+  /** Reads one page of legacy trace items for an Agent Worker. */
+  agentTeamWorkerHistory(
+    params: AgentTeamWorkerHistoryParams,
+  ): Promise<AgentTeamWorkerHistoryResult> {
+    return this.request("agent_team_worker_history", {
       thread_id: params.thread_id,
-      run_id: params.run_id,
+      worker_id: params.worker_id,
       after_sequence: params.after_sequence,
       limit: params.limit ?? null,
     });
   }
 
-  /** Sends a steering instruction to an active Agent Team child run. */
-  agentTeamRunSteer(
-    params: AgentTeamRunSteerParams,
-  ): Promise<AgentTeamRunSummary> {
-    return this.request("agent_team_run_steer", {
+  /** Reads the structured turns and hot snapshot of one Agent Worker. */
+  agentTeamWorkerTurns(
+    params: AgentTeamWorkerTurnsParams,
+  ): Promise<AgentTeamWorkerTurnsResult> {
+    return this.request("agent_team_worker_turns", {
       thread_id: params.thread_id,
-      run_id: params.run_id,
+      worker_id: params.worker_id,
+    });
+  }
+
+  /** Sends a steering instruction to an active Agent Worker. */
+  agentTeamWorkerSteer(
+    params: AgentTeamWorkerSteerParams,
+  ): Promise<AgentTeamWorkerSummary> {
+    return this.request("agent_team_worker_steer", {
+      thread_id: params.thread_id,
+      worker_id: params.worker_id,
       text: params.text,
     });
   }
 
-  /** Sends a follow-up prompt to a finished Agent Team child run. */
-  agentTeamRunFollowup(
-    params: AgentTeamRunFollowupParams,
-  ): Promise<AgentTeamRunSummary> {
-    return this.request("agent_team_run_followup", {
+  /** Sends a follow-up prompt to a finished Agent Worker. */
+  agentTeamWorkerFollowup(
+    params: AgentTeamWorkerFollowupParams,
+  ): Promise<AgentTeamWorkerSummary> {
+    return this.request("agent_team_worker_followup", {
       thread_id: params.thread_id,
-      run_id: params.run_id,
+      worker_id: params.worker_id,
       text: params.text,
     });
   }
 
-  /** Cancels an active or queued Agent Team child run. */
-  agentTeamRunCancel(
-    params: AgentTeamRunCancelParams,
-  ): Promise<AgentTeamRunSummary> {
-    return this.request("agent_team_run_cancel", {
+  /** Cancels an active or queued Agent Worker. */
+  agentTeamWorkerCancel(
+    params: AgentTeamWorkerCancelParams,
+  ): Promise<AgentTeamWorkerSummary> {
+    return this.request("agent_team_worker_cancel", {
       thread_id: params.thread_id,
-      run_id: params.run_id,
+      worker_id: params.worker_id,
     });
   }
 
-  /** Retries a finished Agent Team child run with optional overrides. */
-  agentTeamRunRetry(
-    params: AgentTeamRunRetryParams,
-  ): Promise<AgentTeamRunSummary> {
-    return this.request("agent_team_run_retry", {
+  /** Retries a finished Agent Worker with optional overrides. */
+  agentTeamWorkerRetry(
+    params: AgentTeamWorkerRetryParams,
+  ): Promise<AgentTeamWorkerSummary> {
+    return this.request("agent_team_worker_retry", {
       thread_id: params.thread_id,
-      run_id: params.run_id,
+      worker_id: params.worker_id,
       provider: params.provider ?? null,
       model: params.model ?? null,
       reasoning_effort: params.reasoning_effort ?? null,
     });
   }
 
-  /** Hands an Agent Team child run's result back to the lead thread. */
-  agentTeamRunHandoff(
-    params: AgentTeamRunHandoffParams,
-  ): Promise<AgentTeamRunSummary> {
-    return this.request("agent_team_run_handoff", {
+  /** Hands an Agent Worker's result back to the Main Session. */
+  agentTeamWorkerHandoff(
+    params: AgentTeamWorkerHandoffParams,
+  ): Promise<AgentTeamWorkerSummary> {
+    return this.request("agent_team_worker_handoff", {
       thread_id: params.thread_id,
-      run_id: params.run_id,
+      worker_id: params.worker_id,
       note: params.note ?? null,
     });
   }
 
-  /** Merges an isolated Agent Team child run worktree back into the workspace. */
+  /** Merges an isolated Agent Worker worktree back into the workspace. */
   agentTeamWorktreeMerge(
     params: AgentTeamWorktreeMergeParams,
   ): Promise<AgentTeamWorktreeMergeResult> {
     return this.request("agent_team_worktree_merge", {
       thread_id: params.thread_id,
-      run_id: params.run_id,
+      worker_id: params.worker_id,
     });
   }
 
-  /** Discards an isolated Agent Team child run worktree. */
+  /** Discards an isolated Agent Worker worktree. */
   agentTeamWorktreeDiscard(
     params: AgentTeamWorktreeDiscardParams,
-  ): Promise<AgentTeamRunSummary> {
+  ): Promise<AgentTeamWorkerSummary> {
     return this.request("agent_team_worktree_discard", {
       thread_id: params.thread_id,
-      run_id: params.run_id,
+      worker_id: params.worker_id,
     });
   }
 
-  /** Updates the global agent-team scheduling and review policy. */
-  agentTeamPolicyUpdate(params: {
-    max_concurrency?: number | null;
-    auto_merge_if_clean?: boolean | null;
-    review_rounds_limit?: number | null;
-    auto_feedback_to_lead?: boolean | null;
-  }): Promise<{ policy: AgentTeamPolicy }> {
+  /** Updates the global Agent Team scheduling and review policy. */
+  agentTeamPolicyUpdate(
+    params: AgentTeamPolicyUpdateParams,
+  ): Promise<{ policy: AgentTeamPolicy }> {
     return this.request("agent_team_policy_update", {
       max_concurrency: params.max_concurrency ?? null,
       auto_merge_if_clean: params.auto_merge_if_clean ?? null,
       review_rounds_limit: params.review_rounds_limit ?? null,
       auto_feedback_to_lead: params.auto_feedback_to_lead ?? null,
+    });
+  }
+
+  /** Lists the built-in and custom Agent Team playbooks. */
+  agentTeamPlaybookList(
+    _params: AgentTeamPlaybookListParams = {},
+  ): Promise<AgentTeamPlaybookListResult> {
+    return this.request("agent_team_playbook_list", {});
+  }
+
+  /** Lists the playbook runs attached to one thread. */
+  agentTeamPlaybookRunList(
+    params: AgentTeamPlaybookRunListParams,
+  ): Promise<AgentTeamPlaybookRunListResult> {
+    return this.request("agent_team_playbook_run_list", {
+      thread_id: params.thread_id,
+    });
+  }
+
+  /** Starts one Agent Team playbook run on a thread. */
+  agentTeamPlaybookRunStart(
+    params: AgentTeamPlaybookRunStartParams,
+  ): Promise<AgentTeamPlaybookRunStartResult> {
+    return this.request("agent_team_playbook_run_start", {
+      thread_id: params.thread_id,
+      playbook_id: params.playbook_id,
+      parent_turn_id: params.parent_turn_id ?? null,
+      goal: params.goal ?? null,
+    });
+  }
+
+  /** Advances one playbook stage or confirms its current human gate. */
+  agentTeamPlaybookRunAdvance(
+    params: AgentTeamPlaybookRunAdvanceParams,
+  ): Promise<AgentTeamPlaybookRunAdvanceResult> {
+    return this.request("agent_team_playbook_run_advance", {
+      thread_id: params.thread_id,
+      playbook_run_id: params.playbook_run_id,
+      note: params.note ?? null,
+    });
+  }
+
+  /** Cancels one Agent Team playbook run. */
+  agentTeamPlaybookRunCancel(
+    params: AgentTeamPlaybookRunCancelParams,
+  ): Promise<AgentTeamPlaybookRunCancelResult> {
+    return this.request("agent_team_playbook_run_cancel", {
+      thread_id: params.thread_id,
+      playbook_run_id: params.playbook_run_id,
+    });
+  }
+
+  /** Lists the persisted artifacts of one generic thread. */
+  threadArtifactList(threadId: string): Promise<ThreadArtifactListResult> {
+    return this.request("thread_artifact_list", { thread_id: threadId });
+  }
+
+  /** Creates or updates one persisted artifact of a generic thread. */
+  threadArtifactUpsert(
+    params: ThreadArtifactUpsertParams,
+  ): Promise<ThreadArtifactUpsertResult> {
+    return this.request("thread_artifact_upsert", {
+      thread_id: params.thread_id,
+      artifact_id: params.artifact_id ?? null,
+      path: params.path,
+      title: params.title,
+      kind: params.kind,
+      source: params.source,
+      source_worker_id: params.source_worker_id ?? null,
+      pinned: params.pinned,
+    });
+  }
+
+  /** Changes the pinned flag of one persisted thread artifact. */
+  threadArtifactSetPinned(
+    params: ThreadArtifactSetPinnedParams,
+  ): Promise<ThreadArtifactSetPinnedResult> {
+    return this.request("thread_artifact_set_pinned", {
+      thread_id: params.thread_id,
+      artifact_id: params.artifact_id,
+      pinned: params.pinned,
+    });
+  }
+
+  /** Deletes one persisted thread artifact. */
+  threadArtifactDelete(
+    params: ThreadArtifactDeleteParams,
+  ): Promise<ThreadArtifactDeleteResult> {
+    return this.request("thread_artifact_delete", {
+      thread_id: params.thread_id,
+      artifact_id: params.artifact_id,
     });
   }
 

@@ -1,4 +1,8 @@
-import type { PermissionMode } from "@braid/protocol-ts";
+import type {
+  AgentTeamIsolationMode,
+  AgentTeamPermissionPolicy,
+  PermissionMode,
+} from "@braid/protocol-ts";
 import {
   Lock,
   type LucideIcon,
@@ -123,4 +127,71 @@ export function permissionModeDisabledReason(
   return t
     ? t("This agent does not offer {mode}.", { mode: t(label) })
     : `This agent does not offer ${label}.`;
+}
+
+/**
+ * Agent ids that can only observe the workspace, regardless of the composer
+ * permission mode.
+ */
+const READ_ONLY_AGENT_IDS: ReadonlySet<string> = new Set(["scout", "reviewer"]);
+
+/** Whether one Agent Team agent id is hard-wired to read-only work. */
+export function agentTeamAgentIsReadOnly(
+  agentId: string | null | undefined,
+): boolean {
+  return agentId !== null && agentId !== undefined
+    ? READ_ONLY_AGENT_IDS.has(agentId.trim().toLowerCase())
+    : false;
+}
+
+/**
+ * Maps the composer permission mode and target agent to the Agent Team worker
+ * permission policy. Scout and reviewer stay read-only; implementer under
+ * Supervised (and Auto-Accept Edits) writes inside an isolated worktree.
+ */
+export function agentTeamPermissionPolicyForMode(
+  mode: PermissionMode,
+  agentId?: string | null,
+): AgentTeamPermissionPolicy {
+  if (agentTeamAgentIsReadOnly(agentId)) {
+    return "read_only";
+  }
+  const normalizedAgent = agentId?.trim().toLowerCase() ?? "";
+  switch (mode) {
+    case "full_access":
+      return "full_access";
+    case "auto":
+      return "auto_write";
+    case "auto_accept_edits":
+      return "isolated_write";
+    case "supervised":
+      return normalizedAgent === "implementer" ? "isolated_write" : "read_only";
+    default:
+      return "read_only";
+  }
+}
+
+/**
+ * Derives the workspace isolation mode for one permission policy. A mounted
+ * upstream worktree is always read-only, and any isolated write runs in its own
+ * worktree.
+ */
+export function agentTeamIsolationModeForPolicy(
+  policy: AgentTeamPermissionPolicy,
+  options?: { workspaceFromWorkerId?: string | null },
+): AgentTeamIsolationMode {
+  if (options?.workspaceFromWorkerId) {
+    return "shared_read";
+  }
+  switch (policy) {
+    case "isolated_write":
+      return "isolated_worktree";
+    case "auto_write":
+    case "full_access":
+      return "shared_write";
+    case "read_only":
+      return "shared_read";
+    default:
+      return "shared_read";
+  }
 }

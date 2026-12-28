@@ -783,6 +783,7 @@ pub(super) fn build_turn(
         user_message,
         origin: Some(braid_protocol::domain::TurnOrigin::User),
         wake_of_turn_id: None,
+        wake_source: None,
         usage: None,
         error_code: None,
         error_message: None,

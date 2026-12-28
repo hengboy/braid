@@ -1402,7 +1402,7 @@ impl HookRegistry {
                 ));
             }
             ServerEvent::AgentTeamGuardrailBlocked {
-                run_id,
+                worker_id,
                 reason,
                 detail,
             } => {
@@ -1412,7 +1412,7 @@ impl HookRegistry {
                     None,
                     None,
                     json!({
-                        "run_id": run_id,
+                        "worker_id": worker_id,
                         "reason": reason,
                         "detail": detail,
                     }),
@@ -1913,6 +1913,7 @@ fn sample_turn(status: &str) -> Value {
         "user_message": { "text": "Please check the build", "attachments": [] },
         "origin": "user",
         "wake_of_turn_id": null,
+        "wake_source": null,
         "usage": null,
         "error_code": null,
         "error_message": null,
@@ -1940,7 +1941,7 @@ fn sample_approval(kind: &str, status: &str) -> Value {
         "thread_id": "test-thread",
         "turn_id": "test-turn",
         "subagent_id": null,
-        "agent_team_run_id": null,
+        "agent_team_worker_id": null,
         "kind": kind,
         "status": status,
         "request": {
@@ -2324,7 +2325,7 @@ pub fn sample_event(kind: HookEventKind, host_id: Option<String>) -> HookEvent {
             None,
             None,
             json!({
-                "run_id": "test-run",
+                "worker_id": "test-run",
                 "reason": "read_only",
                 "detail": "blocked a write tool call",
             }),
@@ -2632,8 +2633,10 @@ pub fn notification_hook_event_id(event: &ServerEvent, seq: i64) -> Option<Strin
             )),
             BackgroundTaskStatus::Unknown => None,
         },
-        ServerEvent::AgentTeamGuardrailBlocked { run_id, reason, .. } => Some(format!(
-            "agent_team.guardrail_blocked:{run_id}:{reason}:{seq}"
+        ServerEvent::AgentTeamGuardrailBlocked {
+            worker_id, reason, ..
+        } => Some(format!(
+            "agent_team.guardrail_blocked:{worker_id}:{reason}:{seq}"
         )),
         _ => None,
     }
@@ -3047,7 +3050,7 @@ mod tests {
             created_at: 1,
             resolved_at: None,
             subagent_id: None,
-            agent_team_run_id: None,
+            agent_team_worker_id: None,
         }
     }
 
@@ -3354,7 +3357,7 @@ mod tests {
         let blocked = |seq| {
             notification_hook_event_id(
                 &ServerEvent::AgentTeamGuardrailBlocked {
-                    run_id: "run-1".to_owned(),
+                    worker_id: "run-1".to_owned(),
                     reason: "policy".to_owned(),
                     detail: "blocked write".to_owned(),
                 },
@@ -4872,14 +4875,14 @@ when = { outcome = "completed" }
         let blocked = registry.derive_events(
             "t1:10",
             &ServerEvent::AgentTeamGuardrailBlocked {
-                run_id: "run1".to_owned(),
+                worker_id: "run1".to_owned(),
                 reason: "read_only".to_owned(),
                 detail: "blocked a write tool call".to_owned(),
             },
             100,
         );
         assert_eq!(blocked[0].event, HookEventKind::AgentTeamGuardrailBlocked);
-        assert_eq!(blocked[0].data["run_id"], "run1");
+        assert_eq!(blocked[0].data["worker_id"], "run1");
         assert_eq!(blocked[0].data["reason"], "read_only");
         assert_eq!(blocked[0].data["detail"], "blocked a write tool call");
     }
@@ -5714,14 +5717,14 @@ when = { outcome = "completed" }
 
         // agent_team.guardrail_blocked
         let agent_team_sample = sample_event(HookEventKind::AgentTeamGuardrailBlocked, None);
-        let run_id: String = parse_sample(&agent_team_sample.data["run_id"]);
+        let worker_id: String = parse_sample(&agent_team_sample.data["worker_id"]);
         let reason: String = parse_sample(&agent_team_sample.data["reason"]);
         let detail: String = parse_sample(&agent_team_sample.data["detail"]);
         let reg = registry();
         let blocked = derive_one(
             &reg,
             &ServerEvent::AgentTeamGuardrailBlocked {
-                run_id,
+                worker_id,
                 reason,
                 detail,
             },

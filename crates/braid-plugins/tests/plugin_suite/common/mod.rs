@@ -54,8 +54,7 @@ pub fn base_manifest(
             "settings": [],
             "composerMentions": [],
             "commands": [],
-            "mcpServers": [],
-            "roles": []
+            "mcpServers": []
         }
     })
 }
@@ -95,8 +94,7 @@ pub fn declarative_manifest(id: &str, version: &str) -> Value {
             "commands": [
                 { "id": format!("{id}.run"), "title": "Run" }
             ],
-            "mcpServers": [],
-            "roles": []
+            "mcpServers": []
         }
     })
 }

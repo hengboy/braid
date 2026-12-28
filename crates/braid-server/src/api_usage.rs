@@ -1,4 +1,4 @@
-//! Trailing-period turn usage aggregation across every project.
+//! Trailing-period usage aggregation across Main Session turns and Agent Team workers.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -14,7 +14,7 @@ use crate::state::ServerState;
 /// Period answered when the caller names no `days`.
 const DEFAULT_USAGE_DAYS: i64 = 7;
 
-/// Report token and cost usage for the trailing `days` period.
+/// Report token and cost usage for the trailing `days` period, split by source and agent.
 ///
 /// Storage clamps the period into `1..=365`, and a non-numeric value is a validation failure rather
 /// than an implicit default so a mistyped period never silently shows another window.

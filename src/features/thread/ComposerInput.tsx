@@ -109,7 +109,7 @@ function buildPill(entry: ComposerPill): HTMLElement {
 
   const name = document.createElement("span");
   name.className = "max-w-40 truncate font-medium";
-  name.textContent = entry.name;
+  name.textContent = entry.label ?? entry.name;
   host.appendChild(name);
 
   return host;
@@ -713,16 +713,18 @@ export function ComposerInput({
                 aria-hidden="true"
                 className="size-3 shrink-0 text-accent"
               />
-            ) : entry.kind === "role" && entry.provider ? (
-              <AgentLogo
-                providerId={entry.provider}
-                className="size-3 shrink-0 text-accent"
-              />
-            ) : entry.kind === "role" ? (
-              <Users
-                aria-hidden="true"
-                className="size-3 shrink-0 text-accent"
-              />
+            ) : entry.kind === "team_agent" || entry.kind === "worker" ? (
+              entry.provider ? (
+                <AgentLogo
+                  providerId={entry.provider}
+                  className="size-3 shrink-0 text-accent"
+                />
+              ) : (
+                <Users
+                  aria-hidden="true"
+                  className="size-3 shrink-0 text-accent"
+                />
+              )
             ) : (
               <Sparkles
                 aria-hidden="true"

@@ -1,16 +1,39 @@
 import type {
+  AgentTeamWorkerSummary,
   SubagentSummary,
+  ThreadArtifact,
+  ThreadArtifactKind,
+  ThreadArtifactSource,
   ToolCallProgress,
+  ToolFileChange,
   Turn,
   TurnHotSnapshot,
 } from "@braid/protocol-ts";
 
-/** One newly created, out-of-workspace document the conversation wrote. */
+/**
+ * One artifact row shown in the Session Context panel.
+ *
+ * `path` and `updatedAt` stay the stable display keys for auto-derived
+ * documents, while persisted `ThreadArtifact` rows add their badge kind,
+ * handoff pin and origin metadata. Persisted rows win when both describe the
+ * same path.
+ */
 export type SessionArtifact = {
-  /** Absolute path of the newly created document. */
+  /** Absolute or workspace-relative path of the document. */
   path: string;
-  /** Epoch milliseconds of the create write; the newest-first sort key. */
+  /** Epoch milliseconds of the latest write, the newest-first sort key. */
   updatedAt: number;
+  /** Stable row identity; persisted artifact id or `derived:<path>`. */
+  id?: string;
+  title?: string;
+  kind?: ThreadArtifactKind;
+  source?: ThreadArtifactSource;
+  pinned?: boolean;
+  sourceWorkerId?: string | null;
+  /** Present when the row came from `proj_thread_artifacts`. */
+  artifact?: ThreadArtifact;
+  /** True while the row is derived from observed writes only. */
+  derived?: boolean;
 };
 
 /** Document extensions eligible for the Artifacts list. */
@@ -47,14 +70,86 @@ const DOCUMENT_EXTENSIONS = new Set([
 const CREATED_OUTPUT_PATTERN =
   /(?:^|\n)(?:Created file successfully:|File created successfully at:)\s*([^\n]+?)\s*(?:\n|$)/;
 
+/** Basename of one path. */
+export function artifactBaseName(path: string): string {
+  const normalized = path.replace(/\\/g, "/");
+  const slash = normalized.lastIndexOf("/");
+  return slash < 0 ? normalized : normalized.slice(slash + 1);
+}
+
+/** Directory prefix of one artifact path. */
+export function artifactPathParts(path: string): {
+  name: string;
+  directory: string;
+} {
+  const normalized = path.replace(/\\/g, "/");
+  const slash = normalized.lastIndexOf("/");
+  return slash < 0
+    ? { name: normalized, directory: "" }
+    : {
+        name: normalized.slice(slash + 1),
+        directory: normalized.slice(0, slash),
+      };
+}
+
 /** True when the path's basename carries an eligible document extension. */
-function isDocument(path: string): boolean {
-  const name = path.slice(path.lastIndexOf("/") + 1);
+export function isDocumentPath(path: string): boolean {
+  const name = artifactBaseName(path);
   const dot = name.lastIndexOf(".");
   if (dot <= 0 || dot === name.length - 1) {
     return false;
   }
   return DOCUMENT_EXTENSIONS.has(name.slice(dot + 1).toLowerCase());
+}
+
+/**
+ * Badge kind inferred from a document path or title. Ordinary source files and
+ * code edits never reach this classifier because only document paths enter the
+ * Artifacts list.
+ */
+export function classifySessionArtifact(
+  pathOrTitle: string,
+): Exclude<ThreadArtifactKind, "unknown"> {
+  const normalized = pathOrTitle.trim().replace(/\\/g, "/").toLowerCase();
+  const base = artifactBaseName(normalized);
+  if (
+    /(^|[/_.-])plans?([/_.-]|$)/.test(normalized) ||
+    /(^|[_.-])plans?([_.-]|$)/.test(base)
+  ) {
+    return "plan";
+  }
+  if (
+    /(^|[/_.-])specs?([/_.-]|$)/.test(normalized) ||
+    /(^|[_.-])specs?([_.-]|$)/.test(base) ||
+    /(^|[_.-])requirements?([_.-]|$)/.test(base)
+  ) {
+    return "spec";
+  }
+  if (
+    /(^|[/_.-])reports?([/_.-]|$)/.test(normalized) ||
+    /(^|[_.-])reports?([_.-]|$)/.test(base)
+  ) {
+    return "report";
+  }
+  return "doc";
+}
+
+/** Human badge label for one artifact kind. */
+export function artifactKindLabel(
+  kind: ThreadArtifactKind | undefined,
+): string {
+  switch (kind) {
+    case "spec":
+      return "Spec";
+    case "plan":
+      return "Plan";
+    case "report":
+      return "Report";
+    case "doc":
+    case "unknown":
+    default:
+      return "Doc";
+  }
 }
 
 /** Normalizes one absolute POSIX or drive-letter path, resolving `.` and `..`. */
@@ -118,20 +213,19 @@ function isInsideRoot(path: string, root: string): boolean {
 }
 
 /**
- * The absolute path of one newly written document outside the session working
- * directory, or `null` when it is inside the project, not a document, or not
- * resolvable.
+ * The absolute path of one document, resolving relative paths against the
+ * session working directory. Code files, backups and non-documents return
+ * `null`, so ordinary workspace edits never pollute Artifacts.
  */
-function artifactPath(
+function documentArtifactPath(
   rawPath: string,
   sessionRoot?: string | null,
 ): string | null {
-  const root = sessionRoot?.trim() ? normalizeAbsolute(sessionRoot) : null;
-  if (!root) {
+  if (!sessionRoot?.trim()) {
     return null;
   }
-  const path = resolveAbsolute(rawPath, root);
-  if (!path || isInsideRoot(path, root) || !isDocument(path)) {
+  const path = resolveAbsolute(rawPath, sessionRoot);
+  if (!path || !isDocumentPath(path)) {
     return null;
   }
   return path;
@@ -160,10 +254,25 @@ function recordArtifact(
   into: Map<string, SessionArtifact>,
   path: string,
   updatedAt: number,
+  meta: {
+    source: ThreadArtifactSource;
+    sourceWorkerId?: string | null;
+    kind?: ThreadArtifactKind;
+  } = { source: "workspace" },
 ): void {
   const existing = into.get(path);
   if (!existing || updatedAt > existing.updatedAt) {
-    into.set(path, { path, updatedAt });
+    into.set(path, {
+      path,
+      updatedAt,
+      id: `derived:${path}`,
+      title: artifactBaseName(path),
+      kind: meta.kind ?? classifySessionArtifact(path),
+      source: meta.source,
+      pinned: false,
+      sourceWorkerId: meta.sourceWorkerId ?? null,
+      derived: true,
+    });
   }
 }
 
@@ -176,6 +285,7 @@ function collectArtifacts(
   turn: Turn | null,
   into: Map<string, SessionArtifact>,
   sessionRoot?: string | null,
+  source: ThreadArtifactSource = "main_session",
 ): void {
   for (const tool of tools) {
     if (tool.category !== "file_change" || tool.status !== "completed") {
@@ -194,73 +304,201 @@ function collectArtifacts(
         if (!isNew) {
           continue;
         }
-        const path = artifactPath(
+        const path = documentArtifactPath(
           file.path.trim() || createdFromOutput || "",
           sessionRoot,
         );
         if (path) {
-          recordArtifact(into, path, updatedAt);
+          recordArtifact(into, path, updatedAt, { source });
         }
       }
       continue;
     }
     if (createdFromOutput) {
-      const path = artifactPath(createdFromOutput, sessionRoot);
+      const path = documentArtifactPath(createdFromOutput, sessionRoot);
       if (path) {
-        recordArtifact(into, path, updatedAt);
+        recordArtifact(into, path, updatedAt, { source });
       }
     }
   }
 }
 
+/** Records new documents reported as changed files of a child run/worker. */
+function collectChangedFileDocuments(
+  files: readonly ToolFileChange[] | undefined,
+  updatedAt: number,
+  into: Map<string, SessionArtifact>,
+  sessionRoot: string | null | undefined,
+  source: ThreadArtifactSource,
+  sourceWorkerId: string | null,
+): void {
+  for (const file of files ?? []) {
+    if (file.is_new !== true) {
+      continue;
+    }
+    const path = documentArtifactPath(file.path, sessionRoot);
+    if (path) {
+      recordArtifact(into, path, updatedAt, { source, sourceWorkerId });
+    }
+  }
+}
+
 /**
- * The documents the selected conversation newly created outside its working
- * directory, newest first, whether they came from a persisted turn or the live
- * hot buffer.
- *
- * Only completed `file_change` tools that created a new file count, and only
- * for turns the timeline still shows; a path keeps its latest create write, so
- * re-editing one file does not list it twice and editing an existing file never
- * lists it. The live turn is folded in because it is not persisted yet, and its
- * tools carry no owning turn, so a tool with no timestamps sorts last. Files
- * inside the session working directory and non-document files are omitted.
+ * The documents the selected conversation newly created, newest first,
+ * whether they came from a persisted turn, the live hot buffer, a native
+ * subagent run or an Agent Worker. Only completed `file_change` tools and
+ * reported `changed_files` that created a new document count; ordinary code
+ * edits never enter the list. Workspace documents such as Spec and Plan files
+ * are included alongside out-of-workspace documents.
  */
 export function latestSessionArtifacts(
   turns: readonly Turn[],
   hot?: Pick<TurnHotSnapshot, "active_tools"> | null,
   sessionRoot?: string | null,
   subagents?: readonly SubagentSummary[],
+  workers?: readonly AgentTeamWorkerSummary[],
 ): SessionArtifact[] {
   const byPath = new Map<string, SessionArtifact>();
   if (hot) {
-    collectArtifacts(hot.active_tools, null, byPath, sessionRoot);
+    collectArtifacts(
+      hot.active_tools,
+      null,
+      byPath,
+      sessionRoot,
+      "main_session",
+    );
   }
   for (const turn of turns) {
     if (turn.rolled_back_at != null) {
       continue;
     }
-    collectArtifacts(turn.tool_calls ?? [], turn, byPath, sessionRoot);
+    collectArtifacts(
+      turn.tool_calls ?? [],
+      turn,
+      byPath,
+      sessionRoot,
+      "main_session",
+    );
   }
-  // A child run's own newly created documents count even when it wrote them through its own tools.
   for (const run of subagents ?? []) {
     const updatedAt = run.finished_at ?? run.started_at;
-    for (const file of run.changed_files ?? []) {
-      if (file.is_new !== true) {
-        continue;
-      }
-      const path = artifactPath(file.path, sessionRoot);
-      if (path) {
-        recordArtifact(byPath, path, updatedAt);
-      }
+    collectChangedFileDocuments(
+      run.changed_files,
+      updatedAt,
+      byPath,
+      sessionRoot,
+      "main_session",
+      null,
+    );
+  }
+  for (const worker of workers ?? []) {
+    const updatedAt =
+      worker.finished_at ?? worker.started_at ?? worker.created_at;
+    collectChangedFileDocuments(
+      worker.changed_files,
+      updatedAt,
+      byPath,
+      sessionRoot,
+      "agent_worker",
+      worker.worker_id,
+    );
+  }
+  return Array.from(byPath.values()).sort(compareSessionArtifacts);
+}
+
+function sameArtifactPath(left: string, right: string): boolean {
+  if (left === right) {
+    return true;
+  }
+  const cleanLeft = left.replace(/\\/g, "/").replace(/\/+$/, "");
+  const cleanRight = right.replace(/\\/g, "/").replace(/\/+$/, "");
+  if (cleanLeft === cleanRight) {
+    return true;
+  }
+  return (
+    cleanLeft.endsWith(`/${cleanRight}`) || cleanRight.endsWith(`/${cleanLeft}`)
+  );
+}
+
+function fromPersistedArtifact(
+  artifact: ThreadArtifact,
+  derivedPath?: string,
+  derivedUpdatedAt?: number,
+): SessionArtifact {
+  return {
+    path: artifact.path || derivedPath || artifact.title,
+    updatedAt: Math.max(
+      artifact.updated_at ?? 0,
+      derivedUpdatedAt ?? 0,
+      artifact.created_at ?? 0,
+    ),
+    id: artifact.artifact_id,
+    title: artifact.title.trim() || artifactBaseName(artifact.path),
+    kind: artifact.kind,
+    source: artifact.source,
+    pinned: artifact.pinned === true,
+    sourceWorkerId: artifact.source_worker_id ?? null,
+    artifact,
+    derived: false,
+  };
+}
+
+/**
+ * Merges auto-derived documents with persisted `ThreadArtifact` rows. A
+ * persisted row always wins for the same path so its badge, pin and identity
+ * survive refreshes; pinned rows sort first, then newest writes.
+ */
+export function mergeSessionArtifacts(
+  derived: readonly SessionArtifact[],
+  persisted: readonly ThreadArtifact[] = [],
+): SessionArtifact[] {
+  const merged: SessionArtifact[] = derived.map((row) => ({
+    ...row,
+    id: row.id ?? `derived:${row.path}`,
+    title: row.title ?? artifactBaseName(row.path),
+    kind: row.kind ?? classifySessionArtifact(row.path),
+    source: row.source ?? "main_session",
+    pinned: row.pinned === true,
+    sourceWorkerId: row.sourceWorkerId ?? null,
+    derived: row.derived !== false,
+  }));
+  for (const artifact of persisted) {
+    const index = merged.findIndex(
+      (row) =>
+        row.artifact?.artifact_id === artifact.artifact_id ||
+        sameArtifactPath(row.path, artifact.path),
+    );
+    if (index >= 0) {
+      const existing = merged[index];
+      merged[index] = fromPersistedArtifact(
+        artifact,
+        existing.path,
+        existing.updatedAt,
+      );
+    } else {
+      merged.push(fromPersistedArtifact(artifact));
     }
   }
-  return Array.from(byPath.values()).sort((a, b) => {
-    if (a.updatedAt !== b.updatedAt) {
-      return b.updatedAt - a.updatedAt;
-    }
-    if (a.path !== b.path) {
-      return a.path < b.path ? -1 : 1;
-    }
-    return 0;
-  });
+  return merged.sort(compareSessionArtifacts);
+}
+
+function compareSessionArtifacts(
+  left: SessionArtifact,
+  right: SessionArtifact,
+): number {
+  if ((left.pinned === true) !== (right.pinned === true)) {
+    return left.pinned === true ? -1 : 1;
+  }
+  if (left.updatedAt !== right.updatedAt) {
+    return right.updatedAt - left.updatedAt;
+  }
+  if (left.path !== right.path) {
+    return left.path < right.path ? -1 : 1;
+  }
+  return 0;
+}
+
+/** Whether two artifact paths refer to the same file. */
+export function sameSessionArtifactPath(left: string, right: string): boolean {
+  return sameArtifactPath(left, right);
 }

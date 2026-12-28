@@ -657,8 +657,7 @@ fn navigator_manifest() -> Value {
                 },
                 { "id": "navigator.noop", "title": "No action" }
             ],
-            "mcpServers": [],
-            "roles": []
+            "mcpServers": []
         }
     })
 }

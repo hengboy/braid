@@ -1,8 +1,12 @@
 import type {
+  PluginListResponse,
   Project,
   TurnUsage,
   UsageBucket,
+  UsageCost,
   UsageGroup,
+  UsageSource,
+  UsageSourceUsage,
   UsageSummary,
 } from "@braid/protocol-ts";
 import { useQuery } from "@tanstack/react-query";
@@ -14,6 +18,7 @@ import { type Translate, useT } from "@/lib/i18n";
 import { projectLabel } from "@/lib/projects";
 import { formatTokenCount, formatTokenNumber } from "@/lib/usage";
 import { cn } from "@/lib/utils";
+import { isPluginActive } from "../plugins";
 import {
   type ProviderQuotaHttp,
   ProviderQuotaSection,
@@ -39,6 +44,10 @@ const MONTHS = [
 
 type UsageView = "overview" | "cost" | "tokens";
 type Granularity = "daily" | "weekly";
+type UsageSourceFilter = "all" | "main_session" | "agent_team";
+
+/** Qualified key of the hot-pluggable Agent Team plugin. */
+const AGENT_TEAM_PLUGIN_KEY = "braid.agent-team";
 
 const VIEW_TABS: { id: UsageView; label: string }[] = [
   { id: "overview", label: "Overview" },
@@ -51,8 +60,16 @@ const GRANULARITY_TABS: { id: Granularity; label: string }[] = [
   { id: "weekly", label: "Weekly" },
 ];
 
+const SOURCE_TABS: { id: UsageSourceFilter; label: string }[] = [
+  { id: "all", label: "All chains" },
+  { id: "main_session", label: "Main Session only" },
+  { id: "agent_team", label: "Agent Team only" },
+];
+
 export type ToolHttp = {
   getUsage?: (days?: number) => Promise<UsageSummary>;
+  /** Plugin list read used to detect the Agent Team plugin when no prop is supplied. */
+  listPlugins?: () => Promise<PluginListResponse>;
 } & ProviderQuotaHttp;
 
 export type UsagePanelProps = {
@@ -62,6 +79,11 @@ export type UsagePanelProps = {
   http: ToolHttp;
   /** Whether this host is the local embedded host that can read CLI quotas. */
   localOnly?: boolean;
+  /**
+   * Whether the `braid.agent-team` plugin is active. When omitted, the panel
+   * reads the host plugin list if the client exposes it.
+   */
+  agentTeamPluginEnabled?: boolean;
   onBack: () => void;
 };
 
@@ -92,17 +114,41 @@ function normalizeCost(cost: UsageGroup["cost"]): UsageGroup["cost"] {
   };
 }
 
-function normalizeGroup(group: UsageGroup): UsageGroup {
-  if (group.cost) {
-    return { ...group, cost: normalizeCost(group.cost) };
+function emptyTurnUsage(): TurnUsage {
+  return {
+    input_tokens: 0,
+    output_tokens: 0,
+    total_tokens: 0,
+    cost_usd: null,
+  };
+}
+
+function normalizeGroupCost(
+  usage: TurnUsage,
+  cost: UsageCost | undefined,
+): UsageCost {
+  if (cost) {
+    return normalizeCost(cost);
   }
-  const costUsd = group.usage.cost_usd;
-  const complete = typeof costUsd === "number" && Number.isFinite(costUsd);
+  const costUsd = usage.cost_usd;
+  return typeof costUsd === "number" && Number.isFinite(costUsd)
+    ? { reported_usd: costUsd, reported_turns: 1, missing_turns: 0 }
+    : { reported_usd: 0, reported_turns: 0, missing_turns: 1 };
+}
+
+function normalizeGroup(group: UsageGroup): UsageGroup {
   return {
     ...group,
-    cost: complete
-      ? { reported_usd: costUsd, reported_turns: 1, missing_turns: 0 }
-      : { reported_usd: 0, reported_turns: 0, missing_turns: 1 },
+    cost: normalizeGroupCost(group.usage, group.cost),
+  };
+}
+
+function normalizeSourceUsage(source: UsageSourceUsage): UsageSourceUsage {
+  const usage = source.usage ?? emptyTurnUsage();
+  return {
+    ...source,
+    usage,
+    cost: normalizeGroupCost(usage, source.cost),
   };
 }
 
@@ -115,6 +161,12 @@ function normalizeUsage(raw: UsageSummary): UsageSummary {
     : [];
   const projects = Array.isArray(raw.projects)
     ? raw.projects.map(normalizeGroup)
+    : [];
+  const sources = Array.isArray(raw.sources)
+    ? raw.sources.map(normalizeSourceUsage)
+    : [];
+  const byAgent = Array.isArray(raw.by_agent)
+    ? raw.by_agent.map(normalizeGroup)
     : [];
   const totalsCost = raw.totals?.cost_usd;
   const complete =
@@ -149,6 +201,8 @@ function normalizeUsage(raw: UsageSummary): UsageSummary {
     providers,
     models,
     projects,
+    sources,
+    by_agent: byAgent,
     daily: Array.isArray(raw.daily) ? raw.daily : [],
     weekly: Array.isArray(raw.weekly) ? raw.weekly : [],
   };
@@ -156,6 +210,89 @@ function normalizeUsage(raw: UsageSummary): UsageSummary {
 
 function finiteNonNegative(value: number): number {
   return Number.isFinite(value) && value > 0 ? value : 0;
+}
+
+function hasUsageActivity(
+  usage: TurnUsage | null | undefined,
+  cost?: UsageCost,
+): boolean {
+  if (!usage) {
+    return false;
+  }
+  const reportedCost =
+    typeof usage.cost_usd === "number" &&
+    Number.isFinite(usage.cost_usd) &&
+    usage.cost_usd > 0;
+  const costCoverage =
+    cost !== undefined &&
+    (finiteNonNegative(cost.reported_usd) > 0 ||
+      finiteNonNegative(cost.reported_turns) > 0 ||
+      finiteNonNegative(cost.missing_turns) > 0);
+  return (
+    finiteNonNegative(usage.total_tokens) > 0 ||
+    finiteNonNegative(usage.input_tokens) > 0 ||
+    finiteNonNegative(usage.output_tokens) > 0 ||
+    reportedCost ||
+    costCoverage
+  );
+}
+
+/**
+ * Whether a summary carries historical Agent Team usage. The panel keeps
+ * source filtering and the BY AGENT card visible for this history even after
+ * the Agent Team plugin is disabled.
+ */
+export function hasAgentTeamHistory(data: UsageSummary): boolean {
+  const teamSource = data.sources.find(
+    (entry) => entry.source === "agent_team",
+  );
+  if (teamSource && hasUsageActivity(teamSource.usage, teamSource.cost)) {
+    return true;
+  }
+  return data.by_agent.some((group) => group.key !== "main_session");
+}
+
+function sourceEntry(
+  data: UsageSummary,
+  source: Exclude<UsageSource, "unknown">,
+): UsageSourceUsage | undefined {
+  return data.sources.find((entry) => entry.source === source);
+}
+
+function scopedSummaryForSource(
+  data: UsageSummary,
+  source: Exclude<UsageSource, "unknown">,
+): UsageSummary {
+  const entry = sourceEntry(data, source);
+  const usage = entry?.usage ?? emptyTurnUsage();
+  const cost = entry?.cost ?? {
+    reported_usd: 0,
+    reported_turns: 0,
+    missing_turns: 0,
+  };
+  return {
+    ...data,
+    totals: usage,
+    cost,
+    providers: [],
+    models: [],
+    projects: [],
+    sources: data.sources,
+    by_agent: data.by_agent.filter((group) =>
+      source === "main_session"
+        ? group.key === "main_session"
+        : group.key !== "main_session",
+    ),
+    daily: [],
+    weekly: [],
+  };
+}
+
+function sourceFilterLabel(
+  source: Exclude<UsageSource, "unknown">,
+  t: Translate,
+): string {
+  return source === "main_session" ? t("Main Session") : t("Agent Team");
 }
 
 function formatUsd(value: number | null | undefined): string | null {
@@ -364,9 +501,11 @@ function UsageHero({ data, view }: { data: UsageSummary; view: UsageView }) {
                 {completeCost}
               </span>
               <span className="text-[10.5px] tabular-nums text-muted-foreground">
-                {t("All {count} providers reported a cost", {
-                  count: providerCount,
-                })}
+                {providerCount > 0
+                  ? t("All {count} providers reported a cost", {
+                      count: providerCount,
+                    })
+                  : t("All turns reported a cost")}
               </span>
             </>
           ) : hasReportedCost ? (
@@ -824,6 +963,8 @@ function UsageReport({
   projects,
   granularity,
   onGranularityChange,
+  scope,
+  showAgentTeam,
 }: {
   data: UsageSummary;
   view: UsageView;
@@ -831,14 +972,18 @@ function UsageReport({
   projects: Project[];
   granularity: Granularity;
   onGranularityChange: (granularity: Granularity) => void;
+  scope: UsageSourceFilter;
+  showAgentTeam: boolean;
 }) {
   const t = useT();
   const buckets = granularity === "weekly" ? data.weekly : data.daily;
-  const hasTrend = data.daily.length > 0 || data.weekly.length > 0;
+  const hasTrend =
+    scope === "all" && (data.daily.length > 0 || data.weekly.length > 0);
   const anyMissingGroup = [
     ...data.providers,
     ...data.models,
     ...data.projects,
+    ...(showAgentTeam ? data.by_agent : []),
   ].some((group) => group.cost.missing_turns > 0);
   const legend =
     view === "cost"
@@ -875,37 +1020,61 @@ function UsageReport({
         </span>
       </div>
       <div className="grid grid-cols-[repeat(auto-fit,minmax(225px,1fr))] items-start gap-2.5">
-        <UsageCard
-          title={t("Providers")}
-          groups={data.providers}
-          label={(key) => key}
-          view={view}
-          totalTokens={totalTokens}
-          reportedCost={reportedCost}
-        />
-        <UsageCard
-          title={t("Models")}
-          groups={data.models}
-          label={(key) => key}
-          view={view}
-          totalTokens={totalTokens}
-          reportedCost={reportedCost}
-        />
-        <UsageCard
-          title={t("Projects")}
-          groups={data.projects}
-          label={(key) => projectLabel(key, projects, t("No Project"))}
-          view={view}
-          totalTokens={totalTokens}
-          reportedCost={reportedCost}
-        />
+        {showAgentTeam ? (
+          <UsageCard
+            title={t("By Agent")}
+            groups={data.by_agent}
+            label={(key) =>
+              key === "main_session" ? t("Main Session") : `@${key}`
+            }
+            view={view}
+            totalTokens={totalTokens}
+            reportedCost={reportedCost}
+          />
+        ) : null}
+        {scope === "all" ? (
+          <>
+            <UsageCard
+              title={t("Providers")}
+              groups={data.providers}
+              label={(key) => key}
+              view={view}
+              totalTokens={totalTokens}
+              reportedCost={reportedCost}
+            />
+            <UsageCard
+              title={t("Models")}
+              groups={data.models}
+              label={(key) => key}
+              view={view}
+              totalTokens={totalTokens}
+              reportedCost={reportedCost}
+            />
+            <UsageCard
+              title={t("Projects")}
+              groups={data.projects}
+              label={(key) => projectLabel(key, projects, t("No Project"))}
+              view={view}
+              totalTokens={totalTokens}
+              reportedCost={reportedCost}
+            />
+          </>
+        ) : null}
       </div>
-      <p className="my-0.5 text-[10.5px] leading-relaxed text-muted-foreground">
-        {t(
-          "Usage covers the trailing {days} days across every project on this host. Per-group costs are shown only when every included turn reports one; the cost total sums the turns that reported one.",
-          { days },
-        )}
-      </p>
+      {scope === "all" ? (
+        <p className="my-0.5 text-[10.5px] leading-relaxed text-muted-foreground">
+          {t(
+            "Usage covers the trailing {days} days across every project on this host. Per-group costs are shown only when every included turn reports one; the cost total sums the turns that reported one.",
+            { days },
+          )}
+        </p>
+      ) : (
+        <p className="my-0.5 text-[10.5px] leading-relaxed text-muted-foreground">
+          {t(
+            "Totals and per-agent cost reflect the selected source. Trend and provider, model and project breakdown are shown under All chains.",
+          )}
+        </p>
+      )}
     </div>
   );
 }
@@ -920,6 +1089,7 @@ export function UsagePanel({
   projects,
   http,
   localOnly = true,
+  agentTeamPluginEnabled,
   onBack,
 }: UsagePanelProps) {
   const t = useT();
@@ -927,6 +1097,7 @@ export function UsagePanel({
   const [view, setView] = useState<UsageView>("overview");
   const [granularityOverride, setGranularityOverride] =
     useState<Granularity | null>(null);
+  const [sourceScope, setSourceScope] = useState<UsageSourceFilter>("all");
   const available = typeof http.getUsage === "function";
   const query = useQuery({
     queryKey: [hostId, "usage", "list", days],
@@ -936,8 +1107,34 @@ export function UsagePanel({
     },
     enabled: available,
   });
+  const pluginsQuery = useQuery({
+    queryKey: [hostId, "usage", "agent-team-plugin"],
+    queryFn: async () => {
+      const response = await http.listPlugins!();
+      return response.plugins;
+    },
+    enabled:
+      agentTeamPluginEnabled === undefined &&
+      typeof http.listPlugins === "function",
+  });
+  const pluginEnabled =
+    agentTeamPluginEnabled ??
+    (pluginsQuery.data
+      ? isPluginActive(pluginsQuery.data, AGENT_TEAM_PLUGIN_KEY)
+      : false);
 
   const data = query.data;
+  const showAgentTeam =
+    data !== undefined && (pluginEnabled || hasAgentTeamHistory(data));
+  const effectiveScope: UsageSourceFilter = showAgentTeam ? sourceScope : "all";
+  const scopedEntry =
+    data !== undefined && effectiveScope !== "all"
+      ? sourceEntry(data, effectiveScope)
+      : undefined;
+  const reportData =
+    data !== undefined && effectiveScope !== "all"
+      ? scopedSummaryForSource(data, effectiveScope)
+      : data;
   const empty =
     data !== undefined &&
     data.totals.total_tokens === 0 &&
@@ -998,6 +1195,36 @@ export function UsagePanel({
       </div>
 
       <div className="mt-3 flex flex-wrap items-center gap-2.5">
+        {showAgentTeam ? (
+          <div
+            role="tablist"
+            aria-label={t("Usage source")}
+            className="flex w-fit items-center gap-0.5 rounded-lg border border-border bg-surface-muted p-0.5"
+          >
+            {SOURCE_TABS.map((tab) => {
+              const selected = effectiveScope === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={selected}
+                  data-usage-source={tab.id}
+                  className={cn(
+                    "cursor-pointer rounded-md px-2.5 py-1 text-[11.5px] transition-colors",
+                    "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
+                    selected
+                      ? "bg-surface-raised font-medium text-foreground shadow-sm"
+                      : "text-muted-foreground hover:text-foreground",
+                  )}
+                  onClick={() => setSourceScope(tab.id)}
+                >
+                  {t(tab.label)}
+                </button>
+              );
+            })}
+          </div>
+        ) : null}
         <div
           role="tablist"
           aria-label={t("Usage view")}
@@ -1074,14 +1301,26 @@ export function UsagePanel({
             )}
           </p>
         </StatePanel>
+      ) : effectiveScope !== "all" && !scopedEntry ? (
+        <StatePanel
+          icon={<ChartColumn aria-hidden="true" className="size-5" />}
+          title={t("No usage from {source} in the last {days} days.", {
+            source: sourceFilterLabel(effectiveScope, t),
+            days,
+          })}
+        >
+          <p>{t("Switch back to All chains to see the host total.")}</p>
+        </StatePanel>
       ) : (
         <UsageReport
-          data={data}
+          data={reportData ?? data}
           view={view}
           days={days}
           projects={projects}
           granularity={granularity}
           onGranularityChange={setGranularityOverride}
+          scope={effectiveScope}
+          showAgentTeam={showAgentTeam}
         />
       )}
 

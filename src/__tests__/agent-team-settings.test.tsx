@@ -37,7 +37,7 @@ function contributions(
     composer_mentions: [],
     commands: [],
     mcp_servers: [],
-    roles: [],
+    agents: [],
     skills: [],
     ...overrides,
   };
@@ -67,7 +67,7 @@ function agentTeamPlugin(
     capabilities: [
       "thread:read",
       "agent:spawn",
-      "role:orchestrate",
+      "agent:orchestrate",
       "settings:own",
     ],
     contributes: contributions({
@@ -89,7 +89,8 @@ function agentTeamPlugin(
         {
           id: "agent-team",
           title: "Agent Team",
-          description: "Manage all Agents, models and collaboration policies.",
+          description:
+            "Manage Team Agents, model overrides and collaboration policies.",
           icon: "users",
           order: 10,
           parent_id: null,
@@ -102,9 +103,10 @@ function agentTeamPlugin(
       ],
       commands: [
         {
-          id: "agent-team.open_roles",
+          id: "agent-team.open_settings",
           title: "Agent Team settings...",
-          description: "Manage all Agents, models and collaboration policies.",
+          description:
+            "Manage Team Agents, model overrides and collaboration policies.",
           icon: "users",
           surfaces: ["palette", "thread_actions", "session_context"],
           action: {
@@ -113,9 +115,9 @@ function agentTeamPlugin(
           },
         },
       ],
-      roles: [
+      agents: [
         {
-          role_id: "orchestrator",
+          agent_id: "orchestrator",
           display_name: "Orchestrator",
           can_delegate: true,
           max_child_depth: 1,
@@ -345,7 +347,9 @@ describe("Agent Team plugin settings section", () => {
     ).toBeInTheDocument();
     expect(agentTeamButton).toHaveAttribute("aria-current", "page");
     expect(
-      screen.getByText("Manage all Agents, models and collaboration policies."),
+      screen.getByText(
+        "Manage Team Agents, model overrides and collaboration policies.",
+      ),
     ).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Global" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Project" })).toBeNull();
@@ -492,14 +496,14 @@ describe("Agent Team plugin command slots", () => {
     expect(commandButton).toBeInTheDocument();
     expect(commandButton).toHaveAttribute(
       "title",
-      "Manage all Agents, models and collaboration policies.",
+      "Manage Team Agents, model overrides and collaboration policies.",
     );
     expect(within(contextPanel).getByText("Plugins")).toBeVisible();
     await user.click(commandButton);
     await waitFor(() =>
       expect(invokePluginCommand).toHaveBeenCalledWith(
         "braid.agent-team",
-        "agent-team.open_roles",
+        "agent-team.open_settings",
         {
           project_id: "proj-1",
           thread_id: "thread-1",
@@ -522,7 +526,7 @@ describe("Agent Team plugin command slots", () => {
     await waitFor(() =>
       expect(invokePluginCommand).toHaveBeenCalledWith(
         "braid.agent-team",
-        "agent-team.open_roles",
+        "agent-team.open_settings",
         {
           project_id: "proj-1",
           thread_id: "thread-1",
@@ -545,7 +549,7 @@ describe("Agent Team plugin command slots", () => {
     await waitFor(() =>
       expect(invokePluginCommand).toHaveBeenCalledWith(
         "braid.agent-team",
-        "agent-team.open_roles",
+        "agent-team.open_settings",
         {
           project_id: "proj-1",
           thread_id: "thread-1",
@@ -591,7 +595,7 @@ describe("Agent Team plugin command slots", () => {
     await waitFor(() =>
       expect(invokePluginCommand).toHaveBeenCalledWith(
         "braid.agent-team",
-        "agent-team.open_roles",
+        "agent-team.open_settings",
         {
           project_id: "proj-1",
           thread_id: "thread-1",
@@ -709,13 +713,13 @@ describe("Agent Team plugin command slots", () => {
     ).findByRole("button", { name: "Agent Team 设置…" });
     expect(contextButton).toHaveAttribute(
       "title",
-      "管理所有 Agent、模型与协作策略。",
+      "管理团队 Agent、模型覆盖与协作策略。",
     );
     await user.click(contextButton);
     await waitFor(() =>
       expect(invokePluginCommand).toHaveBeenCalledWith(
         "braid.agent-team",
-        "agent-team.open_roles",
+        "agent-team.open_settings",
         {
           project_id: "proj-1",
           thread_id: "thread-1",
@@ -756,7 +760,7 @@ describe("Agent Team plugin command slots", () => {
     });
     await user.click(within(nav).getByRole("button", { name: "Agent Team" }));
     expect(
-      await within(dialog).findByText("管理所有 Agent、模型与协作策略。"),
+      await within(dialog).findByText("管理团队 Agent、模型覆盖与协作策略。"),
     ).toBeInTheDocument();
     await waitFor(() =>
       expect(renderPluginPanel).toHaveBeenCalledWith(
@@ -806,7 +810,7 @@ describe("Agent Team plugin command slots", () => {
     await waitFor(() =>
       expect(invokePluginCommand).toHaveBeenCalledWith(
         "braid.agent-team",
-        "agent-team.open_roles",
+        "agent-team.open_settings",
         {
           project_id: null,
           thread_id: null,

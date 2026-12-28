@@ -4,7 +4,7 @@
   "publisher": "braid",
   "name": "Agent Team",
   "version": "1.1.0",
-  "description": "Multi-agent Agent Team workflows with automatic lead feedback and orchestrator roles.",
+  "description": "Multi-agent Agent Team workflows with automatic lead feedback and orchestrator agents.",
   "execution": "sidecar",
   "engines": {
     "braid": ">=0.1.0"
@@ -14,7 +14,7 @@
     "thread:read",
     "thread:wakeup",
     "agent:spawn",
-    "role:orchestrate",
+    "agent:orchestrate",
     "worktree:manage",
     "approval:request",
     "workspace:read",
@@ -43,26 +43,36 @@
       {
         "id": "agent-team",
         "title": "Agent Team",
-        "description": "Manage all Agents, models and collaboration policies.",
+        "description": "Manage Team Agents, model overrides and collaboration policies.",
         "icon": "users",
         "order": 10,
         "mode": "panel",
         "panelId": "agent-team-settings",
         "scopes": ["global"],
-        "keywords": ["roles", "orchestrator", "agents", "policy", "review"]
+        "keywords": [
+          "agents",
+          "playbooks",
+          "orchestrator",
+          "policy",
+          "heterogeneous",
+          "review"
+        ]
       }
     ],
     "composerMentions": [
-      "@role:orchestrator",
-      "@role:scout",
-      "@role:implementer",
-      "@role:reviewer"
+      "@scout",
+      "@implementer",
+      "@reviewer",
+      "@orchestrator",
+      "@feature-flow",
+      "@review-gate",
+      "@parallel-implement"
     ],
     "commands": [
       {
-        "id": "agent-team.open_roles",
+        "id": "agent-team.open_settings",
         "title": "Agent Team settings...",
-        "description": "Manage all Agents, models and collaboration policies.",
+        "description": "Manage Team Agents, model overrides and collaboration policies.",
         "icon": "users",
         "surfaces": ["palette", "thread_actions", "session_context"],
         "action": {
@@ -77,40 +87,36 @@
         "transport": "host-bridge"
       }
     ],
-    "roles": [
+    "agents": [
       {
-        "roleId": "orchestrator",
-        "displayName": "Orchestrator",
-        "canDelegate": true,
-        "maxChildDepth": 1,
-        "systemPrompt": "You coordinate cross-agent work in one thread. Decompose the goal, delegate to scout, implementer and reviewer roles within your child subtree, wait for their results and synthesize one final answer for the lead session."
-      },
-      {
-        "roleId": "scout",
+        "agentId": "scout",
         "displayName": "Scout",
         "canDelegate": false,
-        "maxChildDepth": 0,
-        "systemPrompt": "You gather bounded, evidence-backed context before implementation. Report concrete file paths and findings."
+        "maxChildDepth": 0
       },
       {
-        "roleId": "implementer",
+        "agentId": "implementer",
         "displayName": "Implementer",
         "canDelegate": false,
-        "maxChildDepth": 0,
-        "systemPrompt": "You implement the requested change within the declared write scope and verify it with reproducible commands."
+        "maxChildDepth": 0
       },
       {
-        "roleId": "reviewer",
+        "agentId": "reviewer",
         "displayName": "Reviewer",
         "canDelegate": false,
-        "maxChildDepth": 0,
-        "systemPrompt": "You independently review changes for correctness, scope discipline and regressions, reporting concrete gaps."
+        "maxChildDepth": 0
+      },
+      {
+        "agentId": "orchestrator",
+        "displayName": "Orchestrator",
+        "canDelegate": true,
+        "maxChildDepth": 1
       }
     ],
     "skills": [
       {
         "name": "/orchestrate-task",
-        "description": "Break a complex request into parallel subtasks and delegate to Orchestrator roles."
+        "description": "Break a complex request into parallel subtasks and delegate to Team Agents."
       },
       {
         "name": "/review-gate",
@@ -118,7 +124,7 @@
       },
       {
         "name": "/summarize-runs",
-        "description": "Merge child-agent results into one lead-session summary."
+        "description": "Merge Agent Team worker results into one Main Session summary."
       }
     ]
   }

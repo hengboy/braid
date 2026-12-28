@@ -6,6 +6,9 @@ import {
 import type {
   ActionApprovalRespondResult,
   Activity,
+  AgentTeamPlaybookRun,
+  AgentTeamPolicy,
+  AgentTeamWorkerSummary,
   Approval,
   ApprovalOutcome,
   AttachmentInfo,
@@ -29,6 +32,7 @@ import type {
   SubagentRun,
   SubagentSummary,
   Thread,
+  ThreadArtifact,
   ThreadSubscribeResult,
   Turn,
   TurnHotSnapshot,
@@ -768,6 +772,10 @@ function seedThread(
     attachments?: AttachmentInfo[];
     subagents?: SubagentSummary[];
     backgroundTasks?: BackgroundTaskSummary[];
+    agentTeamWorkers?: AgentTeamWorkerSummary[];
+    agentTeamPolicy?: AgentTeamPolicy | null;
+    playbookRuns?: AgentTeamPlaybookRun[];
+    threadArtifacts?: ThreadArtifact[];
   } = {},
 ): Thread {
   const seeded = thread(overrides);
@@ -783,7 +791,10 @@ function seedThread(
     subagents: extra.subagents ?? [],
     background_tasks: extra.backgroundTasks ?? [],
     activities: [],
-    agent_team_runs: [],
+    agent_team_workers: extra.agentTeamWorkers ?? [],
+    agent_team_policy: extra.agentTeamPolicy ?? null,
+    agent_team_playbook_runs: extra.playbookRuns ?? [],
+    thread_artifacts: extra.threadArtifacts ?? [],
     replay_truncated: false,
     turns_truncated: false,
   });
@@ -1055,6 +1066,10 @@ function snapshotFor(
     turns?: Turn[];
     hot?: TurnHotSnapshot | null;
     committedSeq?: number;
+    agentTeamWorkers?: AgentTeamWorkerSummary[];
+    agentTeamPolicy?: AgentTeamPolicy | null;
+    playbookRuns?: AgentTeamPlaybookRun[];
+    threadArtifacts?: ThreadArtifact[];
   } = {},
 ): ThreadSubscribeResult {
   return {
@@ -1069,7 +1084,10 @@ function snapshotFor(
     subagents: [],
     background_tasks: [],
     activities: [],
-    agent_team_runs: [],
+    agent_team_workers: extra.agentTeamWorkers ?? [],
+    agent_team_policy: extra.agentTeamPolicy ?? null,
+    agent_team_playbook_runs: extra.playbookRuns ?? [],
+    thread_artifacts: extra.threadArtifacts ?? [],
     replay_truncated: false,
     turns_truncated: false,
   };

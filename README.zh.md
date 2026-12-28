@@ -212,6 +212,49 @@ https:` 策略下以 `referrerPolicy="no-referrer"` 加载；桌面 Electron 渲
 忽略新投影。原生子代理一致性由适配器夹具证明，真实 CLI 套件仍是验证已登录二进制 provider 行为的
 可选层。
 
+## Agent Team 工作流
+
+Protocol v5（`PROTOCOL_VERSION = 5`、`MIN_COMPATIBLE_PROTOCOL = 5`）把公开词汇统一为三个概念：
+**Agent** 是配置化的团队成员（内置 `scout`、`implementer`、`reviewer` 与只读 `orchestrator`，以及
+自定义 Agent），**Agent Worker** 是挂在线程上的一次运行实例，**Playbook** 是持久化的协作状态机。旧
+role/run 线协议与数据库命名以及旧的 role 提及语法全部移除，不保留兼容层；迁移
+`0042_agent_team_v5.sql` 重命名 profile/worker 表，并新增 `proj_agent_team_worker_turns`、
+`proj_agent_team_playbook_runs` 以及通用宿主的 `proj_thread_artifacts` 表。
+
+- **撰写器提及与快速派发。** `@` 菜单按固定顺序列出 Team Agents、Playbooks、Agent Workers、
+  Artifacts & Files 与用分隔带隔离的 Skills & Commands。行首 `@<agent>` 携带编辑后的 Task Packet
+  （上下文复选、引擎覆盖、隔离模式、读写范围、验证命令）快速派发 Agent Worker，保留草稿附件并在
+  Main Session 记录轻量委派轮次；行首 `@<playbook>` 启动 playbook；行首 `@worker:<short_id>` 对
+  运行中 Worker steer 或对终态 Worker 发送 follow-up；行内提及仍作为普通 Main Session 消息处理，
+  行内 worker 引用并入 `upstream_worker_ids`。Task Packet 抽屉默认折叠在撰写器上方，按需展开并通过
+  共享 Escape 层关闭。
+- **隔离、评审与验证。** 权限矩阵由 Agent 能力与会话权限上限共同决定：`scout` 与 `reviewer` 始终只读，
+  `implementer` 在 Supervised 与 `AutoAcceptEdits` 下解析为 `isolated_write`（仅在会话授予时映射为
+  `auto_write`/`full_access`），子 Worker 权限再按父级钳制。`@reviewer` 通过
+  `workspace_from_worker_id` 只读挂载未合并的隔离 Worker worktree，并在提示中附带确定性的
+  `git diff --stat` 基线；Worker 完成时回填 `changed_files`、解析结构化 `VERDICT:`
+  （`approved`、`changes_requested`、`blocked`、`gap`、`done`），并由宿主执行验证命令，记录真实退出码
+  与有界输出预览。
+- **结构化 Worker 会话与接力。** Worker 会话按结构化轮次存储，复用 Main Session 的条目、工具与用量
+  形态，在内存中按 `segment_id` 合并流式片段并按增量数与时间节流热快照。Worker 详情标签页复用主会话
+  组件渲染多轮对话、逐轮与累计成本、`Task Packet & routing` 详情、diff 查看、失败重试（可覆盖
+  provider/model/effort 切换引擎）、回报 lead 以及 steer/follow-up 输入；Main Session 卡片按状态与
+  verdict 提供一键接力动作。
+- **Playbook、异构避让与定向唤醒。** 内置 `feature-flow`、`review-gate` 与 `parallel-implement`
+  playbook 持久化阶段状态机，支持自动、人工确认与人工合并门控及评审轮次预算。异构避让会避开上游
+  Worker 提供方与 Main Session 提供方的并集，并持久化 `routing_note`。根 Worker 完成后可按策略生成
+  一条去重的宿主定向唤醒轮次，其 `wake_source` 区分 `agent_team_feedback` 与后台任务唤醒，并与
+  `agent_team_wait` 消费去重，时间线渲染来源专属提示条。
+- **Artifacts、用量与插件边界。** 线程 Artifacts（`proj_thread_artifacts`）属于通用宿主：自动推导的
+  与持久化的 Spec/Plan/Report/Doc 条目在唯一 Artifacts 区块合并，可固定为默认交接上下文，并在插件
+  停用后继续可用。Worker 成本跨 follow-up 累计并合入 `GET /api/usage` 的 `sources` 与 `by_agent`
+  （UsagePanel 仅在插件启用或存在历史 Worker 数据时显示来源筛选与 BY AGENT 卡片）。Team Agents、
+  Agent Workers、Playbooks、Task Packet 抽屉、一键接力、异构路由与所有 `agent_team_*` RPC/HTTP/MCP
+  表面均由可热插拔的 `braid.agent-team` 插件门控；停用时隐藏这些撰写器分组与抽屉，历史 Worker 详情
+  以只读形式保留，通用 Artifacts 表面不受影响。Agent Team 插件设置挂在 Settings → Plugins →
+  Agent Team，由 `host.agent_team.*` 桥接提供 Team Agents、Collaboration policy 与 Playbooks 三个
+  标签页。
+
 ## 通信架构设计
 
 Braid 按载荷形态而不是按方便程度划分通道。控制流量小、有序且双向；读取幂等且可缓存；大体积字节
@@ -353,8 +396,8 @@ provider 会话时上报 `supports_session_fork`。OpenCode 上报全部五项�
 
 ### 版本协商与失败行为
 
-双方都声明 `protocol_version` 与 `min_compatible_protocol`，当前 `protocol_version` 为 `3`，
-`min_compatible_protocol` 也为 `3`，`WS_SUBPROTOCOL` 为
+双方都声明 `protocol_version` 与 `min_compatible_protocol`，当前 `protocol_version` 为 `5`，
+`min_compatible_protocol` 也为 `5`，`WS_SUBPROTOCOL` 为
 `braid.v1`。如果宿主要求的最低版本高于客户端所说版本，客户端拒绝该宿主并停止重试；增量字段与未知
 枚举字符串则降级为 `Unknown`，而不是让整帧解码失败。
 
@@ -548,12 +591,13 @@ pnpm --dir desktop pack:win   # Windows x64 NSIS
   Worktrees（受支持时）、Pull requests、Issues 与 Usage 工作工具组成左对齐的纯图标按钮组，
   右侧是 Updates 入口与 Settings，两组之间没有分隔线；工作工具与
   Settings 各有无障碍名称与匹配的 title，Updates 的无障碍名称为 `Updates` 并带有动态状态 title；
-  审批入口保留在撰写器的主机切换器与命令面板中。Settings 是两栏对话框，左栏按
-  顺序列出九个分组 —— Appearance、Composer、Shortcuts、Notifications、Projects、Providers、Hosts、
-  Devices 与 About & Diagnostics —— 右栏按需呈现：主题与 Seasonal Effects 开关、新草稿的撰写器默认值
-  与收藏模型、键盘快捷键、桌面通知偏好、按项目的 Auto worktree、provider 更新、远程宿主管理、带行内
-  撤销确认的已配对设备，以及宿主身份、桌面更新与诊断；Notifications 与 Hosts 分组在浏览器构建中显示
-  桌面端专属提示。
+  审批入口保留在撰写器的主机切换器与命令面板中。Settings 是两栏对话框，System 分组按顺序列出 Appearance、Composer、Shortcuts、Notifications、
+  Network、Projects、Providers、Hosts、CLI & Skills、Devices 与 About & Diagnostics，并在 Plugins
+  分组下挂载已启用插件的设置页（例如 Settings → Plugins → Agent Team，内含 Team Agents、
+  Collaboration policy 与 Playbooks 标签页）；右栏按需呈现：主题与 Seasonal Effects 开关、新草稿的
+  撰写器默认值与收藏模型、键盘快捷键、桌面通知偏好、按项目的 Auto worktree、provider 更新、远程宿主
+  管理、带行内撤销确认的已配对设备，以及宿主身份、桌面更新与诊断；Notifications 与 Hosts 分组在
+  浏览器构建中显示桌面端专属提示。
 - **Provider 维护。** 只有编译内置的描述符可以执行：`codex update`、`claude update`、
   `opencode upgrade` 与 `agy update`。客户端看到确切的命令，并只能通过确认其摘要来启动；一个宿主级槽位串行执行，
   任务上限十五分钟并保留 16 KiB 输出尾部，只有更新后的健康探测达到至少期望的最新版本才报告成功。

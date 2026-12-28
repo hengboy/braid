@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
+use crate::agent_team::{ThreadArtifact, ThreadArtifactKind, ThreadArtifactSource};
 use crate::domain::{
     ActionApproval, BackgroundTaskSummary, CheckpointRecord, Project, QuickActionCommand,
     QuickActionSummary, ReviewNote, Thread, TrustWarning, Turn, TurnUsage, Workspace, WorktreeRisk,
@@ -1004,19 +1005,75 @@ pub struct UsageGroup {
     pub cost: UsageCost,
 }
 
-/// Aggregated turn usage over one trailing period, grouped by provider, model and project.
+wire_enum! {
+    /// Chain that produced one usage record: the Main Session or Agent Team workers.
+    #[ts(export_to = "../../packages/protocol-ts/src/http.d.ts")]
+    UsageSource {
+        MainSession => "main_session",
+        AgentTeam => "agent_team",
+    }
+}
+
+/// Usage and cost totals for one usage source.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/http.d.ts")]
+pub struct UsageSourceUsage {
+    pub source: UsageSource,
+    pub usage: TurnUsage,
+    pub cost: UsageCost,
+}
+
+/// Aggregated turn usage over one trailing period, grouped by source, agent, provider, model and project.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
 #[serde(default)]
 #[ts(export_to = "../../packages/protocol-ts/src/http.d.ts")]
 pub struct UsageSummary {
     pub days: i64,
     pub totals: TurnUsage,
+    /// Source split between Main Session turns and Agent Team workers.
+    #[serde(default)]
+    pub sources: Vec<UsageSourceUsage>,
+    /// Cost distribution keyed by agent id, with `main_session` for Main Session turns.
+    #[serde(default)]
+    pub by_agent: Vec<UsageGroup>,
     pub providers: Vec<UsageGroup>,
     pub models: Vec<UsageGroup>,
     pub projects: Vec<UsageGroup>,
     pub cost: UsageCost,
     pub daily: Vec<UsageBucket>,
     pub weekly: Vec<UsageBucket>,
+}
+
+/// Response body listing persisted thread artifacts.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/http.d.ts")]
+pub struct ThreadArtifactsResponse {
+    pub artifacts: Vec<ThreadArtifact>,
+}
+
+/// Request body to create or update one persisted thread artifact.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/http.d.ts")]
+pub struct UpsertThreadArtifactRequest {
+    pub path: String,
+    pub title: String,
+    pub kind: ThreadArtifactKind,
+    pub source: ThreadArtifactSource,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub source_worker_id: Option<String>,
+    pub pinned: bool,
+}
+
+/// Request body to change the pinned flag of one persisted thread artifact.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/http.d.ts")]
+pub struct SetThreadArtifactPinnedRequest {
+    pub pinned: bool,
 }
 
 /// One open pull request of a project.

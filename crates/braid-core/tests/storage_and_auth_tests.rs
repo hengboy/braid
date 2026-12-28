@@ -1256,8 +1256,8 @@ async fn legacy_turn_outputs_decode_as_empty_and_migration_survives_reopen() {
         .await
         .expect("applied migration count");
     assert_eq!(
-        applied, 41,
-        "all forty-one migrations must be recorded once"
+        applied, 42,
+        "all forty-two migrations must be recorded once"
     );
     let versions = second
         .read_string_column("SELECT version FROM _sqlx_migrations ORDER BY version")
@@ -1306,9 +1306,10 @@ async fn legacy_turn_outputs_decode_as_empty_and_migration_survives_reopen() {
             "38".to_string(),
             "39".to_string(),
             "40".to_string(),
-            "41".to_string()
+            "41".to_string(),
+            "42".to_string()
         ],
-        "all forty-one migrations must be recorded once"
+        "all forty-two migrations must be recorded once"
     );
 
     let decoded = second
@@ -1755,8 +1756,8 @@ async fn migration_0003_adds_all_phase2_schema_objects() {
             .read_scalar_i64("SELECT COUNT(*) FROM _sqlx_migrations WHERE success = 1")
             .await
             .expect("migration count"),
-        41,
-        "all forty-one migrations must be recorded"
+        42,
+        "all forty-two migrations must be recorded"
     );
 }
 
@@ -3999,6 +4000,107 @@ async fn migration_adds_defaulted_thread_fork_link_and_legacy_row_stays_readable
             .expect("defaulted fork link count"),
         1,
         "a legacy thread must read as unlinked"
+    );
+}
+
+#[tokio::test]
+async fn migration_0042_renames_agent_team_storage_and_adds_v5_columns() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let storage = open_storage(dir.path()).await;
+
+    let tables = storage
+        .read_string_column(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN \
+             ('agent_team_role_profiles', 'proj_agent_team_runs', 'agent_team_agent_profiles', \
+              'proj_agent_team_workers', 'proj_agent_team_worker_turns', \
+              'proj_agent_team_playbook_runs', 'proj_thread_artifacts') ORDER BY name",
+        )
+        .await
+        .expect("agent team table list");
+    for removed in ["agent_team_role_profiles", "proj_agent_team_runs"] {
+        assert!(
+            !tables.iter().any(|name| name == removed),
+            "{removed} must be renamed away by migration 0042"
+        );
+    }
+    for added in [
+        "agent_team_agent_profiles",
+        "proj_agent_team_workers",
+        "proj_agent_team_worker_turns",
+        "proj_agent_team_playbook_runs",
+        "proj_thread_artifacts",
+    ] {
+        assert!(
+            tables.iter().any(|name| name == added),
+            "{added} must exist after migration 0042"
+        );
+    }
+
+    let profile_key = storage
+        .read_string_column(
+            "SELECT name FROM pragma_table_info('agent_team_agent_profiles') WHERE pk = 1",
+        )
+        .await
+        .expect("agent profile primary key");
+    assert_eq!(profile_key, vec!["agent_id".to_owned()]);
+
+    let profile_columns = columns_of(&storage, "agent_team_agent_profiles").await;
+    for column in ["agent_id", "can_delegate", "max_child_depth"] {
+        assert!(
+            profile_columns.iter().any(|name| name == column),
+            "agent profile column {column} missing"
+        );
+    }
+
+    let worker_columns = columns_of(&storage, "proj_agent_team_workers").await;
+    for column in [
+        "worker_id",
+        "short_id",
+        "agent_id",
+        "parent_worker_id",
+        "total_usage_json",
+        "routing_note",
+        "verification_results_json",
+        "playbook_run_id",
+        "turn_count",
+        "consumed_by_wait",
+    ] {
+        assert!(
+            worker_columns.iter().any(|name| name == column),
+            "worker column {column} missing"
+        );
+    }
+    for removed in ["run_id", "role_id", "parent_run_id"] {
+        assert!(
+            !worker_columns.iter().any(|name| name == removed),
+            "worker column {removed} must be renamed away"
+        );
+    }
+
+    let item_columns = columns_of(&storage, "proj_agent_team_items").await;
+    assert!(item_columns.iter().any(|name| name == "worker_id"));
+    assert!(!item_columns.iter().any(|name| name == "run_id"));
+
+    let approval_columns = columns_of(&storage, "proj_approvals").await;
+    assert!(
+        approval_columns
+            .iter()
+            .any(|name| name == "agent_team_worker_id")
+    );
+    assert!(approval_columns.iter().any(|name| name == "worker_turn_id"));
+    assert!(
+        !approval_columns
+            .iter()
+            .any(|name| name == "agent_team_run_id")
+    );
+
+    let turn_columns = columns_of(&storage, "proj_turns").await;
+    assert!(turn_columns.iter().any(|name| name == "wake_source"));
+    let thread_columns = columns_of(&storage, "proj_threads").await;
+    assert!(
+        thread_columns
+            .iter()
+            .any(|name| name == "context_usage_json")
     );
 }
 

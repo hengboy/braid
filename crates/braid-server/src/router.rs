@@ -54,6 +54,7 @@ use crate::api_preview;
 use crate::api_projects;
 use crate::api_provider_quota;
 use crate::api_review_notes;
+use crate::api_thread_artifacts;
 use crate::api_threads;
 use crate::api_usage;
 use crate::api_worktree_config;
@@ -543,10 +544,19 @@ fn build_router_with_browser(state: Arc<ServerState>) -> (Router, Arc<BrowserGat
             "/browser/subagents/{run_id}/stop",
             post(api_browser::stop_subagent),
         )
-        .route("/agent_team/roles", get(api_agent_team::list_roles))
+        .route("/agent_team/agents", get(api_agent_team::list_agents))
+        .route("/agent_team/playbooks", get(api_agent_team::list_playbooks))
         .route(
-            "/threads/{thread_id}/agent-team-runs/{run_id}/diff",
-            get(api_agent_team::agent_team_run_diff),
+            "/threads/{thread_id}/agent-team-workers/{worker_id}/diff",
+            get(api_agent_team::agent_team_worker_diff),
+        )
+        .route(
+            "/threads/{thread_id}/artifacts",
+            get(api_thread_artifacts::list).post(api_thread_artifacts::upsert),
+        )
+        .route(
+            "/threads/{thread_id}/artifacts/{artifact_id}",
+            patch(api_thread_artifacts::set_pinned).delete(api_thread_artifacts::delete),
         )
         .route("/plugins", get(api_plugins::list))
         .route("/plugins/validate", post(api_plugins::validate))

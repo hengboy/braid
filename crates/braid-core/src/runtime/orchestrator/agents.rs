@@ -1040,7 +1040,7 @@ impl Actor {
             thread_id: thread_id.to_owned(),
             turn_id: turn_id.to_owned(),
             subagent_id: None,
-            agent_team_run_id: None,
+            agent_team_worker_id: None,
             kind,
             status: ApprovalStatus::Pending,
             request: request.clone(),
@@ -1052,13 +1052,13 @@ impl Actor {
         let mut transaction = self.storage.begin_write().await?;
         sqlx::query(
             "INSERT INTO proj_approvals \
-             (approval_id, thread_id, turn_id, agent_team_run_id, kind, status, request_json, created_at) \
+             (approval_id, thread_id, turn_id, agent_team_worker_id, kind, status, request_json, created_at) \
              VALUES (?, ?, ?, ?, ?, 'pending', ?, ?)",
         )
         .bind(&approval_id)
         .bind(thread_id)
         .bind(turn_id)
-        .bind(approval.agent_team_run_id.as_deref())
+        .bind(approval.agent_team_worker_id.as_deref())
         .bind(kind.as_str())
         .bind(serde_json::to_string(&request)?)
         .bind(now)
@@ -1367,7 +1367,7 @@ impl Actor {
             thread_id: thread_id.to_owned(),
             turn_id: turn_id.to_owned(),
             subagent_id: Some(subagent_id),
-            agent_team_run_id: None,
+            agent_team_worker_id: None,
             kind,
             status: ApprovalStatus::Pending,
             request: request.clone(),
@@ -1379,7 +1379,7 @@ impl Actor {
         let mut transaction = self.storage.begin_write().await?;
         sqlx::query(
             "INSERT INTO proj_approvals \
-             (approval_id, thread_id, turn_id, subagent_id, agent_team_run_id, kind, status, \
+             (approval_id, thread_id, turn_id, subagent_id, agent_team_worker_id, kind, status, \
               request_json, created_at) \
              VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?)",
         )
@@ -1387,7 +1387,7 @@ impl Actor {
         .bind(thread_id)
         .bind(turn_id)
         .bind(approval.subagent_id.as_deref())
-        .bind(approval.agent_team_run_id.as_deref())
+        .bind(approval.agent_team_worker_id.as_deref())
         .bind(kind.as_str())
         .bind(serde_json::to_string(&request)?)
         .bind(now)

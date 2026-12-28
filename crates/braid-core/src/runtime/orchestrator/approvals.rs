@@ -117,19 +117,20 @@ impl Actor {
         } else {
             None
         };
-        if let Some(agent_team_run_id) = approval.agent_team_run_id.clone() {
-            let run = super::agent_team::load_agent_team_run_in_tx(transaction, &agent_team_run_id)
-                .await?;
-            let actionable = run
+        if let Some(agent_team_worker_id) = approval.agent_team_worker_id.clone() {
+            let worker =
+                super::agent_team::load_agent_team_worker_in_tx(transaction, &agent_team_worker_id)
+                    .await?;
+            let actionable = worker
                 .as_ref()
-                .is_some_and(|run| !agent_team_run_is_terminal(run.status));
+                .is_some_and(|worker| !agent_team_worker_is_terminal(worker.status));
             if !actionable {
                 cancel_late_approval(transaction, &mut approval, &decision, client_id, now).await?;
                 let mut outcome = Outcome::accepted(approval.thread_id.clone());
                 outcome.data = json!({
                     "status": "cancelled",
                     "no_longer_actionable": true,
-                    "agent_team_run_id": agent_team_run_id,
+                    "agent_team_worker_id": agent_team_worker_id,
                 });
                 outcome.events.push((
                     "approval_resolved",
@@ -156,31 +157,61 @@ impl Actor {
                     approval: approval.clone(),
                 },
             ));
-            if let Some(mut run) = run
-                && run.status == AgentTeamRunStatus::WaitingApproval
+            if let Some(mut worker) = worker
+                && worker.status == AgentTeamWorkerStatus::WaitingApproval
             {
-                sqlx::query(
-                    "UPDATE proj_agent_team_runs SET status = 'running' \
-                     WHERE run_id = ? AND status = 'waiting_approval'",
+                let affected = sqlx::query(
+                    "UPDATE proj_agent_team_workers SET status = 'running' \
+                     WHERE worker_id = ? AND status = 'waiting_approval'",
                 )
-                .bind(&agent_team_run_id)
+                .bind(&agent_team_worker_id)
                 .execute(&mut **transaction)
-                .await?;
-                run.status = AgentTeamRunStatus::Running;
-                outcome.events.push((
-                    "agent_team_run_updated",
-                    ServerEvent::AgentTeamRunUpdated { run },
-                ));
+                .await?
+                .rows_affected();
+                if affected > 0 {
+                    worker.status = AgentTeamWorkerStatus::Running;
+                    outcome.events.push((
+                        "agent_team_worker_updated",
+                        ServerEvent::AgentTeamWorkerUpdated {
+                            worker: worker.clone(),
+                        },
+                    ));
+                }
+                let turn_sql = format!(
+                    "SELECT {} FROM proj_agent_team_worker_turns \
+                     WHERE worker_id = ? AND status = 'waiting_approval' \
+                     ORDER BY ordinal DESC LIMIT 1",
+                    crate::storage::agent_team::AGENT_TEAM_WORKER_TURN_COLUMNS
+                );
+                if let Some(row) = sqlx::query(AssertSqlSafe(turn_sql))
+                    .bind(&agent_team_worker_id)
+                    .fetch_optional(&mut **transaction)
+                    .await?
+                {
+                    let mut turn =
+                        crate::storage::agent_team::agent_team_worker_turn_from_row(&row)?;
+                    turn.status = braid_protocol::domain::TurnStatus::Running;
+                    crate::storage::agent_team::write_agent_team_worker_turn_on(
+                        transaction,
+                        &turn,
+                        true,
+                    )
+                    .await?;
+                    outcome.events.push((
+                        "agent_team_worker_turn_updated",
+                        ServerEvent::AgentTeamWorkerTurnUpdated { turn },
+                    ));
+                }
             }
             outcome.actions.push(Action::AgentTeamRespondApproval {
-                run_id: agent_team_run_id.clone(),
+                worker_id: agent_team_worker_id.clone(),
                 request_id,
                 decision,
             });
             outcome.data = json!({
                 "status": reply_status,
                 "already_resolved": false,
-                "agent_team_run_id": agent_team_run_id,
+                "agent_team_worker_id": agent_team_worker_id,
             });
             return Ok(outcome);
         }

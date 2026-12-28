@@ -27,8 +27,8 @@ wire_enum! {
         ThreadWakeup => "thread:wakeup",
         #[serde(rename = "agent:spawn")]
         AgentSpawn => "agent:spawn",
-        #[serde(rename = "role:orchestrate")]
-        RoleOrchestrate => "role:orchestrate",
+        #[serde(rename = "agent:orchestrate")]
+        AgentOrchestrate => "agent:orchestrate",
         #[serde(rename = "worktree:manage")]
         WorktreeManage => "worktree:manage",
         #[serde(rename = "approval:request")]
@@ -361,12 +361,12 @@ pub struct PluginMcpServerContribution {
     pub args: Vec<String>,
 }
 
-/// One Agent Team role a plugin contributes.
+/// One Agent Team agent a plugin contributes.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
 #[serde(default)]
 #[ts(export_to = "../../packages/protocol-ts/src/plugin.d.ts")]
-pub struct PluginRoleContribution {
-    pub role_id: String,
+pub struct PluginAgentContribution {
+    pub agent_id: String,
     pub display_name: String,
     pub can_delegate: bool,
     pub max_child_depth: u32,
@@ -393,7 +393,7 @@ pub struct PluginReleaseNote {
     pub changelog: String,
 }
 
-/// Every UI, command, MCP and role surface a plugin contributes.
+/// Every UI, command, MCP and agent surface a plugin contributes.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
 #[serde(default)]
 #[ts(export_to = "../../packages/protocol-ts/src/plugin.d.ts")]
@@ -404,7 +404,7 @@ pub struct PluginContributions {
     pub composer_mentions: Vec<String>,
     pub commands: Vec<PluginCommandContribution>,
     pub mcp_servers: Vec<PluginMcpServerContribution>,
-    pub roles: Vec<PluginRoleContribution>,
+    pub agents: Vec<PluginAgentContribution>,
     pub skills: Vec<PluginSkillContribution>,
 }
 

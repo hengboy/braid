@@ -1,0 +1,141 @@
+//! Generic persisted thread artifact HTTP endpoints.
+//!
+//! Thread artifacts belong to the generic thread/session model, so these endpoints stay available
+//! even while the `braid.agent-team` plugin is disabled. Reads list persisted rows, upserts merge
+//! by explicit id or path, PATCH toggles the pinned flag and DELETE removes one row.
+
+use std::sync::Arc;
+
+use axum::Json;
+use axum::extract::{Path as UrlPath, State};
+use axum::http::StatusCode;
+use braid_protocol::error::ErrorCode;
+use braid_protocol::http::{
+    ErrorBody, SetThreadArtifactPinnedRequest, ThreadArtifactsResponse, UpsertThreadArtifactRequest,
+};
+use braid_protocol::rpc::{
+    Command, CommandEnvelope, CommandStatus, ThreadArtifactDeleteParams,
+    ThreadArtifactDeleteResult, ThreadArtifactSetPinnedParams, ThreadArtifactSetPinnedResult,
+    ThreadArtifactUpsertParams, ThreadArtifactUpsertResult,
+};
+use serde_json::Value;
+
+use crate::router::ApiError;
+use crate::state::ServerState;
+
+/// List the persisted artifacts of one generic thread, oldest first.
+pub(crate) async fn list(
+    State(state): State<Arc<ServerState>>,
+    UrlPath(thread_id): UrlPath<String>,
+) -> Result<Json<ThreadArtifactsResponse>, ApiError> {
+    if state.storage.get_thread(&thread_id).await?.is_none() {
+        return Err(ApiError::not_found("thread not found"));
+    }
+    let artifacts = state.storage.list_thread_artifacts(&thread_id).await?;
+    Ok(Json(ThreadArtifactsResponse { artifacts }))
+}
+
+/// Create or update one persisted artifact of a generic thread.
+pub(crate) async fn upsert(
+    State(state): State<Arc<ServerState>>,
+    UrlPath(thread_id): UrlPath<String>,
+    Json(request): Json<UpsertThreadArtifactRequest>,
+) -> Result<Json<braid_protocol::agent_team::ThreadArtifact>, ApiError> {
+    let data = submit_artifact_command(
+        &state,
+        Command::ThreadArtifactUpsert(ThreadArtifactUpsertParams {
+            thread_id,
+            artifact_id: None,
+            path: request.path,
+            title: request.title,
+            kind: request.kind,
+            source: request.source,
+            source_worker_id: request.source_worker_id,
+            pinned: request.pinned,
+        }),
+    )
+    .await?;
+    let result: ThreadArtifactUpsertResult = decode_result(data)?;
+    Ok(Json(result.artifact))
+}
+
+/// Change the pinned flag of one persisted thread artifact.
+pub(crate) async fn set_pinned(
+    State(state): State<Arc<ServerState>>,
+    UrlPath((thread_id, artifact_id)): UrlPath<(String, String)>,
+    Json(request): Json<SetThreadArtifactPinnedRequest>,
+) -> Result<Json<braid_protocol::agent_team::ThreadArtifact>, ApiError> {
+    let data = submit_artifact_command(
+        &state,
+        Command::ThreadArtifactSetPinned(ThreadArtifactSetPinnedParams {
+            thread_id,
+            artifact_id,
+            pinned: request.pinned,
+        }),
+    )
+    .await?;
+    let result: ThreadArtifactSetPinnedResult = decode_result(data)?;
+    Ok(Json(result.artifact))
+}
+
+/// Delete one persisted thread artifact.
+pub(crate) async fn delete(
+    State(state): State<Arc<ServerState>>,
+    UrlPath((thread_id, artifact_id)): UrlPath<(String, String)>,
+) -> Result<StatusCode, ApiError> {
+    let data = submit_artifact_command(
+        &state,
+        Command::ThreadArtifactDelete(ThreadArtifactDeleteParams {
+            thread_id,
+            artifact_id,
+        }),
+    )
+    .await?;
+    let _: ThreadArtifactDeleteResult = decode_result(data)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn submit_artifact_command(state: &ServerState, command: Command) -> Result<Value, ApiError> {
+    let response = state
+        .runtime
+        .submit(CommandEnvelope {
+            command_id: uuid::Uuid::now_v7().to_string(),
+            command,
+        })
+        .await?;
+    match response.status {
+        CommandStatus::Accepted | CommandStatus::AlreadyAccepted => Ok(response.data),
+        _ => Err(match response.error {
+            Some(error) => api_error_from_body(error),
+            None => ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                ErrorCode::Internal,
+                "thread artifact command was rejected",
+            ),
+        }),
+    }
+}
+
+fn decode_result<T: serde::de::DeserializeOwned>(data: Value) -> Result<T, ApiError> {
+    serde_json::from_value(data).map_err(|error| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            ErrorCode::Internal,
+            format!("invalid thread artifact response: {error}"),
+        )
+    })
+}
+
+fn api_error_from_body(body: ErrorBody) -> ApiError {
+    let status = match body.code {
+        ErrorCode::NotFound => StatusCode::NOT_FOUND,
+        ErrorCode::ValidationFailed | ErrorCode::InvalidRequest => StatusCode::BAD_REQUEST,
+        ErrorCode::Conflict | ErrorCode::InvalidState => StatusCode::CONFLICT,
+        ErrorCode::Forbidden => StatusCode::FORBIDDEN,
+        ErrorCode::Unauthenticated => StatusCode::UNAUTHORIZED,
+        ErrorCode::RateLimited => StatusCode::TOO_MANY_REQUESTS,
+        ErrorCode::PayloadTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    ApiError::new(status, body.code, body.message)
+}

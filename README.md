@@ -250,6 +250,59 @@ fallback; an older client ignores the new projections. Native subagent parity is
 fixtures, and the live CLI suites remain the optional layer that would prove provider behaviour
 against authenticated binaries.
 
+## Agent Team workflow
+
+Protocol v5 (`PROTOCOL_VERSION = 5`, `MIN_COMPATIBLE_PROTOCOL = 5`) unifies the vocabulary around
+three concepts: an **Agent** is a configured team member (built-in `scout`, `implementer`,
+`reviewer` and read-only `orchestrator`, or a custom Agent), an **Agent Worker** is one running
+instance attached to a thread, and a **Playbook** is a persisted collaboration state machine. The
+legacy role/run wire and database names, and the legacy role mention syntax, are gone without a
+compatibility shim; migration `0042_agent_team_v5.sql` renames the profile/worker tables and adds
+`proj_agent_team_worker_turns`, `proj_agent_team_playbook_runs` and the generic host
+`proj_thread_artifacts` table.
+
+- **Composer mentions and quick dispatch.** The `@` menu groups Team Agents, Playbooks, Agent
+  Workers, Artifacts & Files, and a divider-isolated Skills & Commands group. A line-start
+  `@<agent>` quick-dispatches an Agent Worker with the edited Task Packet (context checkboxes,
+  engine override, isolation mode, read/write scope, verify commands), keeps draft attachments and
+  records a lightweight Main Session delegation turn; a line-start `@<playbook>` starts a playbook;
+  a line-start `@worker:<short_id>` steers or follows up a worker; inline mentions stay ordinary
+  Main Session messages with worker references folded into `upstream_worker_ids`. The Task Packet
+  drawer sits collapsed above the composer, expands on demand and dismisses through the shared
+  Escape layer.
+- **Isolation, review and verification.** The permission matrix combines Agent capability with the
+  session permission ceiling: `scout` and `reviewer` are always read-only, `implementer` resolves to
+  `isolated_write` under Supervised and `AutoAcceptEdits` (and `auto_write`/`full_access` only when
+  the session grants them), and child workers clamp to their parent. `@reviewer` mounts an unmerged
+  isolated worker worktree read-only via `workspace_from_worker_id` and receives the deterministic
+  `git diff --stat` baseline; worker completions backfill `changed_files`, parse a structured
+  `VERDICT:` (`approved`, `changes_requested`, `blocked`, `gap`, `done`) and run host-executed
+  verification commands with real exit codes and bounded output previews.
+- **Structured worker conversations and relay.** Each worker conversation is stored as structured
+  turns reusing the Main Session item, tool and usage shapes, with segment-merged in-memory hot
+  snapshots throttled by delta count and time. The worker detail tab renders those turns with the
+  shared conversation components, per-turn and cumulative cost, `Task Packet & routing` details,
+  diff view, failed-worker retry (optionally switching provider/model/effort), handoff to lead, and
+  steer/follow-up inputs; Main Session cards expose status/verdict-aware one-click relay actions.
+- **Playbooks, heterogeneous routing and directed wakes.** Built-in `feature-flow`, `review-gate`
+  and `parallel-implement` playbooks persist stages with automatic, human-confirm and human-merge
+  gates and a review-round budget. Heterogeneous routing avoids the union of upstream worker
+  providers and the Main Session provider and records a `routing_note`. Finished root workers may
+  create one deduplicated host-directed wake turn whose `wake_source` distinguishes
+  `agent_team_feedback` from background-task wakes and deduplicates against `agent_team_wait`
+  consumption, and the timeline renders a source-specific banner.
+- **Artifacts, usage and plugin boundary.** Thread Artifacts (`proj_thread_artifacts`) belong to the
+  generic host: auto-derived and persisted Spec/Plan/Report/Doc entries merge in one Artifacts
+  section, pin as default handoff context and remain available while the plugin is disabled. Worker
+  cost accumulates across follow-ups and is merged into `GET /api/usage` as `sources` and
+  `by_agent` (with UsagePanel source filtering and BY AGENT cards shown only when the plugin is
+  enabled or historical worker data exists). Team Agents, Agent Workers, Playbooks, the Task Packet
+  drawer, relay actions, heterogeneous routing and every `agent_team_*` RPC/HTTP/MCP surface are
+  gated by the hot-pluggable `braid.agent-team` plugin; disabling it hides those composer groups and
+  the drawer, keeps historical Worker detail read-only, and leaves the generic Artifacts surface
+  intact. Settings → Plugins → Agent Team hosts the plugin's Team Agents, Collaboration policy and
+  Playbooks tabs through the `host.agent_team.*` bridge.
+
 ## Communication architecture design
 
 Braid splits its surfaces by payload shape, not by convenience. Control traffic is small, ordered
@@ -414,7 +467,7 @@ outcome. A live subagent reuses the same command path through `subagent_steer` a
 ### Versioning and failure behaviour
 
 Both sides declare `protocol_version` and `min_compatible_protocol`; currently
-`protocol_version` is `3` and `min_compatible_protocol` is `3`, and `WS_SUBPROTOCOL` is
+`protocol_version` is `5` and `min_compatible_protocol` is `5`, and `WS_SUBPROTOCOL` is
 `braid.v1`. A client refuses a host whose minimum is higher than the version it
 speaks and stops retrying that host, while additive fields and unknown enum strings degrade to
 `Unknown` instead of failing a decode.
@@ -650,12 +703,14 @@ Archived section above the footer.
   Usage as a left-aligned group of icon-only buttons, with the right-aligned Updates entry beside
   Settings and no divider between the groups; the work tools and Settings each have an accessible
   name and a matching title, while Updates has the accessible name `Updates` and a dynamic status
-  title; approvals stay reachable from the composer host switcher and the command palette. Settings is a two-pane dialog with nine categories — Appearance, Composer,
-  Shortcuts, Notifications, Projects, Providers, Hosts, Devices and About & Diagnostics — holding the
-  theme and Seasonal Effects switches, new-draft composer defaults and favorite models, keyboard
-  chords, desktop notification preferences, per-project Auto worktree, provider updates, remote-host
-  management, paired devices with inline revoke confirmation, and host identity, desktop updates and
-  diagnostics; the notification and host-management groups show a browser build a desktop-only notice.
+  title; approvals stay reachable from the composer host switcher and the command palette. Settings is a two-pane dialog whose System section lists Appearance, Composer, Shortcuts,
+  Notifications, Network, Projects, Providers, Hosts, CLI & Skills, Devices and About & Diagnostics,
+  plus a Plugins group for active plugin settings sections such as Settings → Plugins → Agent Team
+  (Team Agents, Collaboration policy and Playbooks tabs). It holds the theme and Seasonal Effects
+  switches, new-draft composer defaults and favorite models, keyboard chords, desktop notification
+  preferences, per-project Auto worktree, provider updates, remote-host management, paired devices
+  with inline revoke confirmation, and host identity, desktop updates and diagnostics; the
+  notification and host-management groups show a browser build a desktop-only notice.
 - **Provider maintenance.** Only compiled descriptors can run: `codex update`, `claude update`,
   `opencode upgrade` and `agy update`. A client sees the exact command and starts it only by
   confirming its digest;

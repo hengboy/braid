@@ -270,7 +270,7 @@ fn rejects_execution_escalation_and_unsafe_entries() {
 
     for capability in [
         "agent:spawn",
-        "role:orchestrate",
+        "agent:orchestrate",
         "worktree:manage",
         "thread:wakeup",
     ] {

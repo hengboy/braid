@@ -1285,7 +1285,7 @@ async fn thread_fork_does_not_copy_context_usage() {
     rig.storage
         .execute_write(&format!(
             "UPDATE proj_threads SET context_usage_json = '{}' WHERE thread_id = '{}'",
-            json!({ "used_tokens": 4000, "window_tokens": 100000 }).to_string(),
+            json!({ "used_tokens": 4000, "window_tokens": 100000 }),
             rig.tid.replace('\'', "''")
         ))
         .await

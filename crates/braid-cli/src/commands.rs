@@ -40,7 +40,7 @@ pub enum ClientAction {
         #[command(subcommand)]
         action: SkillsAction,
     },
-    /// Manage Agent Team child runs on a running-host thread.
+    /// Manage Agent Team agents, playbooks and workers on a running-host thread.
     AgentTeam {
         #[command(subcommand)]
         action: AgentTeamAction,
@@ -185,12 +185,17 @@ pub enum CheckpointAction {
 
 #[derive(Debug, clap::Subcommand)]
 pub enum AgentTeamAction {
-    /// List effective global Agent Team roles.
-    Roles {
+    /// List effective global Agent Team agents.
+    Agents {
         #[arg(long)]
         json: bool,
     },
-    /// Spawn one Agent Team child run on a thread.
+    /// List built-in and custom Agent Team playbooks.
+    Playbooks {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Spawn one Agent Worker on a thread.
     Spawn {
         #[arg(long)]
         thread: String,
@@ -199,8 +204,8 @@ pub enum AgentTeamAction {
             conflicts_with = "provider",
             required_unless_present = "provider"
         )]
-        role: Option<String>,
-        #[arg(long, conflicts_with = "role", required_unless_present = "role")]
+        agent: Option<String>,
+        #[arg(long, conflicts_with = "agent", required_unless_present = "agent")]
         provider: Option<String>,
         #[arg(long)]
         goal: String,
@@ -215,55 +220,60 @@ pub enum AgentTeamAction {
             value_parser = ["read_only", "auto_write", "isolated_write", "full_access"]
         )]
         permission: Option<String>,
+        #[arg(
+            long,
+            value_parser = ["shared_read", "shared_write", "isolated_worktree"]
+        )]
+        isolation: Option<String>,
         #[arg(long)]
         wait: bool,
         #[arg(long)]
         json: bool,
     },
-    /// Show Agent Team child runs of a thread.
-    Status {
+    /// Show Agent Workers of a thread.
+    Workers {
         #[arg(long)]
         thread: String,
         #[arg(long)]
-        run: Option<String>,
+        worker: Option<String>,
         #[arg(long)]
         json: bool,
     },
-    /// Send a live steering message to an Agent Team child run.
+    /// Send a live steering message to an Agent Worker.
     Steer {
         #[arg(long)]
         thread: String,
         #[arg(long)]
-        run: String,
+        worker: String,
         #[arg(long)]
         text: String,
         #[arg(long)]
         json: bool,
     },
-    /// Cancel an Agent Team child run.
+    /// Cancel an Agent Worker.
     Cancel {
         #[arg(long)]
         thread: String,
         #[arg(long)]
-        run: String,
+        worker: String,
         #[arg(long)]
         json: bool,
     },
-    /// Merge an isolated Agent Team child run worktree.
+    /// Merge an isolated Agent Worker worktree.
     Merge {
         #[arg(long)]
         thread: String,
         #[arg(long)]
-        run: String,
+        worker: String,
         #[arg(long)]
         json: bool,
     },
-    /// Discard an isolated Agent Team child run worktree.
+    /// Discard an isolated Agent Worker worktree.
     Discard {
         #[arg(long)]
         thread: String,
         #[arg(long)]
-        run: String,
+        worker: String,
         #[arg(long)]
         json: bool,
     },
@@ -294,9 +304,10 @@ fn wants_json(action: &ClientAction) -> bool {
         } => *json,
         ClientAction::Skills { action } => skills::wants_json(action),
         ClientAction::AgentTeam { action } => match action {
-            AgentTeamAction::Roles { json, .. }
+            AgentTeamAction::Agents { json, .. }
+            | AgentTeamAction::Playbooks { json, .. }
             | AgentTeamAction::Spawn { json, .. }
-            | AgentTeamAction::Status { json, .. }
+            | AgentTeamAction::Workers { json, .. }
             | AgentTeamAction::Steer { json, .. }
             | AgentTeamAction::Cancel { json, .. }
             | AgentTeamAction::Merge { json, .. }
@@ -638,36 +649,43 @@ async fn run_thread(action: ThreadAction, data_dir: &Path) -> Result<Value, CliE
 async fn run_agent_team(action: AgentTeamAction, data_dir: &Path) -> Result<Value, CliError> {
     let endpoint = HostEndpoint::discover(data_dir)?;
     match action {
-        AgentTeamAction::Roles { .. } => {
+        AgentTeamAction::Agents { .. } => {
             let http = Http::new(endpoint)?;
-            let response = http.get("/api/agent_team/roles").await?;
-            Ok(response.get("roles").cloned().unwrap_or(json!([])))
+            let response = http.get("/api/agent_team/agents").await?;
+            Ok(response.get("agents").cloned().unwrap_or(json!([])))
+        }
+        AgentTeamAction::Playbooks { .. } => {
+            let http = Http::new(endpoint)?;
+            let response = http.get("/api/agent_team/playbooks").await?;
+            Ok(response.get("playbooks").cloned().unwrap_or(json!([])))
         }
         AgentTeamAction::Spawn {
             thread,
-            role,
+            agent,
             provider,
             goal,
             title,
             model,
             effort,
             permission,
+            isolation,
             wait,
             ..
         } => {
             let mut rpc = RpcSession::connect(&endpoint).await?;
             let target = json!({
-                "role_id": role,
+                "agent_id": agent,
                 "provider": provider,
                 "model": model,
                 "reasoning_effort": effort,
                 "permission_policy": permission,
+                "isolation_mode": isolation,
                 "title": title,
                 "task_packet": { "goal": goal },
             });
             let mut result = rpc
                 .request(
-                    "agent_team_run_spawn",
+                    "agent_team_worker_spawn",
                     json!({
                         "thread_id": thread,
                         "parent_turn_id": null,
@@ -677,113 +695,125 @@ async fn run_agent_team(action: AgentTeamAction, data_dir: &Path) -> Result<Valu
                 )
                 .await?;
             if wait {
-                let run_ids = result
-                    .get("runs")
+                let worker_ids = result
+                    .get("workers")
                     .and_then(Value::as_array)
-                    .map(|runs| {
-                        runs.iter()
-                            .filter_map(|run| run.get("run_id").and_then(Value::as_str))
+                    .map(|workers| {
+                        workers
+                            .iter()
+                            .filter_map(|worker| worker.get("worker_id").and_then(Value::as_str))
                             .map(str::to_owned)
                             .collect::<Vec<_>>()
                     })
                     .unwrap_or_default();
-                let waited =
-                    wait_agent_team_runs(&mut rpc, &thread, &run_ids, Duration::from_secs(300))
-                        .await?;
-                result["runs"] = waited;
+                let waited = wait_agent_team_workers(
+                    &mut rpc,
+                    &thread,
+                    &worker_ids,
+                    Duration::from_secs(300),
+                )
+                .await?;
+                result["workers"] = waited;
             }
             Ok(result)
         }
-        AgentTeamAction::Status { thread, run, .. } => {
+        AgentTeamAction::Workers { thread, worker, .. } => {
             let mut rpc = RpcSession::connect(&endpoint).await?;
             let snapshot = rpc.subscribe_snapshot(&thread).await?;
-            let runs = snapshot
-                .get("agent_team_runs")
+            let workers = snapshot
+                .get("agent_team_workers")
                 .cloned()
                 .unwrap_or(json!([]));
-            if let Some(run_id) = run {
-                let selected = runs
+            if let Some(worker_id) = worker {
+                let selected = workers
                     .as_array()
                     .and_then(|rows| {
                         rows.iter().find(|row| {
-                            row.get("run_id").and_then(Value::as_str) == Some(run_id.as_str())
+                            row.get("worker_id").and_then(Value::as_str) == Some(worker_id.as_str())
                         })
                     })
                     .cloned()
                     .ok_or_else(|| {
                         CliError::new(
                             "not_found",
-                            format!("agent_team run `{run_id}` was not found on thread `{thread}`"),
+                            format!(
+                                "agent_team worker `{worker_id}` was not found on thread `{thread}`"
+                            ),
                         )
                     })?;
                 Ok(selected)
             } else {
-                Ok(json!({ "thread_id": thread, "runs": runs }))
+                Ok(json!({ "thread_id": thread, "workers": workers }))
             }
         }
         AgentTeamAction::Steer {
-            thread, run, text, ..
+            thread,
+            worker,
+            text,
+            ..
         } => {
             let mut rpc = RpcSession::connect(&endpoint).await?;
             rpc.request(
-                "agent_team_run_steer",
-                json!({ "thread_id": thread, "run_id": run, "text": text }),
+                "agent_team_worker_steer",
+                json!({ "thread_id": thread, "worker_id": worker, "text": text }),
             )
             .await
         }
-        AgentTeamAction::Cancel { thread, run, .. } => {
+        AgentTeamAction::Cancel { thread, worker, .. } => {
             let mut rpc = RpcSession::connect(&endpoint).await?;
             rpc.request(
-                "agent_team_run_cancel",
-                json!({ "thread_id": thread, "run_id": run }),
+                "agent_team_worker_cancel",
+                json!({ "thread_id": thread, "worker_id": worker }),
             )
             .await
         }
-        AgentTeamAction::Merge { thread, run, .. } => {
+        AgentTeamAction::Merge { thread, worker, .. } => {
             let mut rpc = RpcSession::connect(&endpoint).await?;
             rpc.request(
                 "agent_team_worktree_merge",
-                json!({ "thread_id": thread, "run_id": run }),
+                json!({ "thread_id": thread, "worker_id": worker }),
             )
             .await
         }
-        AgentTeamAction::Discard { thread, run, .. } => {
+        AgentTeamAction::Discard { thread, worker, .. } => {
             let mut rpc = RpcSession::connect(&endpoint).await?;
             rpc.request(
                 "agent_team_worktree_discard",
-                json!({ "thread_id": thread, "run_id": run }),
+                json!({ "thread_id": thread, "worker_id": worker }),
             )
             .await
         }
     }
 }
 
-async fn wait_agent_team_runs(
+async fn wait_agent_team_workers(
     rpc: &mut RpcSession,
     thread_id: &str,
-    run_ids: &[String],
+    worker_ids: &[String],
     timeout: Duration,
 ) -> Result<Value, CliError> {
-    if run_ids.is_empty() {
+    if worker_ids.is_empty() {
         return Ok(json!([]));
     }
     let deadline = Instant::now() + timeout;
     loop {
         let snapshot = rpc.subscribe_snapshot(thread_id).await?;
         let rows = snapshot
-            .get("agent_team_runs")
+            .get("agent_team_workers")
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
-        let selected = run_ids
+        let selected = worker_ids
             .iter()
-            .filter_map(|run_id| {
+            .filter_map(|worker_id| {
                 rows.iter()
-                    .find(|row| row.get("run_id").and_then(Value::as_str) == Some(run_id.as_str()))
+                    .find(|row| {
+                        row.get("worker_id").and_then(Value::as_str) == Some(worker_id.as_str())
+                    })
                     .cloned()
             })
             .collect::<Vec<_>>();
-        let all_terminal = selected.len() == run_ids.len()
+        let all_terminal = selected.len() == worker_ids.len()
             && selected.iter().all(|row| {
                 matches!(
                     row.get("status").and_then(Value::as_str),
@@ -797,7 +827,7 @@ async fn wait_agent_team_runs(
             return Err(CliError::new(
                 "timeout",
                 format!(
-                    "Agent Team runs on thread `{thread_id}` did not finish before the timeout"
+                    "Agent Team workers on thread `{thread_id}` did not finish before the timeout"
                 ),
             ));
         }

@@ -865,7 +865,7 @@ async fn direct_source_events_reach_builtin_subscribers_without_specs() {
         .publish_observer_event(
             "thread:thread-1",
             ServerEvent::AgentTeamGuardrailBlocked {
-                run_id: "run-1".to_owned(),
+                worker_id: "worker-1".to_owned(),
                 reason: "read_only".to_owned(),
                 detail: "blocked a write tool call".to_owned(),
             },
@@ -875,7 +875,7 @@ async fn direct_source_events_reach_builtin_subscribers_without_specs() {
         event.event == HookEventKind::AgentTeamGuardrailBlocked
     })
     .await;
-    assert_eq!(blocked.data["run_id"], "run-1");
+    assert_eq!(blocked.data["worker_id"], "worker-1");
     assert_eq!(blocked.data["reason"], "read_only");
 
     let run_hook_effects: i64 =

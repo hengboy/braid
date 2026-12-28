@@ -1,10 +1,10 @@
 import type { BrowserClient } from "@braid/client-runtime";
 import type {
   AgentTeamPolicy,
-  AgentTeamRoleProfile,
-  AgentTeamRunItem,
-  AgentTeamRunStatus,
-  AgentTeamRunSummary,
+  AgentTeamWorkerHotSnapshot,
+  AgentTeamWorkerStatus,
+  AgentTeamWorkerSummary,
+  AgentTeamWorkerTurn,
   Approval,
   AttachmentInfo,
   BackgroundTaskSummary,
@@ -51,7 +51,7 @@ import {
   SiteFavicon,
 } from "../browser";
 import { type PluginPanelClient, PluginPanelView } from "../plugins";
-import { AgentTeamDiffPanel, AgentTeamRunPanel } from "../thread";
+import { AgentTeamDiffPanel, AgentTeamWorkerPanel } from "../thread";
 import { BackgroundTaskPane } from "./BackgroundTaskPane";
 import {
   DiffViewer,
@@ -65,12 +65,15 @@ import { BlobViewerPane, ToolCallPane } from "./ToolCallPane";
 import type { SubagentTab, WorkbenchTab } from "./tabs";
 import { WorkbenchTabMenu } from "./WorkbenchTabMenu";
 
-export type AgentTeamTabMeta = {
+export type AgentTeamWorkerTabMeta = {
   title?: string;
   provider?: string;
-  status?: AgentTeamRunStatus;
+  status?: AgentTeamWorkerStatus;
   hasPendingApproval?: boolean;
 };
+
+/** Legacy alias kept for existing workbench tab metadata callers. */
+export type AgentTeamTabMeta = AgentTeamWorkerTabMeta;
 
 export type SubagentTabMeta = {
   title?: string;
@@ -145,19 +148,25 @@ export type WorkbenchPanelProps = {
   resolveAttachment?: (attachmentId: string) => AttachmentInfo | undefined;
   /** Resolves live subagent header metadata (title, provider, status) for tab pills. */
   resolveSubagentMeta?: (subagentId: string) => SubagentTabMeta | undefined;
-  /** Resolves live Agent Team run header metadata for tab pills. */
-  resolveAgentTeamMeta?: (runId: string) => AgentTeamTabMeta | undefined;
-  /** Agent Team child runs available to the open trace tabs. */
-  agentTeamRuns?: AgentTeamRunSummary[];
-  /** Trace items already loaded for each Agent Team child run. */
-  agentTeamItemsByRun?: Record<string, AgentTeamRunItem[]>;
-  /** Thread approvals, including agent-team child approvals. */
+  /** Resolves live Agent Worker header metadata for tab pills. */
+  resolveAgentTeamWorkerMeta?: (
+    workerId: string,
+  ) => AgentTeamWorkerTabMeta | undefined;
+  /** Legacy alias for `resolveAgentTeamWorkerMeta`. */
+  resolveAgentTeamMeta?: (
+    workerId: string,
+  ) => AgentTeamWorkerTabMeta | undefined;
+  /** Agent Workers available to the open conversation tabs. */
+  agentTeamWorkers?: AgentTeamWorkerSummary[];
+  /** Structured conversation turns keyed by worker id. */
+  agentTeamWorkerTurns?: Record<string, AgentTeamWorkerTurn[]>;
+  /** Live merged hot snapshots keyed by worker id. */
+  agentTeamWorkerHotSnapshots?: Record<string, AgentTeamWorkerHotSnapshot>;
+  /** Thread approvals, including worker child approvals. */
   agentTeamApprovals?: Approval[];
-  /** Effective Agent Team role profiles for switch-agent controls. */
-  agentTeamRoles?: AgentTeamRoleProfile[];
-  /** Agent Team policy of the thread whose run is open. */
+  /** Agent Team policy of the thread whose worker is open. */
   agentTeamPolicy?: AgentTeamPolicy | null;
-  /** Whether the Agent Team plugin is active; false degrades agent_team tabs. */
+  /** Whether the Agent Team plugin is active; false renders worker tabs read-only. */
   agentTeamPluginActive?: boolean;
   /** Client used to render generic plugin-contributed panels. */
   pluginPanelClient?: PluginPanelClient | null;
@@ -169,17 +178,24 @@ export type WorkbenchPanelProps = {
     navigation: PluginUiNavigation,
     context: { projectId: string | null; threadId: string | null },
   ) => void;
-  /** Reads an Agent Team run's paginated trace history. */
+  /** Reads one Agent Worker's structured turns and live hot snapshot. */
+  onLoadAgentTeamWorkerTurns?: (
+    threadId: string,
+    workerId: string,
+  ) => Promise<unknown>;
+  /** Legacy alias for `onLoadAgentTeamWorkerTurns`. */
   onLoadAgentTeamHistory?: (
     threadId: string,
-    runId: string,
+    workerId: string,
   ) => Promise<unknown>;
-  /** Opens one Agent Team worktree diff tab. */
+  /** Opens one Agent Worker worktree diff tab. */
   onOpenAgentTeamDiff?: (
     threadId: string,
-    runId: string,
+    workerId: string,
     title?: string,
   ) => void;
+  /** Opens a tool call inspector in a dedicated right-pane tab. */
+  onOpenToolCall?: (tool: ToolCallProgress, title?: string) => void;
   /** Resolves the latest background task projection for a tab. */
   resolveBackgroundTask?: (taskId: string) => BackgroundTaskSummary | undefined;
   /** Renders the active subagent tab body (supplied by the app shell to avoid cross-feature imports). */
@@ -270,7 +286,7 @@ function TabLeadingIcon({
           className="size-3.5 shrink-0 text-muted-foreground"
         />
       );
-    case "agent_team":
+    case "agent_team_worker":
       return agentTeamMeta?.provider ? (
         <AgentLogo
           providerId={agentTeamMeta.provider}
@@ -282,7 +298,7 @@ function TabLeadingIcon({
           className="size-3.5 shrink-0 text-muted-foreground"
         />
       );
-    case "agent_team_diff":
+    case "agent_team_worker_diff":
       return (
         <FileDiff
           aria-hidden="true"
@@ -386,18 +402,21 @@ export function WorkbenchPanel({
   resolveTool,
   resolveAttachment,
   resolveSubagentMeta,
+  resolveAgentTeamWorkerMeta,
   resolveAgentTeamMeta,
-  agentTeamRuns = [],
-  agentTeamItemsByRun = {},
+  agentTeamWorkers = [],
+  agentTeamWorkerTurns = {},
+  agentTeamWorkerHotSnapshots = {},
   agentTeamApprovals = [],
-  agentTeamRoles = [],
   agentTeamPolicy = null,
   agentTeamPluginActive = true,
   pluginPanelClient = null,
   pluginRevision,
   onPluginNavigation,
+  onLoadAgentTeamWorkerTurns,
   onLoadAgentTeamHistory,
   onOpenAgentTeamDiff,
+  onOpenToolCall,
   resolveBackgroundTask,
   renderSubagent,
   browserClient,
@@ -831,9 +850,11 @@ export function WorkbenchPanel({
               tab.kind === "subagent"
                 ? resolveSubagentMeta?.(tab.subagentId)
                 : undefined;
+            const resolveWorkerMeta =
+              resolveAgentTeamWorkerMeta ?? resolveAgentTeamMeta;
             const agentTeamMeta =
-              tab.kind === "agent_team"
-                ? resolveAgentTeamMeta?.(tab.runId)
+              tab.kind === "agent_team_worker"
+                ? resolveWorkerMeta?.(tab.workerId)
                 : undefined;
             const backgroundTask =
               tab.kind === "background_task"
@@ -848,7 +869,7 @@ export function WorkbenchPanel({
                     ? t("Output")
                     : (tab.kind === "subagent" &&
                         subagentMeta?.title?.trim()) ||
-                      (tab.kind === "agent_team" &&
+                      (tab.kind === "agent_team_worker" &&
                         agentTeamMeta?.title?.trim()) ||
                       (tab.kind === "background_task" &&
                         backgroundTask?.title.trim()) ||
@@ -859,10 +880,10 @@ export function WorkbenchPanel({
             const subagentApproval =
               (tab.kind === "subagent" &&
                 Boolean(subagentMeta?.hasPendingApproval)) ||
-              (tab.kind === "agent_team" &&
+              (tab.kind === "agent_team_worker" &&
                 Boolean(agentTeamMeta?.hasPendingApproval));
             const agentTeamRunning =
-              tab.kind === "agent_team" &&
+              tab.kind === "agent_team_worker" &&
               (agentTeamMeta?.status === "running" ||
                 agentTeamMeta?.status === "preparing" ||
                 agentTeamMeta?.status === "queued");
@@ -1126,49 +1147,47 @@ export function WorkbenchPanel({
           )
         ) : null}
 
-        {activeTab.kind === "agent_team" ? (
-          agentTeamPluginActive ? (
-            <AgentTeamRunPanel
-              key={activeTab.id}
-              embedded
-              threadId={activeTab.threadId}
-              runId={activeTab.runId}
-              run={agentTeamRuns.find((run) => run.run_id === activeTab.runId)}
-              items={agentTeamItemsByRun[activeTab.runId] ?? []}
-              approvals={agentTeamApprovals}
-              roles={agentTeamRoles}
-              policy={agentTeamPolicy}
-              onCommand={onCommand ?? (() => undefined)}
-              onLoadHistory={onLoadAgentTeamHistory}
-              onOpenDiff={
-                onOpenAgentTeamDiff
-                  ? (runId, title) =>
-                      onOpenAgentTeamDiff(activeTab.threadId, runId, title)
-                  : undefined
-              }
-            />
-          ) : (
-            <p className="px-3 pt-2 text-xs text-muted-foreground">
-              {t("The Agent Team plugin is disabled.")}
-            </p>
-          )
+        {activeTab.kind === "agent_team_worker" ? (
+          <AgentTeamWorkerPanel
+            key={activeTab.id}
+            embedded
+            threadId={activeTab.threadId}
+            workerId={activeTab.workerId}
+            worker={agentTeamWorkers.find(
+              (worker) => worker.worker_id === activeTab.workerId,
+            )}
+            turns={agentTeamWorkerTurns[activeTab.workerId] ?? []}
+            hot={agentTeamWorkerHotSnapshots[activeTab.workerId] ?? null}
+            approvals={agentTeamApprovals}
+            pluginEnabled={agentTeamPluginActive}
+            onCommand={onCommand ?? (() => undefined)}
+            onLoadTurns={onLoadAgentTeamWorkerTurns ?? onLoadAgentTeamHistory}
+            onOpenWorkerDiff={
+              onOpenAgentTeamDiff
+                ? (threadId, workerId, title) =>
+                    onOpenAgentTeamDiff(threadId, workerId, title)
+                : undefined
+            }
+            getBlob={getBlob}
+            workspaceFileFetcher={files?.read}
+            workspaceRoot={files?.root ?? workspace?.worktree_path ?? null}
+            onOpenFile={onOpenFile}
+            onOpenDiff={onOpenDiff}
+            onOpenToolCall={onOpenToolCall}
+            onOpenBlob={onOpenBlob}
+          />
         ) : null}
 
-        {activeTab.kind === "agent_team_diff" ? (
-          agentTeamPluginActive ? (
-            <AgentTeamDiffPanel
-              key={activeTab.id}
-              threadId={activeTab.threadId}
-              runId={activeTab.runId}
-              title={activeTab.title}
-              client={client}
-              onCommand={onCommand ?? (() => undefined)}
-            />
-          ) : (
-            <p className="px-3 pt-2 text-xs text-muted-foreground">
-              {t("The Agent Team plugin is disabled.")}
-            </p>
-          )
+        {activeTab.kind === "agent_team_worker_diff" ? (
+          <AgentTeamDiffPanel
+            key={activeTab.id}
+            threadId={activeTab.threadId}
+            workerId={activeTab.workerId}
+            title={activeTab.title}
+            client={client}
+            pluginEnabled={agentTeamPluginActive}
+            onCommand={onCommand ?? (() => undefined)}
+          />
         ) : null}
 
         {activeTab.kind === "plugin_panel" ? (

@@ -1,0 +1,541 @@
+import type {
+  AgentTeamWorkerHotSnapshot,
+  AgentTeamWorkerSummary,
+  AgentTeamWorkerTurn,
+  Approval,
+  ToolCallProgress,
+} from "@braid/protocol-ts";
+import { render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { describe, expect, it, vi } from "vitest";
+import { I18nProvider } from "@/lib/i18n";
+import { AgentTeamWorkerPanel } from "../features/thread/AgentTeamWorkerPanel";
+
+const THREAD_ID = "thread-1";
+const WORKER_ID = "worker-impl-2";
+
+function worker(
+  overrides: Partial<AgentTeamWorkerSummary> = {},
+): AgentTeamWorkerSummary {
+  return {
+    worker_id: WORKER_ID,
+    short_id: "impl-2",
+    parent_thread_id: THREAD_ID,
+    parent_turn_id: "turn-1",
+    trigger_source: "user_mention",
+    agent_id: "implementer",
+    title: "Implement cursor export",
+    provider: "claude",
+    provider_session_id: "session-1",
+    model: "claude-sonnet-4.6",
+    reasoning_effort: "high",
+    permission_policy: "isolated_write",
+    isolation_mode: "isolated_worktree",
+    workspace_id: "ws-child",
+    worktree_branch: "braid/agent-team-w2",
+    worktree_merge_state: "pending",
+    merge_conflict: null,
+    task_packet: {
+      goal: "Implement cursor streaming export",
+      read_scope: ["src/export"],
+      write_scope: ["src/export/**"],
+      anchor_refs: ["src/export/order_query.rs:88"],
+      verify_commands: ["cargo test -p order-export"],
+      expected_verdict: "done",
+      upstream_worker_ids: ["worker-scout-1"],
+      parent_context_mode: "pinned_artifacts",
+      handoff_digest: "sha256:handoff",
+      artifact_refs: ["plan-1"],
+      attachment_ids: [],
+      workspace_from_worker_id: null,
+    },
+    status: "completed",
+    verdict: "changes_requested",
+    result_summary: "Implemented streaming export and tests.",
+    error_code: null,
+    error_message: null,
+    usage: {
+      input_tokens: 1000,
+      output_tokens: 500,
+      total_tokens: 1500,
+      cost_usd: 0.01,
+    },
+    total_usage: {
+      input_tokens: 4000,
+      output_tokens: 2000,
+      total_tokens: 64200,
+      cost_usd: 0.31,
+    },
+    changed_files: [
+      {
+        path: "src/export/order_query.rs",
+        additions: 96,
+        deletions: 28,
+        diff: "@@ -1 +1 @@\n-old\n+new",
+      },
+      {
+        path: "src/export/csv_stream.rs",
+        additions: 74,
+        deletions: 6,
+      },
+    ],
+    verification_results: [
+      {
+        command: "cargo test -p order-export",
+        exit_code: 0,
+        passed: true,
+        timed_out: false,
+        duration_ms: 3400,
+        output_preview: "test result: ok",
+        log_blob_sha256: null,
+      },
+    ],
+    routing_note: "Switched to Codex / gpt-5.4 to avoid upstream Claude.",
+    review_round: 1,
+    summarized_to_lead: false,
+    consumed_by_wait: false,
+    item_count: 4,
+    turn_count: 2,
+    last_sequence: 9,
+    created_at: 1_700_000_000_000,
+    started_at: 1_700_000_010_000,
+    finished_at: 1_700_000_112_000,
+    parent_worker_id: null,
+    depth: 1,
+    auto_feedback: true,
+    playbook_run_id: null,
+    ...overrides,
+  };
+}
+
+function fileTool(): ToolCallProgress {
+  return {
+    tool_call_id: "tool-edit-1",
+    name: "edit_file",
+    status: "completed",
+    output_preview: "Edited src/export/order_query.rs",
+    blob_sha256: null,
+    category: "file_change",
+    title: "Edit src/export/order_query.rs",
+    input: '{"path":"src/export/order_query.rs"}',
+    started_at: 1_700_000_020_000,
+    finished_at: 1_700_000_022_000,
+    metadata: {
+      files: [
+        {
+          path: "src/export/order_query.rs",
+          additions: 96,
+          deletions: 28,
+          is_new: false,
+          diff: "@@ -1 +1 @@\n-old\n+new",
+        },
+      ],
+      todos: [],
+    },
+  };
+}
+
+function turn(
+  overrides: Partial<AgentTeamWorkerTurn> = {},
+): AgentTeamWorkerTurn {
+  return {
+    turn_id: "wt-1",
+    worker_id: WORKER_ID,
+    ordinal: 1,
+    status: "completed",
+    user_message: {
+      text: "Implement cursor streaming export",
+      attachments: [],
+    },
+    items: [
+      {
+        item_id: "item-r1",
+        ordinal: 1,
+        kind: "reasoning",
+        segment_id: "r1",
+        text: "Check the query loop and index.",
+        created_at: 1_700_000_015_000,
+      },
+      {
+        item_id: "item-t1",
+        ordinal: 2,
+        kind: "tool_call",
+        tool_call_id: "tool-edit-1",
+        text: "edit_file",
+        created_at: 1_700_000_019_000,
+      },
+      {
+        item_id: "item-a1",
+        ordinal: 3,
+        kind: "assistant_text",
+        segment_id: "a1",
+        text: "Implemented the cursor stream.",
+        created_at: 1_700_000_030_000,
+      },
+    ],
+    tool_calls: [fileTool()],
+    usage: {
+      input_tokens: 2000,
+      output_tokens: 800,
+      total_tokens: 2800,
+      cost_usd: 0.24,
+      generation_ms: 4000,
+    },
+    assistant_message: "Implemented the cursor stream.",
+    reasoning_summary: "Check the query loop and index.",
+    error_code: null,
+    error_message: null,
+    auth_required: false,
+    created_at: 1_700_000_010_000,
+    started_at: 1_700_000_010_000,
+    finished_at: 1_700_000_040_000,
+    first_token_at: 1_700_000_010_800,
+    ...overrides,
+  };
+}
+
+function approval(overrides: Partial<Approval> = {}): Approval {
+  return {
+    approval_id: "approval-worker-1",
+    thread_id: THREAD_ID,
+    turn_id: "turn-1",
+    subagent_id: null,
+    agent_team_worker_id: WORKER_ID,
+    kind: "tool_approval",
+    status: "pending",
+    request: {
+      tool_name: "run_command",
+      command: "cargo test -p order-export",
+      payload: null,
+    },
+    decision: null,
+    resolved_by_client: null,
+    created_at: 1_700_000_025_000,
+    resolved_at: null,
+    ...overrides,
+  };
+}
+
+function renderPanel(
+  options: {
+    worker?: AgentTeamWorkerSummary;
+    turns?: AgentTeamWorkerTurn[];
+    hot?: AgentTeamWorkerHotSnapshot | null;
+    approvals?: Approval[];
+    pluginEnabled?: boolean;
+    onCommand?: (command: Record<string, unknown>) => unknown;
+    onLoadTurns?: (threadId: string, workerId: string) => Promise<unknown>;
+    onOpenFile?: (path: string, line?: number | null) => void;
+    onOpenDiff?: (path?: string | null) => void;
+    onOpenToolCall?: (tool: ToolCallProgress, title?: string) => void;
+  } = {},
+) {
+  const onCommand = options.onCommand ?? vi.fn(async () => ({ ok: true }));
+  const onLoadTurns =
+    options.onLoadTurns ?? vi.fn(async () => ({ turns: [], hot: null }));
+  const view = render(
+    <I18nProvider>
+      <AgentTeamWorkerPanel
+        threadId={THREAD_ID}
+        workerId={WORKER_ID}
+        worker={options.worker ?? worker()}
+        turns={options.turns ?? [turn()]}
+        hot={options.hot ?? null}
+        approvals={options.approvals ?? [approval()]}
+        pluginEnabled={options.pluginEnabled ?? true}
+        onCommand={onCommand}
+        onLoadTurns={onLoadTurns}
+        onOpenFile={options.onOpenFile}
+        onOpenDiff={options.onOpenDiff}
+        onOpenToolCall={options.onOpenToolCall}
+      />
+    </I18nProvider>,
+  );
+  return { ...view, onCommand, onLoadTurns };
+}
+
+describe("AgentTeamWorkerPanel route B", () => {
+  it("renders the compact metadata header with verdict, cumulative use and collapsible packet/routing", async () => {
+    const user = userEvent.setup();
+    const { onLoadTurns } = renderPanel();
+    await waitFor(() =>
+      expect(onLoadTurns).toHaveBeenCalledWith(THREAD_ID, WORKER_ID),
+    );
+    const header = screen.getByTestId("agent-team-worker-panel");
+    expect(within(header).getByText("@implementer")).toBeVisible();
+    expect(within(header).getByText("#Wimpl-2")).toBeVisible();
+    expect(
+      within(header).getByTestId("agent-worker-panel-verdict"),
+    ).toHaveTextContent("changes_requested");
+    expect(
+      within(header).getByTestId("agent-worker-panel-usage"),
+    ).toHaveTextContent("64.2k tok");
+    expect(
+      within(header).getByTestId("agent-worker-panel-usage"),
+    ).toHaveTextContent("$0.31");
+    // Routing note and packet start collapsed.
+    expect(screen.queryByTestId("agent-worker-task-packet")).toBeNull();
+    await user.click(screen.getByTestId("agent-worker-packet-toggle"));
+    const packet = screen.getByTestId("agent-worker-task-packet");
+    expect(packet).toHaveTextContent("Implement cursor streaming export");
+    expect(packet).toHaveTextContent("src/export/**");
+    expect(packet).toHaveTextContent("cargo test -p order-export");
+    expect(packet).toHaveTextContent("worker-scout-1");
+    expect(packet).toHaveTextContent("plan-1");
+    expect(
+      within(packet).getByTestId("agent-worker-panel-routing-note"),
+    ).toHaveTextContent("Switched to Codex / gpt-5.4");
+  });
+
+  it("renders multi-turn conversation with the Main Session atomic components", async () => {
+    const user = userEvent.setup();
+    const onOpenFile = vi.fn();
+    const onOpenDiff = vi.fn();
+    const onOpenToolCall = vi.fn();
+    const turns = [
+      turn(),
+      turn({
+        turn_id: "wt-2",
+        ordinal: 2,
+        status: "completed",
+        user_message: {
+          text: "Fix the review findings",
+          attachments: [],
+        },
+        items: [
+          {
+            item_id: "item-a2",
+            ordinal: 1,
+            kind: "assistant_text",
+            segment_id: "a2",
+            text: "Fixed both findings.",
+            created_at: 1_700_000_050_000,
+          },
+        ],
+        tool_calls: [],
+        assistant_message: "Fixed both findings.",
+        reasoning_summary: null,
+        usage: {
+          input_tokens: 500,
+          output_tokens: 100,
+          total_tokens: 600,
+          cost_usd: 0.07,
+          generation_ms: 1000,
+        },
+        created_at: 1_700_000_045_000,
+        started_at: 1_700_000_045_000,
+        finished_at: 1_700_000_055_000,
+        first_token_at: 1_700_000_045_500,
+      }),
+    ];
+    renderPanel({ turns, onOpenFile, onOpenDiff, onOpenToolCall });
+
+    expect(screen.getByText("Implement cursor streaming export")).toBeVisible();
+    expect(screen.getByText("Fix the review findings")).toBeVisible();
+    expect(screen.getByText("Turn #1 · Initial dispatch")).toBeVisible();
+    expect(screen.getByText("Turn #2 · Follow-up")).toBeVisible();
+    const firstTurn = document.querySelector(
+      '[data-agent-worker-turn="wt-1"]',
+    ) as HTMLElement;
+    expect(firstTurn).not.toBeNull();
+    // ThoughtRow folds the reasoning chain and reveals it on click.
+    expect(
+      within(firstTurn).getByText("Check the query loop and index."),
+    ).toBeVisible();
+    const thought = firstTurn.querySelector("[data-work-reasoning]");
+    expect(thought).not.toBeNull();
+    await user.click(thought?.querySelector("summary") as HTMLElement);
+    expect(
+      within(firstTurn).getByText(/Check the query loop and index\./),
+    ).toBeVisible();
+    // WorkLog folds structured tools; expanding shows ToolCallInspector with diff.
+    const workLog = firstTurn.querySelector("[data-work-fold]") as HTMLElement;
+    expect(workLog).not.toBeNull();
+    const summary = workLog.querySelector(
+      "[data-work-log-summary]",
+    ) as HTMLElement;
+    expect(summary).not.toBeNull();
+    await user.click(summary);
+    const toolRowTitle = await within(firstTurn).findByText(
+      "Edit src/export/order_query.rs",
+    );
+    expect(toolRowTitle).toBeVisible();
+    const toolButton = toolRowTitle.closest("button") as HTMLElement | null;
+    expect(toolButton).not.toBeNull();
+    await user.click(toolButton as HTMLElement);
+    expect(await within(firstTurn).findByText("+new")).toBeVisible();
+    // Assistant markdown, TTFT/TPS and turn usage.
+    expect(
+      within(firstTurn).getByText("Implemented the cursor stream."),
+    ).toBeVisible();
+    expect(document.querySelector('[data-testid="turn-ttft"]')).not.toBeNull();
+    expect(document.querySelector('[data-testid="turn-tps"]')).not.toBeNull();
+    // ApprovalCard and ChangedFilesSummaryCard reuse.
+    expect(screen.getByText("Approval required")).toBeVisible();
+    const changed = screen.getByLabelText("Changed files");
+    expect(changed).toHaveTextContent("+170");
+    expect(changed).toHaveTextContent("-34");
+    const changedToggle = changed.querySelector("button") as HTMLElement | null;
+    expect(changedToggle).not.toBeNull();
+    await user.click(changedToggle as HTMLElement);
+    expect(screen.getAllByText(/order_query\.rs/).length).toBeGreaterThan(0);
+  });
+
+  it("renders the live hot snapshot as a streaming incremental turn", () => {
+    const hot: AgentTeamWorkerHotSnapshot = {
+      worker_id: WORKER_ID,
+      turn_id: "wt-live",
+      delta_seq: 5,
+      base_seq: 0,
+      first_token_at: 1_700_000_060_400,
+      text: "Streaming answer in progress",
+      reasoning: "Thinking live",
+      active_tools: [
+        {
+          tool_call_id: "tool-live",
+          name: "run_command",
+          status: "running",
+          output_preview: "running",
+          blob_sha256: null,
+          category: "command",
+          title: "run_command",
+          input: "cargo test",
+        },
+      ],
+      items: [
+        {
+          item_id: "live-r1",
+          ordinal: 1,
+          kind: "reasoning",
+          text: "Thinking live",
+          created_at: 1_700_000_060_100,
+        },
+        {
+          item_id: "live-t1",
+          ordinal: 2,
+          kind: "tool_call",
+          tool_call_id: "tool-live",
+          text: "run_command",
+          created_at: 1_700_000_060_200,
+        },
+        {
+          item_id: "live-a1",
+          ordinal: 3,
+          kind: "assistant_text",
+          text: "Streaming answer in progress",
+          created_at: 1_700_000_060_300,
+        },
+      ],
+      approx_bytes: 120,
+      overflow_blob_sha256: null,
+      overflow_truncated: false,
+    };
+    renderPanel({ turns: [], hot });
+    const live = document.querySelector(
+      '[data-agent-worker-turn="wt-live"]',
+    ) as HTMLElement;
+    expect(live).not.toBeNull();
+    expect(live).toHaveAttribute("data-agent-worker-turn-status", "running");
+    expect(
+      within(live).getByText("Streaming answer in progress"),
+    ).toBeVisible();
+    expect(within(live).getByText("Thinking live")).toBeVisible();
+  });
+
+  it("sends Follow-up for a finished worker and Steer/Cancel for a running one", async () => {
+    const user = userEvent.setup();
+    const { onCommand, rerender } = renderPanel({
+      worker: worker({ status: "completed" }),
+    });
+    const followup = screen.getByLabelText("Follow up with Agent Worker");
+    await user.type(followup, "Verify the fix");
+    await user.click(screen.getByRole("button", { name: "Send follow-up" }));
+    await waitFor(() =>
+      expect(onCommand).toHaveBeenCalledWith(
+        expect.objectContaining({
+          method: "agent_team_worker_followup",
+          thread_id: THREAD_ID,
+          worker_id: WORKER_ID,
+          text: "Verify the fix",
+        }),
+      ),
+    );
+
+    const onCommandRunning = vi.fn(async () => ({ ok: true }));
+    rerender(
+      <I18nProvider>
+        <AgentTeamWorkerPanel
+          threadId={THREAD_ID}
+          workerId={WORKER_ID}
+          worker={worker({ status: "running", finished_at: null })}
+          turns={[turn({ status: "running" })]}
+          approvals={[]}
+          onCommand={onCommandRunning}
+        />
+      </I18nProvider>,
+    );
+    const steer = screen.getByLabelText("Steer Agent Worker");
+    await user.type(steer, "Focus on tests");
+    await user.click(screen.getByRole("button", { name: "Send steer" }));
+    await waitFor(() =>
+      expect(onCommandRunning).toHaveBeenCalledWith(
+        expect.objectContaining({
+          method: "agent_team_worker_steer",
+          thread_id: THREAD_ID,
+          worker_id: WORKER_ID,
+          text: "Focus on tests",
+        }),
+      ),
+    );
+    await user.click(
+      screen.getByRole("button", { name: "Cancel Agent Worker" }),
+    );
+    await waitFor(() =>
+      expect(onCommandRunning).toHaveBeenCalledWith(
+        expect.objectContaining({
+          method: "agent_team_worker_cancel",
+          thread_id: THREAD_ID,
+          worker_id: WORKER_ID,
+        }),
+      ),
+    );
+  });
+
+  it("keeps historical worker detail readable but read-only when the plugin is disabled", () => {
+    const onCommand = vi.fn();
+    renderPanel({ pluginEnabled: false, onCommand });
+    expect(screen.getByTestId("worker-readonly-notice")).toHaveTextContent(
+      "read-only",
+    );
+    expect(screen.queryByLabelText("Follow up with Agent Worker")).toBeNull();
+    expect(screen.queryByLabelText("Steer Agent Worker")).toBeNull();
+    expect(
+      screen.queryByRole("button", { name: "Send summary to lead" }),
+    ).toBeNull();
+    expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Approve" })).toBeNull();
+    // Historical conversation and packet remain viewable.
+    expect(screen.getByText("Implemented the cursor stream.")).toBeVisible();
+    expect(screen.getByTestId("agent-worker-packet-toggle")).toBeEnabled();
+    expect(onCommand).not.toHaveBeenCalled();
+  });
+
+  it("localizes the Agent Team feedback banner and worker read-only notice in Chinese", () => {
+    render(
+      <I18nProvider language="zh">
+        <AgentTeamWorkerPanel
+          threadId={THREAD_ID}
+          workerId={WORKER_ID}
+          worker={worker()}
+          turns={[turn()]}
+          approvals={[]}
+          pluginEnabled={false}
+          onCommand={vi.fn()}
+        />
+      </I18nProvider>,
+    );
+    expect(screen.getByTestId("worker-readonly-notice")).toHaveTextContent(
+      "Agent Team 插件已停用，此 Worker 会话为只读。",
+    );
+  });
+});

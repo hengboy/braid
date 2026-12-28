@@ -828,8 +828,8 @@ mod local_embedded_host {
             "session.hello",
             json!({
                 "client_name": "local-embedded-wiring-test",
-                "protocol_version": 4,
-                "min_compatible_protocol": 4,
+                "protocol_version": 5,
+                "min_compatible_protocol": 5,
             }),
         )
         .await;

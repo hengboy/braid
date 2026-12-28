@@ -18,7 +18,7 @@ export type PluginAuditResponse = { entries: Array<PluginAuditEntry>, };
 /**
  * One host capability a plugin may request consent for.
  */
-export type PluginCapability = "thread:read" | "thread:wakeup" | "agent:spawn" | "role:orchestrate" | "worktree:manage" | "approval:request" | "workspace:read" | "storage:own" | "settings:own" | "mcp:register" | "notifications:show" | "providers:read" | "unknown";
+export type PluginCapability = "thread:read" | "thread:wakeup" | "agent:spawn" | "agent:orchestrate" | "worktree:manage" | "approval:request" | "workspace:read" | "storage:own" | "settings:own" | "mcp:register" | "notifications:show" | "providers:read" | "unknown";
 
 /**
  * A signed marketplace catalog document listing plugin releases.
@@ -61,9 +61,9 @@ export type PluginCommandInvokeResponse = { ok: boolean, message?: string | null
 export type PluginCommandSurface = "palette" | "thread_actions" | "session_context" | "unknown";
 
 /**
- * Every UI, command, MCP and role surface a plugin contributes.
+ * Every UI, command, MCP and agent surface a plugin contributes.
  */
-export type PluginContributions = { panels: Array<PluginPanelContribution>, settings: Array<PluginSettingContribution>, settings_sections: Array<PluginSettingsSectionContribution>, composer_mentions: Array<string>, commands: Array<PluginCommandContribution>, mcp_servers: Array<PluginMcpServerContribution>, roles: Array<PluginRoleContribution>, skills: Array<PluginSkillContribution>, };
+export type PluginContributions = { panels: Array<PluginPanelContribution>, settings: Array<PluginSettingContribution>, settings_sections: Array<PluginSettingsSectionContribution>, composer_mentions: Array<string>, commands: Array<PluginCommandContribution>, mcp_servers: Array<PluginMcpServerContribution>, agents: Array<PluginAgentContribution>, skills: Array<PluginSkillContribution>, };
 
 /**
  * Host engine ranges a plugin manifest declares compatibility with.
@@ -141,9 +141,9 @@ export type PluginPanelUiKind = "components" | "html" | "unknown";
 export type PluginReleaseNote = { version: string, changelog: string, };
 
 /**
- * One Agent Team role a plugin contributes.
+ * One Agent Team agent a plugin contributes.
  */
-export type PluginRoleContribution = { role_id: string, display_name: string, can_delegate: boolean, max_child_depth: number, system_prompt?: string | null, };
+export type PluginAgentContribution = { agent_id: string, display_name: string, can_delegate: boolean, max_child_depth: number, system_prompt?: string | null, };
 
 /**
  * Optional rendering hint for one plugin setting control.

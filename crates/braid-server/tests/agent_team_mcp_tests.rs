@@ -22,7 +22,7 @@ use braid_core::ports::{
 use braid_core::runtime::{Runtime, RuntimeConfig, RuntimeHandle, RuntimePorts};
 use braid_core::storage::{Storage, StorageConfig};
 use braid_core::testing::{MockProvider, MockRegistry, MockTurnScript};
-use braid_protocol::agent_team::{AgentTeamRunStatus, AgentTeamWorktreeMergeState};
+use braid_protocol::agent_team::{AgentTeamWorkerStatus, AgentTeamWorktreeMergeState};
 use braid_protocol::domain::{InteractionMode, PermissionMode};
 use braid_protocol::error::ErrorCode;
 use braid_protocol::host::ProviderCapabilities;
@@ -103,7 +103,7 @@ impl GitWorkspacePort for FakeGit {
         let branch_name = request
             .thread_id
             .strip_prefix(AGENT_TEAM_WORKTREE_ID_PREFIX)
-            .map(|run_id| format!("braid/agent-team-{run_id}"))
+            .map(|worker_id| format!("braid/agent-team-{worker_id}"))
             .unwrap_or_else(|| format!("braid/thread-{}", request.thread_id));
         Ok(WorktreeCheckout {
             branch_name,
@@ -421,39 +421,47 @@ async fn controller_lists_agent_team_tools_and_completes_the_mcp_lifecycle() {
     let names = tool_names(&rig, &token).await;
     assert_eq!(
         names.len(),
-        28,
-        "18 browser tools plus 7 agent_team tools plus background_task_notify plus 2 read-only hook event tools"
+        32,
+        "18 browser tools plus 11 agent_team tools plus background_task_notify plus 2 read-only hook event tools"
     );
     assert!(
         names.contains(&"background_task_notify".to_owned()),
         "main-session controller tools must list background_task_notify"
     );
     for expected in [
-        "agent_team_list_roles",
+        "agent_team_list_agents",
         "agent_team_spawn",
         "agent_team_wait",
         "agent_team_status",
         "agent_team_steer",
         "agent_team_cancel",
         "agent_team_merge_worktree",
+        "agent_team_list_playbooks",
+        "agent_team_start_playbook",
+        "agent_team_advance_playbook",
+        "agent_team_cancel_playbook",
     ] {
         assert!(names.contains(&expected.to_owned()), "missing {expected}");
     }
+    assert!(
+        !names.contains(&"agent_team_list_roles".to_owned()),
+        "legacy role tool must be removed"
+    );
     assert!(names.contains(&"browser_snapshot".to_owned()));
 
-    let listed = call_tool(&rig, &token, "agent_team_list_roles", json!({})).await;
+    let listed = call_tool(&rig, &token, "agent_team_list_agents", json!({})).await;
     assert_eq!(listed["isError"], json!(false), "{listed}");
     let structured = &listed["structuredContent"];
-    let roles = structured["roles"].as_array().expect("roles");
-    for expected in ["scout", "implementer", "reviewer"] {
-        let role = roles
+    let agents = structured["agents"].as_array().expect("agents");
+    for expected in ["scout", "implementer", "reviewer", "orchestrator"] {
+        let agent = agents
             .iter()
-            .find(|role| role["role_id"] == json!(expected))
-            .unwrap_or_else(|| panic!("missing built-in role {expected}: {roles:?}"));
-        assert!(role["provider"].is_string());
-        assert!(role["model"].is_string());
-        assert!(role.get("reasoning_effort").is_some());
-        assert!(role["permission_policy"].is_string());
+            .find(|agent| agent["agent_id"] == json!(expected))
+            .unwrap_or_else(|| panic!("missing built-in agent {expected}: {agents:?}"));
+        assert!(agent["provider"].is_string());
+        assert!(agent["model"].is_string());
+        assert!(agent.get("reasoning_effort").is_some());
+        assert!(agent["permission_policy"].is_string());
     }
     assert_eq!(structured["policy"]["max_concurrency"], json!(4));
     assert_eq!(structured["policy"]["review_rounds_limit"], json!(2));
@@ -464,6 +472,21 @@ async fn controller_lists_agent_team_tools_and_completes_the_mcp_lifecycle() {
         "global policy must not carry per-thread review usage: {structured}"
     );
     assert_eq!(structured["remaining_slots"], json!(4));
+
+    let playbooks = call_tool(&rig, &token, "agent_team_list_playbooks", json!({})).await;
+    assert_eq!(playbooks["isError"], json!(false), "{playbooks}");
+    let playbook_ids: Vec<&str> = playbooks["structuredContent"]["playbooks"]
+        .as_array()
+        .expect("playbooks")
+        .iter()
+        .filter_map(|playbook| playbook["playbook_id"].as_str())
+        .collect();
+    for expected in ["feature-flow", "review-gate", "parallel-implement"] {
+        assert!(
+            playbook_ids.contains(&expected),
+            "missing built-in playbook {expected}: {playbook_ids:?}"
+        );
+    }
 
     rig.provider.queue_turn(MockTurnScript {
         hold_until_cancel: true,
@@ -485,17 +508,20 @@ async fn controller_lists_agent_team_tools_and_completes_the_mcp_lifecycle() {
     )
     .await;
     assert_eq!(spawn_held["isError"], json!(false), "{spawn_held}");
-    let held_run = &spawn_held["structuredContent"]["runs"][0];
-    let held_id = held_run["run_id"].as_str().expect("held run id").to_owned();
-    assert_eq!(held_run["parent_turn_id"], json!("turn-main"));
-    assert_eq!(held_run["trigger_source"], json!("lead_mcp"));
+    let held_worker = &spawn_held["structuredContent"]["workers"][0];
+    let held_id = held_worker["worker_id"]
+        .as_str()
+        .expect("held worker id")
+        .to_owned();
+    assert_eq!(held_worker["parent_turn_id"], json!("turn-main"));
+    assert_eq!(held_worker["trigger_source"], json!("lead_mcp"));
     assert!(
         wait_until(|| {
             let provider = rig.provider.clone();
             async move { !provider.contexts().is_empty() }
         })
         .await,
-        "held agent_team run should start before the quick run"
+        "held agent_team worker should start before the quick worker"
     );
 
     let spawn_quick = call_tool(
@@ -504,8 +530,10 @@ async fn controller_lists_agent_team_tools_and_completes_the_mcp_lifecycle() {
         "agent_team_spawn",
         json!({
             "targets": [{
-                "role_id": "scout",
+                "agent_id": "implementer",
                 "permission_policy": "full_access",
+                "isolation_mode": "shared_write",
+                "auto_feedback": false,
                 "goal": "finish quickly",
                 "read_scope": ["crates/braid-server"]
             }]
@@ -513,44 +541,54 @@ async fn controller_lists_agent_team_tools_and_completes_the_mcp_lifecycle() {
     )
     .await;
     assert_eq!(spawn_quick["isError"], json!(false), "{spawn_quick}");
-    let quick_run = &spawn_quick["structuredContent"]["runs"][0];
-    let quick_id = quick_run["run_id"]
+    let quick_worker = &spawn_quick["structuredContent"]["workers"][0];
+    let quick_id = quick_worker["worker_id"]
         .as_str()
-        .expect("quick run id")
+        .expect("quick worker id")
         .to_owned();
-    assert_eq!(quick_run["role_id"], json!("scout"));
-    assert_eq!(quick_run["permission_policy"], json!("full_access"));
+    assert_eq!(quick_worker["agent_id"], json!("implementer"));
+    assert_eq!(quick_worker["permission_policy"], json!("full_access"));
+    assert_eq!(quick_worker["isolation_mode"], json!("shared_write"));
+    assert_eq!(quick_worker["auto_feedback"], json!(false));
 
     let waited = call_tool(
         &rig,
         &token,
         "agent_team_wait",
-        json!({ "run_ids": [quick_id.clone()], "timeout_ms": 10_000 }),
+        json!({ "worker_ids": [quick_id.clone()], "timeout_ms": 10_000 }),
     )
     .await;
     assert_eq!(waited["isError"], json!(false), "{waited}");
     assert_eq!(
-        waited["structuredContent"]["runs"][0]["status"],
+        waited["structuredContent"]["workers"][0]["status"],
         json!("completed")
+    );
+    assert_eq!(
+        waited["structuredContent"]["workers"][0]["consumed_by_wait"],
+        json!(true),
+        "waiting must consume the terminal result to deduplicate auto feedback"
     );
 
     let status = call_tool(&rig, &token, "agent_team_status", json!({})).await;
     assert_eq!(status["isError"], json!(false), "{status}");
-    let runs = status["structuredContent"]["runs"]
+    let workers = status["structuredContent"]["workers"]
         .as_array()
-        .expect("runs");
-    assert_eq!(runs.len(), 2);
-    assert!(runs.iter().any(|run| run["run_id"] == json!(held_id)));
+        .expect("workers");
+    assert_eq!(workers.len(), 2);
     assert!(
-        runs.iter()
-            .any(|run| run["run_id"] == json!(quick_id) && run["status"] == json!("completed"))
+        workers
+            .iter()
+            .any(|worker| worker["worker_id"] == json!(held_id))
     );
+    assert!(workers.iter().any(|worker| {
+        worker["worker_id"] == json!(quick_id) && worker["status"] == json!("completed")
+    }));
 
     let steered = call_tool(
         &rig,
         &token,
         "agent_team_steer",
-        json!({ "run_id": held_id, "text": "focus on the scheduler" }),
+        json!({ "worker_id": held_id, "text": "focus on the scheduler" }),
     )
     .await;
     assert_eq!(steered["isError"], json!(false), "{steered}");
@@ -559,7 +597,51 @@ async fn controller_lists_agent_team_tools_and_completes_the_mcp_lifecycle() {
         &rig,
         &token,
         "agent_team_cancel",
-        json!({ "run_id": held_id }),
+        json!({ "worker_id": held_id }),
+    )
+    .await;
+    assert_eq!(cancelled["isError"], json!(false), "{cancelled}");
+    assert_eq!(
+        cancelled["structuredContent"]["worker"]["status"],
+        json!("cancelled")
+    );
+}
+
+#[tokio::test]
+async fn agent_team_playbook_tools_start_and_cancel_a_run() {
+    let rig = Rig::new().await;
+    let token = rig.issue_token(Some("turn-playbook"), false).await;
+    rig.provider.queue_turn(MockTurnScript::default());
+    let started = call_tool(
+        &rig,
+        &token,
+        "agent_team_start_playbook",
+        json!({ "playbook_id": "review-gate", "goal": "review the patch" }),
+    )
+    .await;
+    assert_eq!(started["isError"], json!(false), "{started}");
+    let run = &started["structuredContent"]["run"];
+    assert_eq!(run["playbook_id"], json!("review-gate"));
+    let run_id = run["playbook_run_id"]
+        .as_str()
+        .expect("playbook run id")
+        .to_owned();
+
+    let listed = call_tool(&rig, &token, "agent_team_list_playbooks", json!({})).await;
+    assert_eq!(listed["isError"], json!(false), "{listed}");
+    assert!(
+        listed["structuredContent"]["runs"]
+            .as_array()
+            .expect("runs")
+            .iter()
+            .any(|row| row["playbook_run_id"] == json!(run_id))
+    );
+
+    let cancelled = call_tool(
+        &rig,
+        &token,
+        "agent_team_cancel_playbook",
+        json!({ "playbook_run_id": run_id }),
     )
     .await;
     assert_eq!(cancelled["isError"], json!(false), "{cancelled}");
@@ -585,22 +667,28 @@ async fn agent_team_leaf_token_hides_agent_team_tools_and_rejects_direct_calls()
     );
 
     for tool in [
-        "agent_team_list_roles",
+        "agent_team_list_agents",
         "agent_team_spawn",
         "agent_team_wait",
         "agent_team_status",
         "agent_team_steer",
         "agent_team_cancel",
         "agent_team_merge_worktree",
+        "agent_team_list_playbooks",
+        "agent_team_start_playbook",
+        "agent_team_advance_playbook",
+        "agent_team_cancel_playbook",
     ] {
         let result = call_tool(
             &rig,
             &token,
             tool,
             json!({
-                "targets": [{ "provider": "alpha", "goal": "nested run" }],
-                "run_ids": ["run-1"],
-                "run_id": "run-1",
+                "targets": [{ "provider": "alpha", "goal": "nested worker" }],
+                "worker_ids": ["worker-1"],
+                "worker_id": "worker-1",
+                "playbook_id": "review-gate",
+                "playbook_run_id": "run-1",
                 "text": "nested"
             }),
         )
@@ -634,20 +722,20 @@ async fn agent_team_merge_worktree_requires_confirmation_then_merges_when_enable
     )
     .await;
     assert_eq!(spawned["isError"], json!(false), "{spawned}");
-    let run = &spawned["structuredContent"]["runs"][0];
-    let run_id = run["run_id"].as_str().expect("run id").to_owned();
-    assert_eq!(run["isolation_mode"], json!("isolated_worktree"));
+    let worker = &spawned["structuredContent"]["workers"][0];
+    let worker_id = worker["worker_id"].as_str().expect("worker id").to_owned();
+    assert_eq!(worker["isolation_mode"], json!("isolated_worktree"));
 
     let finished = rig
         .runtime
-        .wait_agent_team_runs(
+        .wait_agent_team_workers(
             &rig.thread_id,
-            std::slice::from_ref(&run_id),
+            std::slice::from_ref(&worker_id),
             Duration::from_secs(5),
         )
         .await
-        .expect("run terminal");
-    assert_eq!(finished[0].status, AgentTeamRunStatus::Completed);
+        .expect("worker terminal");
+    assert_eq!(finished[0].status, AgentTeamWorkerStatus::Completed);
     assert_eq!(
         finished[0].worktree_merge_state,
         AgentTeamWorktreeMergeState::Pending
@@ -665,7 +753,7 @@ async fn agent_team_merge_worktree_requires_confirmation_then_merges_when_enable
         &rig,
         &token,
         "agent_team_merge_worktree",
-        json!({ "run_id": run_id }),
+        json!({ "worker_id": worker_id }),
     )
     .await;
     assert_eq!(blocked["isError"], json!(false), "{blocked}");
@@ -678,10 +766,10 @@ async fn agent_team_merge_worktree_requires_confirmation_then_merges_when_enable
     assert!(rig.git.checkpoints().is_empty());
     let stored = rig
         .storage
-        .get_agent_team_run(&run_id)
+        .get_agent_team_worker(&worker_id)
         .await
-        .expect("run lookup")
-        .expect("run");
+        .expect("worker lookup")
+        .expect("worker");
     assert_eq!(
         stored.worktree_merge_state,
         AgentTeamWorktreeMergeState::Pending
@@ -706,7 +794,7 @@ async fn agent_team_merge_worktree_requires_confirmation_then_merges_when_enable
         &rig,
         &token,
         "agent_team_merge_worktree",
-        json!({ "run_id": run_id }),
+        json!({ "worker_id": worker_id }),
     )
     .await;
     assert_eq!(merged["isError"], json!(false), "{merged}");
@@ -717,7 +805,7 @@ async fn agent_team_merge_worktree_requires_confirmation_then_merges_when_enable
     );
     assert!(merged["structuredContent"]["checkpoint_id"].is_string());
     assert_eq!(
-        merged["structuredContent"]["run"]["worktree_merge_state"],
+        merged["structuredContent"]["worker"]["worktree_merge_state"],
         json!("merged")
     );
     assert_eq!(rig.git.merged().len(), 1);
@@ -725,10 +813,10 @@ async fn agent_team_merge_worktree_requires_confirmation_then_merges_when_enable
     assert_eq!(rig.git.removed().len(), 1);
     let stored = rig
         .storage
-        .get_agent_team_run(&run_id)
+        .get_agent_team_worker(&worker_id)
         .await
-        .expect("run lookup")
-        .expect("run");
+        .expect("worker lookup")
+        .expect("worker");
     assert_eq!(
         stored.worktree_merge_state,
         AgentTeamWorktreeMergeState::Merged

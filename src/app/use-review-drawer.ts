@@ -164,21 +164,21 @@ function sanitizeTab(value: unknown): WorkbenchTab | null {
       }
       return { id, kind: "subagent", threadId, subagentId, title };
     }
-    case "agent_team": {
+    case "agent_team_worker": {
       const threadId = nonEmptyString(value.threadId);
-      const runId = nonEmptyString(value.runId);
-      if (!threadId || !runId) {
+      const workerId = nonEmptyString(value.workerId);
+      if (!threadId || !workerId) {
         return null;
       }
-      return { id, kind: "agent_team", threadId, runId, title };
+      return { id, kind: "agent_team_worker", threadId, workerId, title };
     }
-    case "agent_team_diff": {
+    case "agent_team_worker_diff": {
       const threadId = nonEmptyString(value.threadId);
-      const runId = nonEmptyString(value.runId);
-      if (!threadId || !runId) {
+      const workerId = nonEmptyString(value.workerId);
+      if (!threadId || !workerId) {
         return null;
       }
-      return { id, kind: "agent_team_diff", threadId, runId, title };
+      return { id, kind: "agent_team_worker_diff", threadId, workerId, title };
     }
     case "plugin_panel": {
       const pluginKey = nonEmptyString(value.pluginKey);
@@ -488,10 +488,26 @@ export type ReviewDrawer = {
   openFile: (path: string, line?: number | null) => void;
   /** Opens or focuses a subagent run tab without replacing the main timeline. */
   openSubagent: (subagentId: string, title?: string) => void;
-  /** Opens or focuses an Agent Team child run trace tab. */
-  openAgentTeam: (runId: string, title?: string, threadId?: string) => void;
-  /** Opens or focuses an Agent Team child run worktree diff tab. */
-  openAgentTeamDiff: (runId: string, title?: string, threadId?: string) => void;
+  /** Opens or focuses an Agent Worker conversation tab (read-only when plugin disabled). */
+  openAgentTeamWorker: (
+    workerId: string,
+    title?: string,
+    threadId?: string,
+  ) => void;
+  /** Opens or focuses an Agent Worker worktree diff tab. */
+  openAgentTeamWorkerDiff: (
+    workerId: string,
+    title?: string,
+    threadId?: string,
+  ) => void;
+  /** Legacy alias for `openAgentTeamWorker`. */
+  openAgentTeam: (workerId: string, title?: string, threadId?: string) => void;
+  /** Legacy alias for `openAgentTeamWorkerDiff`. */
+  openAgentTeamDiff: (
+    workerId: string,
+    title?: string,
+    threadId?: string,
+  ) => void;
   /** Opens or focuses a generic plugin-contributed panel tab. */
   openPluginPanel: (pluginKey: string, panelId: string, title?: string) => void;
   openBackgroundTask: (threadId: string, taskId: string, title: string) => void;
@@ -537,7 +553,7 @@ export function useReviewDrawer(input: {
   selectedProjectId: string | null;
   workspace: Workspace | null | undefined;
   knownProjects: Project[];
-  /** Whether the Agent Team plugin is active; false closes agent_team tabs. */
+  /** Whether the Agent Team plugin is active; historical worker tabs stay read-only. */
   agentTeamPluginActive?: boolean;
   /**
    * Loaded plugin summaries. Once provided, open `plugin_panel` tabs whose
@@ -552,7 +568,6 @@ export function useReviewDrawer(input: {
 }): ReviewDrawer {
   const {
     client,
-    agentTeamPluginActive = true,
     drawerPanelRef,
     drawerSizeForRegion,
     knownProjects,
@@ -574,35 +589,8 @@ export function useReviewDrawer(input: {
     persistScopedTabs(tabsByScope);
   }, [tabsByScope]);
 
-  // Disabling or uninstalling the Agent Team plugin closes its open
-  // trace/diff tabs immediately, so no stale agent-team surface survives.
-  useEffect(() => {
-    if (agentTeamPluginActive) {
-      return;
-    }
-    setTabsByScope((previous) => {
-      let changed = false;
-      const next: Record<string, ScopedTabState> = {};
-      for (const [key, state] of Object.entries(previous)) {
-        const tabs = state.tabs.filter(
-          (tab) => tab.kind !== "agent_team" && tab.kind !== "agent_team_diff",
-        );
-        if (tabs.length === state.tabs.length) {
-          next[key] = state;
-          continue;
-        }
-        changed = true;
-        if (tabs.length === 0) {
-          continue;
-        }
-        const activeTabId = tabs.some((tab) => tab.id === state.activeTabId)
-          ? state.activeTabId
-          : (tabs[tabs.length - 1]?.id ?? null);
-        next[key] = { tabs, activeTabId };
-      }
-      return changed ? next : previous;
-    });
-  }, [agentTeamPluginActive]);
+  // Hot-disabling the Agent Team plugin keeps historical Worker tabs open in
+  // read-only mode; WorkbenchPanel gates every mutation control instead.
 
   // Disabling, uninstalling or removing a plugin closes its open generic
   // plugin_panel tabs immediately, mirroring the agent-team cleanup above.
@@ -1000,48 +988,42 @@ export function useReviewDrawer(input: {
     [hostKey, scopeKey, updateScopeKey],
   );
 
-  const openAgentTeam = useCallback(
-    (runId: string, title?: string, threadId?: string) => {
-      if (!agentTeamPluginActive) {
-        return;
-      }
+  const openAgentTeamWorker = useCallback(
+    (workerId: string, title?: string, threadId?: string) => {
       const targetThreadId = threadId ?? selectedThread?.thread_id;
-      if (!targetThreadId || !runId) {
+      if (!targetThreadId || !workerId) {
         return;
       }
       updateThreadScope(threadId, (current) =>
         upsertTab(current, {
-          id: agentTeamTabId(targetThreadId, runId),
-          kind: "agent_team",
+          id: agentTeamTabId(targetThreadId, workerId),
+          kind: "agent_team_worker",
           threadId: targetThreadId,
-          runId,
-          title: title?.trim() || runId,
+          workerId,
+          title: title?.trim() || workerId,
         }),
       );
     },
-    [agentTeamPluginActive, selectedThread, updateThreadScope],
+    [selectedThread, updateThreadScope],
   );
 
-  const openAgentTeamDiff = useCallback(
-    (runId: string, title?: string, threadId?: string) => {
-      if (!agentTeamPluginActive) {
-        return;
-      }
+  const openAgentTeamWorkerDiff = useCallback(
+    (workerId: string, title?: string, threadId?: string) => {
       const targetThreadId = threadId ?? selectedThread?.thread_id;
-      if (!targetThreadId || !runId) {
+      if (!targetThreadId || !workerId) {
         return;
       }
       updateThreadScope(threadId, (current) =>
         upsertTab(current, {
-          id: agentTeamDiffTabId(targetThreadId, runId),
-          kind: "agent_team_diff",
+          id: agentTeamDiffTabId(targetThreadId, workerId),
+          kind: "agent_team_worker_diff",
           threadId: targetThreadId,
-          runId,
-          title: title?.trim() || runId,
+          workerId,
+          title: title?.trim() || workerId,
         }),
       );
     },
-    [agentTeamPluginActive, selectedThread, updateThreadScope],
+    [selectedThread, updateThreadScope],
   );
 
   const openPluginPanel = useCallback(
@@ -1403,8 +1385,10 @@ export function useReviewDrawer(input: {
     openFiles,
     openFile,
     openSubagent,
-    openAgentTeam,
-    openAgentTeamDiff,
+    openAgentTeamWorker,
+    openAgentTeamWorkerDiff,
+    openAgentTeam: openAgentTeamWorker,
+    openAgentTeamDiff: openAgentTeamWorkerDiff,
     openPluginPanel,
     openBackgroundTask,
     openToolCall,

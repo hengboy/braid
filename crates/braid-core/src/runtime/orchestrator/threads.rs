@@ -282,13 +282,19 @@ impl Actor {
         {
             record_closed_thread_background_task(&mut outcome, task);
         }
-        let (cancelled_agent_team_runs, cancelled_agent_team_approvals) =
-            super::agent_team::cancel_agent_team_runs_for_thread_in_tx(transaction, thread_id, now)
-                .await?;
-        for run in &cancelled_agent_team_runs {
+        let (cancelled_agent_team_workers, cancelled_agent_team_approvals) =
+            super::agent_team::cancel_agent_team_workers_for_thread_in_tx(
+                transaction,
+                thread_id,
+                now,
+            )
+            .await?;
+        for worker in &cancelled_agent_team_workers {
             outcome.events.push((
-                "agent_team_run_updated",
-                ServerEvent::AgentTeamRunUpdated { run: run.clone() },
+                "agent_team_worker_updated",
+                ServerEvent::AgentTeamWorkerUpdated {
+                    worker: worker.clone(),
+                },
             ));
         }
         for approval in &cancelled_agent_team_approvals {
@@ -502,31 +508,30 @@ impl Actor {
         if thread_has_active_turns(transaction, thread_id).await? {
             return Ok(thread_lifecycle_busy(thread_id, "deleted"));
         }
-        let active_agent_team_runs: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM proj_agent_team_runs WHERE parent_thread_id = ? \
+        let active_agent_team_workers: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM proj_agent_team_workers WHERE parent_thread_id = ? \
              AND status IN ('queued', 'preparing', 'running', 'waiting_approval')",
         )
         .bind(thread_id)
         .fetch_one(&mut **transaction)
         .await?;
-        if active_agent_team_runs > 0 {
+        if active_agent_team_workers > 0 {
             return Ok(Outcome::rejected_with(
                 thread_id,
                 ErrorCode::InvalidState,
-                "a thread with active or queued Agent Team runs cannot be deleted; wait for \
+                "a thread with active or queued Agent Team workers cannot be deleted; wait for \
                  them to finish or cancel them first",
             ));
         }
-        let agent_team_run_ids: Vec<String> = sqlx::query_scalar(
-            "SELECT run_id FROM proj_agent_team_runs WHERE parent_thread_id = ?",
+        let agent_team_worker_ids: Vec<String> = sqlx::query_scalar(
+            "SELECT worker_id FROM proj_agent_team_workers WHERE parent_thread_id = ?",
         )
         .bind(thread_id)
         .fetch_all(&mut **transaction)
         .await?;
-        if agent_team_run_ids
-            .iter()
-            .any(|run_id| self.reservation_held(&Self::agent_team_merge_operation_key(run_id)))
-        {
+        if agent_team_worker_ids.iter().any(|worker_id| {
+            self.reservation_held(&Self::agent_team_merge_operation_key(worker_id))
+        }) {
             return Ok(Outcome::rejected_with(
                 thread_id,
                 ErrorCode::InvalidState,
@@ -535,7 +540,7 @@ impl Actor {
         }
         let pending_agent_team_sql = format!(
             "SELECT {APPROVAL_COLUMNS} FROM proj_approvals \
-             WHERE thread_id = ? AND agent_team_run_id IS NOT NULL AND status = 'pending' \
+             WHERE thread_id = ? AND agent_team_worker_id IS NOT NULL AND status = 'pending' \
              ORDER BY created_at, approval_id"
         );
         let pending_agent_team_rows = sqlx::query(AssertSqlSafe(pending_agent_team_sql))
@@ -551,7 +556,7 @@ impl Actor {
             "DELETE FROM proj_turns WHERE thread_id = ?",
             "DELETE FROM checkpoints WHERE thread_id = ?",
             "DELETE FROM proj_pull_requests WHERE thread_id = ?",
-            "DELETE FROM proj_agent_team_runs WHERE parent_thread_id = ?",
+            "DELETE FROM proj_agent_team_workers WHERE parent_thread_id = ?",
         ] {
             sqlx::query(statement)
                 .bind(thread_id)

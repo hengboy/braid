@@ -29,6 +29,7 @@ mod api_preview;
 mod api_projects;
 mod api_provider_quota;
 mod api_review_notes;
+mod api_thread_artifacts;
 mod api_threads;
 mod api_usage;
 mod api_worktree_config;

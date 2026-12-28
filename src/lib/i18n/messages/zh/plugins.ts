@@ -36,15 +36,40 @@ export const zhPlugins: Record<string, string> = {
   "Agent Team settings": "Agent Team 设置",
   "Agent Team overview": "Agent Team 概览",
   "Multi-agent Agent Team workflows with automatic lead feedback and orchestrator roles.":
-    "多 Agent Agent Team 工作流，支持自动回传与编排角色。",
-  "Agent Team roles...": "Agent Team 角色…",
+    "多 Agent 团队工作流，支持自动回传与编排 Agent。",
+  "Multi-agent Agent Team workflows with automatic lead feedback and orchestrator agents.":
+    "多 Agent 团队工作流，支持自动回传与编排 Agent。",
+  "Agent Team roles...": "Agent Team Agent…",
+  "Agent Team agents...": "Agent Team Agent…",
   "Open the Agent Team settings section.": "打开 Agent Team 设置分区。",
   "Manage all Agents, models and collaboration policies.":
-    "管理所有 Agent、模型与协作策略。",
+    "管理全部 Agent、模型与协作策略。",
   "Manage agent roles, model overrides and thread orchestration policies.":
-    "管理 Agent 角色、模型覆盖与线程编排策略。",
+    "管理团队 Agent、模型覆盖与线程编排策略。",
   "Manage agent roles, model overrides, and thread orchestration policies.":
-    "管理 Agent 角色、模型覆盖与线程编排策略。",
+    "管理团队 Agent、模型覆盖与线程编排策略。",
+  "Manage team Agents, model overrides and collaboration policies.":
+    "管理团队 Agent、模型覆盖与协作策略。",
+  "Manage Team Agents, model overrides and collaboration policies.":
+    "管理团队 Agent、模型覆盖与协作策略。",
+  "Team Agents": "团队 Agent",
+  "Team agents": "团队 Agent",
+  "Team Agent": "团队 Agent",
+  "Team agent": "团队 Agent",
+  "Collaboration Policy": "协作策略",
+  "Collaboration policy": "协作策略",
+  "Agent Team Playbooks": "Agent Team Playbooks",
+  "Built-in and custom Agent Team playbooks.":
+    "内置与自定义 Agent Team Playbooks。",
+  "Team Agents, Collaboration Policy and Playbooks.":
+    "团队 Agent、协作策略与 Playbooks。",
+  Provider: "Provider",
+  "Agent Worker": "Agent Worker",
+  "Agent Workers": "Agent Workers",
+  "Main Session": "主会话",
+  "Native Subagents": "原生子代理",
+  "Switch engine and retry": "切换引擎重试",
+  "Switch engine": "切换引擎",
   Other: "其他",
   Recommended: "推荐",
   "Show {name}": "查看 {name}",
@@ -115,7 +140,9 @@ export const zhPlugins: Record<string, string> = {
   "Scrollable changelog": "可上下滚动的更新日志",
   "No active plugins.": "没有已启用的插件。",
   "Enable an installed plugin to see its Skills, commands, roles and MCP servers.":
-    "启用已安装的插件后即可查看其技能、命令、角色与 MCP 服务。",
+    "启用已安装的插件后即可查看其技能、命令、Agent 与 MCP 服务。",
+  "Enable an installed plugin to see its Skills, commands, agents and MCP servers.":
+    "启用已安装的插件后即可查看其技能、命令、Agent 与 MCP 服务。",
   "No content matches your search.": "没有符合搜索条件的内容。",
   "Try a different search or clear the search box.":
     "请尝试其他搜索词或清空搜索框。",
@@ -158,15 +185,19 @@ export const zhPlugins: Record<string, string> = {
   "MCP servers": "MCP 服务",
   "No MCP servers.": "暂无 MCP 服务。",
   "Commands & prompts": "命令与提示词",
-  "Custom roles": "自定义角色",
-  "Roles & panels": "角色与面板",
-  "No panels, settings pages or roles.": "暂无面板、设置页或角色。",
+  "Custom roles": "自定义 Agent",
+  "Custom agents": "自定义 Agent",
+  "Roles & panels": "Agent 与面板",
+  "Agents & panels": "Agent 与面板",
+  "No panels, settings pages or roles.": "暂无面板、设置页或 Agent。",
+  "No panels, settings pages or agents.": "暂无面板、设置页或 Agent。",
   Panels: "面板",
   "Open panel": "打开面板",
   "Enable plugin to open": "启用插件后可打开",
   "Settings pages": "设置页",
   "Enable plugin to configure": "启用插件后可配置",
-  Roles: "角色",
+  Roles: "Agent",
+  Agents: "Agent",
   "Can delegate · depth {depth}": "可委派 · 深度 {depth}",
   "No delegation": "不可委派",
   "Host capabilities": "宿主能力",
@@ -246,8 +277,9 @@ export const zhPlugins: Record<string, string> = {
     "此主机无法识别该执行类型。",
   "Read thread metadata and messages": "读取对话元数据与消息",
   "Wake or continue the lead thread": "唤醒或继续主对话",
-  "Spawn child agents in threads": "在对话中派生子代理",
-  "Orchestrate delegated roles": "编排委派的角色",
+  "Spawn child agents in threads": "在对话中派生原生子代理",
+  "Orchestrate delegated roles": "编排委派的 Agent",
+  "Orchestrate delegated agents": "编排委派的 Agent",
   "Create and manage git worktrees": "创建和管理 Git 工作树",
   "Request approvals for guarded actions": "为受保护操作请求审批",
   "Read workspace files": "读取工作区文件",
@@ -255,10 +287,12 @@ export const zhPlugins: Record<string, string> = {
   "Read and write its own settings": "读写自身设置",
   "Register MCP servers": "注册 MCP 服务",
   "Show notifications": "显示通知",
-  "Read provider and model metadata": "读取服务商与模型元数据",
+  "Read provider and model metadata": "读取 Provider 与模型元数据",
   "Unrecognized capability": "无法识别的能力",
   "Multi-agent Agent Team, role orchestration and thread-level automation.":
-    "多 Agent 团队、角色分工与线程级自动化。",
+    "多 Agent 团队、Agent 编排与线程级自动化。",
+  "Multi-agent Agent Team, agent orchestration and thread-level automation.":
+    "多 Agent 团队、Agent 编排与线程级自动化。",
   "Faster input, reusable instructions and prompt workflows.":
     "更快的输入、可复用的指令与提示词工作流。",
   "Bring documents, notes and workspace context into sessions.":
@@ -268,7 +302,9 @@ export const zhPlugins: Record<string, string> = {
   "Additional plugins that do not fit a fixed category.":
     "其他扩展与工具插件。",
   "Plugin changes apply to this host immediately; Skills, commands, roles and MCP servers follow their plugin's enabled state.":
-    "插件变更会立即热应用到当前主机；Skills、命令、角色与 MCP 服务器随所属插件统一启停。",
+    "插件变更会立即热应用到当前主机；Skills、命令、Agent 与 MCP 服务器随所属插件统一启停。",
+  "Plugin changes apply to this host immediately; Skills, commands, agents and MCP servers follow their plugin's enabled state.":
+    "插件变更会立即热应用到当前主机；Skills、命令、Agent 与 MCP 服务器随所属插件统一启停。",
   "Follows its plugin": "随所属插件启停",
   "Viewing active contributions from all enabled plugins.":
     "按内容类型查看全部已启用插件贡献",
@@ -307,7 +343,9 @@ export const zhPlugins: Record<string, string> = {
   "Uninstalls apply immediately without restarting Braid.":
     "卸载会立即热生效，无需重启 Braid。",
   "Uninstalling removes this plugin's panels, commands, mentions, roles and MCP servers from this host immediately; existing session history is unaffected. Settings and plugin storage are kept by default and remain available if you reinstall.":
-    "卸载后，该插件提供的面板、命令、快捷提及、角色与 MCP 服务器会从当前主机立即移除；历史会话内容不受影响。设置与插件存储默认保留，之后重新安装仍可继续使用。",
+    "卸载后，该插件提供的面板、命令、快捷提及、Agent 与 MCP 服务器会从当前主机立即移除；历史会话内容不受影响。设置与插件存储默认保留，之后重新安装仍可继续使用。",
+  "Uninstalling removes this plugin's panels, commands, mentions, agents and MCP servers from this host immediately; existing session history is unaffected. Settings and plugin storage are kept by default and remain available if you reinstall.":
+    "卸载后，该插件提供的面板、命令、快捷提及、Agent 与 MCP 服务器会从当前主机立即移除；历史会话内容不受影响。设置与插件存储默认保留，之后重新安装仍可继续使用。",
   "Includes plugin storage and settings. This cannot be undone.":
     "包括插件存储与设置，清除后不可恢复。",
   "{name} · {count} versions": "{name} · 共 {count} 个版本",
