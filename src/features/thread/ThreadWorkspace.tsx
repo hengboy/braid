@@ -197,13 +197,68 @@ function OfflineReadOnlyBanner() {
 
 /** One thread-scoped browser notice rendered above the conversation timeline. */
 export type BrowserAttention = {
-  kind: "approval" | "waiting_human";
+  kind: "approval" | "waiting_human" | "agent_activity";
   sessionId: string;
   threadId?: string | null;
   action?: string;
   origin?: string;
   title?: string;
 };
+
+/** One thread- or draft-scoped browser notice shared by conversation and draft views. */
+function BrowserAttentionCard({
+  attention,
+  onOpenBrowserSession,
+}: {
+  attention: BrowserAttention;
+  onOpenBrowserSession?: (sessionId: string, agent?: boolean) => void;
+}) {
+  const t = useT();
+  return (
+    <Card className="mx-4 mt-2 border-warning/60 bg-warning-surface">
+      <CardHeader>
+        <CardTitle>
+          {attention.kind === "approval"
+            ? t("Browser approval needed")
+            : attention.kind === "waiting_human"
+              ? t("Browser needs you")
+              : t("Agent is working in the browser")}
+        </CardTitle>
+        {onOpenBrowserSession ? (
+          <Button
+            size="sm"
+            variant="outline"
+            onClick={() =>
+              onOpenBrowserSession(
+                attention.sessionId,
+                attention.kind !== "approval",
+              )
+            }
+          >
+            {t("Open browser")}
+          </Button>
+        ) : null}
+      </CardHeader>
+      <CardContent>
+        <p>
+          {attention.kind === "approval"
+            ? t("Browser wants to run {action} on {origin}.", {
+                action: attention.action ?? "",
+                origin: attention.origin ?? "",
+              })
+            : attention.kind === "waiting_human"
+              ? t("Browser is waiting for you to sign in or take over.")
+              : t("Browser is working in the background.")}
+        </p>
+        {attention.kind !== "approval" && attention.title ? (
+          <p className="mt-1 text-xs text-muted-foreground">
+            {attention.title}
+          </p>
+        ) : null}
+      </CardContent>
+    </Card>
+  );
+}
 
 export type ThreadWorkspaceProps = {
   descriptor?: HostDescriptor;
@@ -1353,6 +1408,14 @@ export function ThreadWorkspace({
               </div>
             )}
           </div>
+          {browserAttention ? (
+            <div className="shrink-0 pb-1">
+              <BrowserAttentionCard
+                attention={browserAttention}
+                onOpenBrowserSession={onOpenBrowserSession}
+              />
+            </div>
+          ) : null}
           {showDraftComposer ? (
             <div
               className={cn(
@@ -1875,47 +1938,10 @@ export function ThreadWorkspace({
               ) : null}
 
               {browserAttention ? (
-                <Card className="mx-4 mt-2 border-warning/60 bg-warning-surface">
-                  <CardHeader>
-                    <CardTitle>
-                      {browserAttention.kind === "approval"
-                        ? t("Browser approval needed")
-                        : t("Browser needs you")}
-                    </CardTitle>
-                    {onOpenBrowserSession ? (
-                      <Button
-                        size="sm"
-                        variant="outline"
-                        onClick={() =>
-                          onOpenBrowserSession(
-                            browserAttention.sessionId,
-                            browserAttention.kind === "waiting_human",
-                          )
-                        }
-                      >
-                        {t("Open browser")}
-                      </Button>
-                    ) : null}
-                  </CardHeader>
-                  <CardContent>
-                    <p>
-                      {browserAttention.kind === "approval"
-                        ? t("Browser wants to run {action} on {origin}.", {
-                            action: browserAttention.action ?? "",
-                            origin: browserAttention.origin ?? "",
-                          })
-                        : t(
-                            "Browser is waiting for you to sign in or take over.",
-                          )}
-                    </p>
-                    {browserAttention.kind === "waiting_human" &&
-                    browserAttention.title ? (
-                      <p className="mt-1 text-xs text-muted-foreground">
-                        {browserAttention.title}
-                      </p>
-                    ) : null}
-                  </CardContent>
-                </Card>
+                <BrowserAttentionCard
+                  attention={browserAttention}
+                  onOpenBrowserSession={onOpenBrowserSession}
+                />
               ) : null}
 
               {agentTeamEnabled && !onOpenAgentTeamRun && openAgentTeamId ? (

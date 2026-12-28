@@ -12,6 +12,8 @@ import type {
   BrowserApproval,
   BrowserDownload,
   BrowserGrabPayload,
+  BrowserHandoff,
+  BrowserHandoffResponse,
   BrowserLeaseResponse,
   BrowserLocalServerEntry,
   BrowserNavigationError,
@@ -179,6 +181,12 @@ function errorMessage(
   return error instanceof Error && error.message ? error.message : fallback;
 }
 
+function isActiveHandoff(handoff: BrowserHandoff | null | undefined): boolean {
+  return (
+    handoff?.status === "waiting" || handoff?.status === "human_processing"
+  );
+}
+
 function isHttpUrl(url: string | null | undefined): boolean {
   return /^https?:\/\//i.test((url ?? "").trim());
 }
@@ -281,6 +289,9 @@ export function BrowserPanel({
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [controlBusy, setControlBusy] = useState(false);
+  const [handoffActionError, setHandoffActionError] = useState<string | null>(
+    null,
+  );
   const [localHumanSessionId, setLocalHumanSessionId] = useState<string | null>(
     null,
   );
@@ -854,6 +865,10 @@ export function BrowserPanel({
   const targetThreadId = threadId ?? activeSession?.thread_id ?? null;
   const activePageUrl = activeSession?.url ?? "";
 
+  useEffect(() => {
+    setHandoffActionError(null);
+  }, [effectiveSessionId]);
+
   // Hydrate subagent-owned sessions quietly so quick-link filtering and
   // agent ownership stay accurate after a fresh mount (the status UI is gone,
   // but backend browser subagent runs still own their exclusive sessions).
@@ -1084,6 +1099,14 @@ export function BrowserPanel({
           break;
         case "session_updated":
           store.upsertBrowserSession(hostId, message.session);
+          if (
+            message.session.handoff &&
+            !isActiveHandoff(message.session.handoff)
+          ) {
+            setLocalHumanSessionId((current) =>
+              current === message.session.session_id ? null : current,
+            );
+          }
           if (message.session.last_error !== undefined) {
             setNavigationErrorsBySessionId((current) => ({
               ...current,
@@ -1307,12 +1330,17 @@ export function BrowserPanel({
     ? (browserState.leasesBySessionId[effectiveSessionId] ?? null)
     : null;
   const activeLeaseHeld = activeLease?.status === "active";
-  const controlMode: BrowserControlMode =
-    activeLeaseHeld && activeLease.owner_kind === "human"
+  const activeHandoff = activeSession?.handoff ?? null;
+  const handoffActive = isActiveHandoff(activeHandoff);
+  const legacyWaiting =
+    !activeHandoff && activeSession?.status === "waiting_human";
+  const controlMode: BrowserControlMode = handoffActive
+    ? "waiting_human"
+    : activeLeaseHeld && activeLease.owner_kind === "human"
       ? "human"
       : localHumanSessionId === effectiveSessionId
         ? "human"
-        : activeSession?.status === "waiting_human"
+        : legacyWaiting
           ? "waiting_human"
           : activeLeaseHeld && activeLease.owner_kind === "agent"
             ? "agent"
@@ -1396,6 +1424,34 @@ export function BrowserPanel({
     void browser.stop(activeSession.session_id).catch(() => {});
   };
 
+  const runHandoffAction = async (
+    sessionId: string,
+    action: () => Promise<BrowserHandoffResponse>,
+  ): Promise<boolean> => {
+    if (controlBusyRef.current) {
+      return false;
+    }
+    controlBusyRef.current = true;
+    setControlBusy(true);
+    setHandoffActionError(null);
+    try {
+      const response = await action();
+      store.upsertBrowserSession(hostId, response.session);
+      if (response.lease !== undefined) {
+        store.setBrowserLease(hostId, sessionId, response.lease ?? null);
+      }
+      return true;
+    } catch (error) {
+      const message = errorMessage(error);
+      setHandoffActionError(message);
+      setActionError(message);
+      return false;
+    } finally {
+      controlBusyRef.current = false;
+      setControlBusy(false);
+    }
+  };
+
   const runControlAction = async (
     sessionId: string,
     action: () => Promise<BrowserLeaseResponse>,
@@ -1449,6 +1505,18 @@ export function BrowserPanel({
     if (!browser || !sessionId || controlBusyRef.current) {
       return;
     }
+    if (handoffActive) {
+      const ok = await runHandoffAction(sessionId, () =>
+        browser.completeHandoff(sessionId, { by: "human" }),
+      );
+      if (ok) {
+        setLocalHumanSessionId((current) =>
+          current === sessionId ? null : current,
+        );
+        store.setBrowserAgentCursor(hostId, sessionId, null);
+      }
+      return;
+    }
     const ok = await runControlAction(sessionId, () =>
       browser.releaseControl(sessionId),
     );
@@ -1457,6 +1525,30 @@ export function BrowserPanel({
         current === sessionId ? null : current,
       );
     }
+  };
+
+  const cancelHandoff = async () => {
+    const sessionId = activeSession?.session_id;
+    if (!browser || !sessionId || controlBusyRef.current) {
+      return;
+    }
+    const ok = await runHandoffAction(sessionId, () =>
+      browser.cancelHandoff(sessionId, { by: "human" }),
+    );
+    if (ok) {
+      setLocalHumanSessionId((current) =>
+        current === sessionId ? null : current,
+      );
+      store.setBrowserAgentCursor(hostId, sessionId, null);
+    }
+  };
+
+  const extendHandoff = async () => {
+    const sessionId = activeSession?.session_id;
+    if (!browser || !sessionId || controlBusyRef.current) {
+      return;
+    }
+    await runHandoffAction(sessionId, () => browser.extendHandoff(sessionId));
   };
 
   const resolveBounds =
@@ -3415,6 +3507,15 @@ export function BrowserPanel({
                       ? () => void takeControl(effectiveSessionId)
                       : undefined
                   }
+                  handoff={activeHandoff}
+                  legacyWaiting={legacyWaiting}
+                  handoffBusy={controlBusy}
+                  handoffError={handoffActionError}
+                  nativeWindowSupported={nativeWindowSupported}
+                  onOpenNativeWindow={() => void openNativeWindow()}
+                  onReturnControl={() => void returnControl()}
+                  onCancelHandoff={() => void cancelHandoff()}
+                  onExtendHandoff={() => void extendHandoff()}
                   interactMode={interactMode}
                   grabHoverStore={grabHoverStore}
                   onGrabHover={(x, y) => handleGrabHover(x, y)}
@@ -3454,6 +3555,11 @@ export function BrowserPanel({
                   streamStatus={streamStatus}
                   controlMode={controlMode}
                   sessionStatus={activeSession?.status}
+                  handoff={activeHandoff}
+                  handoffBusy={controlBusy}
+                  handoffError={handoffActionError}
+                  onCancelHandoff={() => void cancelHandoff()}
+                  onExtendHandoff={() => void extendHandoff()}
                   runtime={runtime}
                   runtimeProgress={runtimeProgress}
                   runtimeBusy={runtimeBusy}

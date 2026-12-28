@@ -20,7 +20,9 @@ use braid_protocol::browser::{
     BrowserDownloadProgress, BrowserDownloadResponse, BrowserDownloadStatus,
     BrowserDownloadsResponse, BrowserExtensionEntry, BrowserExtensionsResponse, BrowserFindRequest,
     BrowserFindResponse, BrowserGrabHoverRequest, BrowserGrabHoverResponse, BrowserGrabRequest,
-    BrowserGrabResponse, BrowserHistoryResponse, BrowserHostFacts, BrowserIdentityRequest,
+    BrowserGrabResponse, BrowserHandoff, BrowserHandoffCancelRequest,
+    BrowserHandoffCompleteRequest, BrowserHandoffExtendRequest, BrowserHandoffResponse,
+    BrowserHandoffStatus, BrowserHistoryResponse, BrowserHostFacts, BrowserIdentityRequest,
     BrowserInputEvent, BrowserLeaseResponse, BrowserLocalServerEntry, BrowserLocalServersResponse,
     BrowserMemorySaverConfig, BrowserNavigateResponse, BrowserNetworkResponse, BrowserPagePrompt,
     BrowserPasswordSummary, BrowserPasswordsResponse, BrowserPrepareRuntimeRequest,
@@ -33,7 +35,7 @@ use braid_protocol::browser::{
     BrowserUploadStageRequest, BrowserUploadSubmitRequest, BrowserUploadSubmitResponse,
     BrowserUploadsResponse, BrowserUserAgentMode, BrowserViewportRequest, BrowserVisitEntry,
     BrowserVisitsResponse, BrowserWaitRequest, BrowserWaitResponse, BrowserZoomRequest,
-    BrowserZoomResponse, CreateBrowserSpaceRequest, HostToClient, LeaseOwnerKind,
+    BrowserZoomResponse, CreateBrowserSpaceRequest, HostToClient, LeaseOwnerKind, LeaseStatus,
     LoadBrowserExtensionRequest, NavigateBrowserRequest, OpenBrowserSessionRequest, PolicyDecision,
     RevealBrowserPasswordResponse, SaveBrowserPasswordRequest, StartBrowserSubagentRequest,
     ToggleBrowserExtensionRequest, UpdateBrowserPolicyRequest,
@@ -73,12 +75,31 @@ use crate::space::{BrowserSpaceConfig, BrowserSpaceManager};
 
 /// Browser events are host-wide summary events rather than thread-scoped stream frames.
 const BROWSER_EVENT_STREAM: &str = "browser";
-/// Longest a browser action or human handoff waits for a decision before expiring.
+/// Longest a browser action approval waits for a decision before expiring.
 const APPROVAL_TIMEOUT: Duration = Duration::from_secs(300);
-/// Poll interval while waiting for a page condition.
+/// Poll interval while waiting for a page condition or a handoff state change.
 const WAIT_POLL_INTERVAL: Duration = Duration::from_millis(200);
 /// Maximum timeout accepted by one `browser_wait` call.
 const MAX_WAIT_TIMEOUT_MS: u64 = 30_000;
+/// Default timeout of a human handoff, long enough for real login, 2FA or payment work.
+pub const DEFAULT_HANDOFF_TIMEOUT_MS: u64 = 15 * 60 * 1000;
+/// Maximum deadline extension accepted for one human handoff.
+pub const MAX_HANDOFF_TIMEOUT_MS: u64 = 24 * 60 * 60 * 1000;
+/// Default and bounded timeout configuration of one human handoff.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BrowserHandoffConfig {
+    pub default_timeout_ms: u64,
+    pub max_timeout_ms: u64,
+}
+
+impl Default for BrowserHandoffConfig {
+    fn default() -> Self {
+        Self {
+            default_timeout_ms: DEFAULT_HANDOFF_TIMEOUT_MS,
+            max_timeout_ms: MAX_HANDOFF_TIMEOUT_MS,
+        }
+    }
+}
 
 /// Configuration of all browser control-plane components.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -89,6 +110,7 @@ pub struct BrowserServiceConfig {
     pub snapshot: SnapshotConfig,
     pub sandbox: BrowserSandboxConfig,
     pub memory_saver: BrowserMemorySaverConfig,
+    pub handoff: BrowserHandoffConfig,
 }
 
 /// In-memory wake-up routing between a persisted browser approval and the action waiting on it.
@@ -122,6 +144,41 @@ impl BrowserApprovalRouter {
     fn pending(
         &self,
     ) -> std::sync::MutexGuard<'_, HashMap<String, oneshot::Sender<BrowserApprovalStatus>>> {
+        self.pending.lock_or_recover()
+    }
+}
+
+/// In-memory wake-up routing between a persisted browser handoff and the waiter blocked on it.
+#[derive(Default)]
+struct BrowserHandoffRouter {
+    pending: std::sync::Mutex<HashMap<String, oneshot::Sender<BrowserHandoffStatus>>>,
+}
+
+impl BrowserHandoffRouter {
+    /// Register interest in one handoff decision, replacing any earlier waiter.
+    fn register(&self, handoff_id: &str) -> oneshot::Receiver<BrowserHandoffStatus> {
+        let (sender, receiver) = oneshot::channel();
+        self.pending().insert(handoff_id.to_owned(), sender);
+        receiver
+    }
+
+    /// Deliver one terminal handoff status, returning whether a waiter was present.
+    fn resolve(&self, handoff_id: &str, status: BrowserHandoffStatus) -> bool {
+        let Some(sender) = self.pending().remove(handoff_id) else {
+            return false;
+        };
+        let _ = sender.send(status);
+        true
+    }
+
+    /// Abandon a waiter whose handoff will never resolve through it.
+    fn cancel(&self, handoff_id: &str) -> bool {
+        self.pending().remove(handoff_id).is_some()
+    }
+
+    fn pending(
+        &self,
+    ) -> std::sync::MutexGuard<'_, HashMap<String, oneshot::Sender<BrowserHandoffStatus>>> {
         self.pending.lock_or_recover()
     }
 }
@@ -246,6 +303,8 @@ pub struct BrowserService {
     config: BrowserServiceConfig,
     proxy: Option<Arc<braid_core::proxy::ProxyRuntime>>,
     approvals: BrowserApprovalRouter,
+    handoffs: BrowserHandoffRouter,
+    handoff_lock: tokio::sync::Mutex<()>,
     session_allowlist: Arc<std::sync::Mutex<HashSet<(String, String, BrowserApprovalActionKind)>>>,
     cert_trust: Arc<LocalCertificateTrustController>,
     local_servers_cache: Arc<Mutex<Option<LocalServersCacheEntry>>>,
@@ -436,6 +495,8 @@ impl BrowserService {
             config,
             proxy: None,
             approvals: BrowserApprovalRouter::default(),
+            handoffs: BrowserHandoffRouter::default(),
+            handoff_lock: tokio::sync::Mutex::new(()),
             session_allowlist,
             cert_trust,
             local_servers_cache: Arc::new(Mutex::new(None)),
@@ -523,6 +584,35 @@ impl BrowserService {
     }
 
     async fn publish(&self, event: ServerEvent) {
+        let event = match event {
+            ServerEvent::BrowserSessionUpdated { mut session } => {
+                if let Ok(Some(handoff)) = self
+                    .storage
+                    .get_latest_browser_handoff(&session.session_id)
+                    .await
+                {
+                    session.handoff = Some(handoff);
+                }
+                ServerEvent::BrowserSessionUpdated { session }
+            }
+            ServerEvent::BrowserSessionOpenedByAgent {
+                mut session,
+                project_id,
+            } => {
+                if let Ok(Some(handoff)) = self
+                    .storage
+                    .get_latest_browser_handoff(&session.session_id)
+                    .await
+                {
+                    session.handoff = Some(handoff);
+                }
+                ServerEvent::BrowserSessionOpenedByAgent {
+                    session,
+                    project_id,
+                }
+            }
+            other => other,
+        };
         if let Some(publisher) = &self.observer_publisher {
             publisher
                 .publish_observer_event(BROWSER_EVENT_STREAM, event)
@@ -1026,7 +1116,8 @@ impl BrowserService {
     /// Look up one browser session.
     pub async fn get_session(&self, session_id: &str) -> BrowserResult<BrowserSession> {
         let session = self.sessions.get_session(session_id).await?;
-        Ok(self.overlay_discarded(session))
+        let session = self.overlay_discarded(session);
+        self.attach_handoff(session).await
     }
 
     /// List browser sessions.
@@ -1035,10 +1126,12 @@ impl BrowserService {
         space_id: Option<&str>,
     ) -> BrowserResult<Vec<BrowserSession>> {
         let sessions = self.sessions.list_sessions(space_id).await?;
-        Ok(sessions
-            .into_iter()
-            .map(|session| self.overlay_discarded(session))
-            .collect())
+        let mut enriched = Vec::with_capacity(sessions.len());
+        for session in sessions {
+            let session = self.overlay_discarded(session);
+            enriched.push(self.attach_handoff(session).await?);
+        }
+        Ok(enriched)
     }
 
     fn overlay_discarded(&self, mut session: BrowserSession) -> BrowserSession {
@@ -1050,6 +1143,74 @@ impl BrowserService {
             session.discarded = Some(true);
         }
         session
+    }
+
+    async fn attach_handoff(&self, mut session: BrowserSession) -> BrowserResult<BrowserSession> {
+        session.handoff = self
+            .storage
+            .get_latest_browser_handoff(&session.session_id)
+            .await?;
+        Ok(session)
+    }
+
+    async fn session_with_handoff(&self, session_id: &str) -> BrowserResult<BrowserSession> {
+        let session = self.sessions.get_session(session_id).await?;
+        let session = self.overlay_discarded(session);
+        self.attach_handoff(session).await
+    }
+
+    async fn publish_session_with_handoff(
+        &self,
+        mut session: BrowserSession,
+        handoff: Option<BrowserHandoff>,
+    ) -> BrowserResult<BrowserSession> {
+        session.handoff = match handoff {
+            Some(handoff) => Some(handoff),
+            None => {
+                self.storage
+                    .get_latest_browser_handoff(&session.session_id)
+                    .await?
+            }
+        };
+        let session = self.overlay_discarded(session);
+        self.publish(ServerEvent::BrowserSessionUpdated {
+            session: session.clone(),
+        })
+        .await;
+        Ok(session)
+    }
+
+    async fn active_handoff_record(
+        &self,
+        session_id: &str,
+    ) -> BrowserResult<Option<braid_core::storage::browser::BrowserHandoffRecord>> {
+        Ok(self
+            .storage
+            .get_active_browser_handoff_record(session_id)
+            .await?)
+    }
+
+    async fn ensure_no_active_handoff(&self, session_id: &str) -> BrowserResult<()> {
+        if let Some(active) = self.active_handoff_record(session_id).await?
+            && matches!(
+                active.handoff.status,
+                BrowserHandoffStatus::Waiting | BrowserHandoffStatus::HumanProcessing
+            )
+        {
+            return Err(BrowserError::HumanHandoffRequired(format!(
+                "human handoff `{}` is {}; wait with browser_control action 'wait' or browser_request_human until the human returns control",
+                active.handoff.handoff_id,
+                active.handoff.status.as_str()
+            )));
+        }
+        Ok(())
+    }
+
+    fn effective_handoff_timeout_ms(&self, requested: Option<u64>) -> i64 {
+        let max = self.config.handoff.max_timeout_ms.max(1);
+        let default = self.config.handoff.default_timeout_ms.clamp(1, max);
+        let timeout = requested.unwrap_or(default).clamp(1, max);
+        i64::try_from(timeout).unwrap_or(i64::MAX)
     }
 
     /// Pending page-level prompts of one session.
@@ -1333,7 +1494,11 @@ impl BrowserService {
     }
 
     /// Close one browser session and revoke its lease.
+    ///
+    /// An active handoff is cancelled with `decided_by = "session_closed"` so its waiter exits
+    /// instead of blocking until the handoff deadline.
     pub async fn close_session(&self, session_id: &str) -> BrowserResult<()> {
+        let _handoff_guard = self.handoff_lock.lock().await;
         self.leases.revoke_for_session_close(session_id).await?;
         if self.cert_trust.on_session_closed(session_id) {
             let _ = self
@@ -1363,9 +1528,30 @@ impl BrowserService {
         ] {
             set.lock_or_recover().remove(session_id);
         }
-        if let Ok(Some(session)) = self.storage.get_browser_session(session_id).await {
-            self.publish(ServerEvent::BrowserSessionUpdated { session })
+        let mut closed_handoff_id = None;
+        if let Some(record) = self.active_handoff_record(session_id).await? {
+            let now = braid_core::now_ms();
+            let transition = self
+                .storage
+                .finish_browser_handoff_without_agent_lease(
+                    &record.handoff.handoff_id,
+                    BrowserHandoffStatus::Cancelled,
+                    Some("session_closed"),
+                    now,
+                )
+                .await?;
+            let _ = self
+                .publish_session_with_handoff(transition.session, Some(transition.handoff))
                 .await;
+            closed_handoff_id = Some(record.handoff.handoff_id);
+        }
+        if let Ok(Some(session)) = self.storage.get_browser_session(session_id).await {
+            let _ = self.publish_session_with_handoff(session, None).await;
+        }
+        if let Some(handoff_id) = closed_handoff_id {
+            let _ = self
+                .handoffs
+                .resolve(&handoff_id, BrowserHandoffStatus::Cancelled);
         }
         result
     }
@@ -1391,6 +1577,7 @@ impl BrowserService {
         actor: &str,
     ) -> BrowserResult<BrowserNavigateResponse> {
         let session = self.sessions.get_session(session_id).await?;
+        self.ensure_no_active_handoff(session_id).await?;
         let space = self.spaces.get_space(&session.space_id).await?;
         let approval_id = self
             .enforce_url_policy(
@@ -1799,6 +1986,7 @@ impl BrowserService {
         actor: &str,
     ) -> BrowserResult<BrowserNavigateResponse> {
         let session = self.sessions.get_session(session_id).await?;
+        self.ensure_no_active_handoff(session_id).await?;
         self.history_action_with(session, kind, actor, "mcp.browser_navigate", None)
             .await
     }
@@ -2131,6 +2319,7 @@ impl BrowserService {
         ) {
             return Err(BrowserError::SessionClosed);
         }
+        self.ensure_no_active_handoff(session_id).await?;
         let space = self.spaces.get_space(&session.space_id).await?;
         let target_url = if request.kind == BrowserActionKind::Navigate {
             request.url.as_deref().unwrap_or(&session.url)
@@ -2757,6 +2946,9 @@ impl BrowserService {
     }
 
     /// Acquire a control lease for an agent.
+    ///
+    /// While a human handoff is active or another owner holds control, the caller is queued with
+    /// `queued = true` and receives no usable lease or fencing token.
     pub async fn acquire_control(
         &self,
         session_id: &str,
@@ -2764,34 +2956,83 @@ impl BrowserService {
         read_only: bool,
         ttl_ms: Option<u64>,
     ) -> BrowserResult<BrowserLeaseResponse> {
-        self.sessions.get_session(session_id).await?;
+        let session = self.sessions.get_session(session_id).await?;
+        if matches!(
+            session.status,
+            BrowserSessionStatus::Closed | BrowserSessionStatus::Crashed
+        ) {
+            return Err(BrowserError::SessionClosed);
+        }
+        if let Some(active) = self.active_handoff_record(session_id).await?
+            && matches!(
+                active.handoff.status,
+                BrowserHandoffStatus::Waiting | BrowserHandoffStatus::HumanProcessing
+            )
+        {
+            let position = self.leases.queue_only(session_id, owner_id, ttl_ms).await;
+            return Ok(BrowserLeaseResponse {
+                session_id: session_id.to_owned(),
+                lease: None,
+                queued: true,
+                queue_position: Some(position),
+            });
+        }
         let acquired = self
             .leases
             .acquire(session_id, owner_id, read_only, ttl_ms)
             .await?;
         Ok(BrowserLeaseResponse {
             session_id: session_id.to_owned(),
-            lease: Some(acquired.lease),
+            lease: if acquired.queued {
+                None
+            } else {
+                Some(acquired.lease)
+            },
+            queued: acquired.queued,
+            queue_position: acquired.queue_position,
         })
     }
 
-    /// Take over control as a human operator.
+    /// Take over control as a human operator, moving a waiting handoff to human processing.
     pub async fn takeover(
         &self,
         session_id: &str,
         request: &BrowserTakeoverRequest,
     ) -> BrowserResult<BrowserLeaseResponse> {
+        let _guard = self.handoff_lock.lock().await;
         self.sessions.get_session(session_id).await?;
         let owner_id = request.actor_id.as_deref().unwrap_or("human");
         let lease = self
             .leases
             .take_over_human(session_id, owner_id, None)
             .await?;
-        self.refresh_session_after_control(session_id).await;
+        let mut active_handoff = None;
+        if let Some(record) = self.active_handoff_record(session_id).await? {
+            let updated = if record.handoff.status == BrowserHandoffStatus::Waiting {
+                self.storage
+                    .mark_browser_handoff_human_processing(
+                        &record.handoff.handoff_id,
+                        braid_core::now_ms(),
+                    )
+                    .await?
+            } else {
+                record.handoff
+            };
+            if let Some(session) = self.storage.get_browser_session(session_id).await? {
+                self.publish_session_with_handoff(session, Some(updated.clone()))
+                    .await?;
+            }
+            active_handoff = Some(updated);
+        }
+        if active_handoff.is_none() {
+            self.refresh_session_after_control(session_id).await;
+        }
         crate::subagent::BrowserSubagentManager::on_human_takeover(self, session_id).await?;
         Ok(BrowserLeaseResponse {
             session_id: session_id.to_owned(),
             lease: Some(lease),
+            queued: false,
+            queue_position: None,
         })
     }
 
@@ -2847,13 +3088,29 @@ impl BrowserService {
         .await
     }
 
-    /// Release human/agent control.
+    /// Release human/agent control, completing an active human handoff first.
     pub async fn release_control(
         &self,
         session_id: &str,
         request: &BrowserReleaseControlRequest,
     ) -> BrowserResult<BrowserLeaseResponse> {
         self.sessions.get_session(session_id).await?;
+        if self.active_handoff_record(session_id).await?.is_some() {
+            let completed = self
+                .complete_handoff(
+                    session_id,
+                    &BrowserHandoffCompleteRequest {
+                        by: request.actor_id.clone(),
+                    },
+                )
+                .await?;
+            return Ok(BrowserLeaseResponse {
+                session_id: session_id.to_owned(),
+                lease: completed.lease,
+                queued: false,
+                queue_position: None,
+            });
+        }
         let lease = self
             .leases
             .release(session_id, request.actor_id.as_deref(), None)
@@ -2862,18 +3119,79 @@ impl BrowserService {
         Ok(BrowserLeaseResponse {
             session_id: session_id.to_owned(),
             lease,
+            queued: false,
+            queue_position: None,
         })
     }
 
+    /// Renew an agent lease from its current fencing token.
+    pub async fn renew_control(
+        &self,
+        session_id: &str,
+        fencing_token: u64,
+        ttl_ms: Option<u64>,
+    ) -> BrowserResult<BrowserLeaseResponse> {
+        self.sessions.get_session(session_id).await?;
+        let lease = self.leases.renew(session_id, fencing_token, ttl_ms).await?;
+        Ok(BrowserLeaseResponse {
+            session_id: session_id.to_owned(),
+            lease: Some(lease),
+            queued: false,
+            queue_position: None,
+        })
+    }
+
+    /// Wait up to a bounded timeout for control, returning an active lease once available.
+    ///
+    /// When a human holds control or a handoff is active, the call polls and then returns the
+    /// queued state with no usable lease instead of a placeholder token.
+    pub async fn wait_for_control(
+        &self,
+        session_id: &str,
+        owner_id: &str,
+        timeout_ms: Option<u64>,
+        ttl_ms: Option<u64>,
+    ) -> BrowserResult<BrowserLeaseResponse> {
+        self.sessions.get_session(session_id).await?;
+        let timeout = timeout_ms.unwrap_or(30_000).clamp(1, 120_000);
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout);
+        loop {
+            let response = self
+                .acquire_control(session_id, owner_id, false, ttl_ms)
+                .await?;
+            if !response.queued
+                && response
+                    .lease
+                    .as_ref()
+                    .is_some_and(|lease| lease.status == LeaseStatus::Active)
+            {
+                return Ok(response);
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return Ok(response);
+            }
+            let remaining = deadline - now;
+            tokio::time::sleep(remaining.min(Duration::from_millis(100))).await;
+        }
+    }
+
     async fn refresh_session_after_control(&self, session_id: &str) {
+        if let Ok(Some(active)) = self.active_handoff_record(session_id).await
+            && matches!(
+                active.handoff.status,
+                BrowserHandoffStatus::Waiting | BrowserHandoffStatus::HumanProcessing
+            )
+        {
+            return;
+        }
         if let Ok(Some(mut session)) = self.storage.get_browser_session(session_id).await
             && session.status == BrowserSessionStatus::WaitingHuman
         {
             session.status = BrowserSessionStatus::Active;
             session.updated_at = braid_core::now_ms();
             if let Ok(persisted) = self.storage.upsert_browser_session(&session).await {
-                self.publish(ServerEvent::BrowserSessionUpdated { session: persisted })
-                    .await;
+                let _ = self.publish_session_with_handoff(persisted, None).await;
             }
         }
     }
@@ -2886,6 +3204,8 @@ impl BrowserService {
         Ok(BrowserLeaseResponse {
             session_id: session_id.to_owned(),
             lease,
+            queued: false,
+            queue_position: None,
         })
     }
 
@@ -2989,35 +3309,436 @@ impl BrowserService {
         Ok(BrowserApprovalResponse { approval })
     }
 
-    /// Pause a session and block until a human approves, denies or the request expires.
+    async fn handoff_agent_owner(
+        &self,
+        session_id: &str,
+        requested_by: Option<&str>,
+    ) -> BrowserResult<String> {
+        let now = braid_core::now_ms();
+        if let Some(lease) = self.storage.get_browser_lease(session_id).await?
+            && lease.status == LeaseStatus::Active
+            && lease.expires_at > now
+            && lease.owner_kind == LeaseOwnerKind::Agent
+        {
+            return Ok(lease.owner_id);
+        }
+        Ok(requested_by
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or("agent")
+            .to_owned())
+    }
+
+    /// Create a human handoff and block until the human completes, cancels or the deadline expires.
+    ///
+    /// Handoffs never create a [`BrowserApproval`] row; action permissions keep using the
+    /// approval flow independently.
     pub async fn request_human_handoff(
         &self,
         session_id: &str,
         reason: &str,
         thread_id: Option<String>,
         turn_id: Option<String>,
-    ) -> BrowserResult<BrowserApproval> {
+        next_step: Option<String>,
+        timeout_ms: Option<u64>,
+        requested_by: Option<&str>,
+    ) -> BrowserResult<BrowserHandoffResponse> {
         let session = self.sessions.get_session(session_id).await?;
-        if session.status != BrowserSessionStatus::WaitingHuman {
-            let mut waiting = session.clone();
-            waiting.status = BrowserSessionStatus::WaitingHuman;
-            waiting.updated_at = braid_core::now_ms();
-            let persisted = self.storage.upsert_browser_session(&waiting).await?;
-            self.publish(ServerEvent::BrowserSessionUpdated { session: persisted })
-                .await;
+        if matches!(
+            session.status,
+            BrowserSessionStatus::Closed | BrowserSessionStatus::Crashed
+        ) {
+            return Err(BrowserError::SessionClosed);
         }
-        let approval = self
-            .await_approval(
-                session_id.to_owned(),
-                thread_id.or(session.thread_id.clone()),
+        let (handoff, waiter) = {
+            let _guard = self.handoff_lock.lock().await;
+            if let Some(active) = self.active_handoff_record(session_id).await? {
+                return Err(BrowserError::InvalidRequest(format!(
+                    "session already has an active human handoff `{}`",
+                    active.handoff.handoff_id
+                )));
+            }
+            let agent_owner = self.handoff_agent_owner(session_id, requested_by).await?;
+            let now = braid_core::now_ms();
+            let timeout = self.effective_handoff_timeout_ms(timeout_ms);
+            let requester = requested_by
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .unwrap_or("agent")
+                .to_owned();
+            let handoff = BrowserHandoff {
+                handoff_id: Uuid::now_v7().to_string(),
+                session_id: session_id.to_owned(),
+                thread_id: thread_id.or(session.thread_id.clone()),
                 turn_id,
-                BrowserApprovalActionKind::RequestHuman,
-                origin_of(&session.url),
-                json!({ "reason": reason, "url": session.url }),
+                reason: reason.to_owned(),
+                next_step,
+                status: BrowserHandoffStatus::Waiting,
+                requested_by: requester,
+                created_at: now,
+                updated_at: now,
+                expires_at: now.saturating_add(timeout),
+                completed_at: None,
+                completed_by: None,
+            };
+            let receiver = self.handoffs.register(&handoff.handoff_id);
+            let transition = match self
+                .storage
+                .create_browser_handoff(&handoff, &agent_owner)
+                .await
+            {
+                Ok(transition) => transition,
+                Err(error) => {
+                    self.handoffs.cancel(&handoff.handoff_id);
+                    return Err(error.into());
+                }
+            };
+            let _ = self
+                .publish_session_with_handoff(transition.session, Some(handoff.clone()))
+                .await?;
+            (handoff, receiver)
+        };
+
+        let mut handoff = handoff;
+        let mut waiter = Some(waiter);
+        loop {
+            let current = self
+                .storage
+                .get_browser_handoff(&handoff.handoff_id)
+                .await?
+                .ok_or_else(|| {
+                    BrowserError::NotFound(format!("browser handoff `{}`", handoff.handoff_id))
+                })?;
+            handoff = current;
+            if handoff_is_terminal(handoff.status) {
+                break;
+            }
+            let now = braid_core::now_ms();
+            if now >= handoff.expires_at {
+                {
+                    let _guard = self.handoff_lock.lock().await;
+                    match self
+                        .finish_handoff_terminal_locked(
+                            &handoff.handoff_id,
+                            BrowserHandoffStatus::Expired,
+                            Some("host"),
+                            now,
+                        )
+                        .await
+                    {
+                        Ok(response) => {
+                            if let Some(updated) = response.handoff {
+                                handoff = updated;
+                            }
+                        }
+                        Err(BrowserError::Storage(_)) => {
+                            if let Some(updated) = self
+                                .storage
+                                .get_browser_handoff(&handoff.handoff_id)
+                                .await?
+                            {
+                                handoff = updated;
+                            }
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+                if handoff_is_terminal(handoff.status) {
+                    break;
+                }
+                continue;
+            }
+            let remaining = u64::try_from(handoff.expires_at - now).unwrap_or(0).max(1);
+            let sleep_ms = remaining.min(WAIT_POLL_INTERVAL.as_millis() as u64);
+            if let Some(receiver) = waiter.as_mut() {
+                tokio::select! {
+                    _ = receiver => {
+                        waiter = None;
+                    }
+                    _ = tokio::time::sleep(Duration::from_millis(sleep_ms)) => {}
+                }
+            } else {
+                tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
+            }
+        }
+        let session = self.session_with_handoff(session_id).await?;
+        let lease = self.leases.get_lease(session_id).await?;
+        Ok(BrowserHandoffResponse {
+            session,
+            handoff: Some(handoff),
+            lease,
+        })
+    }
+
+    /// Complete the active handoff, returning control to the stored agent atomically.
+    ///
+    /// Repeating this call after completion is idempotent and never rotates the fencing token or
+    /// creates another lease.
+    pub async fn complete_handoff(
+        &self,
+        session_id: &str,
+        request: &BrowserHandoffCompleteRequest,
+    ) -> BrowserResult<BrowserHandoffResponse> {
+        let _guard = self.handoff_lock.lock().await;
+        let Some(record) = self
+            .storage
+            .get_latest_browser_handoff_record(session_id)
+            .await?
+        else {
+            return Err(BrowserError::NotFound(format!(
+                "browser handoff for session `{session_id}`"
+            )));
+        };
+        match record.handoff.status {
+            BrowserHandoffStatus::Completed => {
+                let session = self.session_with_handoff(session_id).await?;
+                let lease = self.leases.get_lease(session_id).await?;
+                return Ok(BrowserHandoffResponse {
+                    session,
+                    handoff: Some(record.handoff),
+                    lease,
+                });
+            }
+            BrowserHandoffStatus::Waiting | BrowserHandoffStatus::HumanProcessing => {
+                let now = braid_core::now_ms();
+                if record.handoff.expires_at <= now {
+                    self.finish_handoff_terminal_locked(
+                        &record.handoff.handoff_id,
+                        BrowserHandoffStatus::Expired,
+                        Some("host"),
+                        now,
+                    )
+                    .await?;
+                    return Err(BrowserError::InvalidRequest(format!(
+                        "browser handoff `{}` expired and cannot be completed; request a new handoff if the human still needs to act",
+                        record.handoff.handoff_id
+                    )));
+                }
+            }
+            BrowserHandoffStatus::Cancelled
+            | BrowserHandoffStatus::Expired
+            | BrowserHandoffStatus::Unknown => {
+                return Err(BrowserError::InvalidRequest(format!(
+                    "browser handoff `{}` is {} and cannot be completed",
+                    record.handoff.handoff_id,
+                    record.handoff.status.as_str()
+                )));
+            }
+        }
+        let session = self.sessions.get_session(session_id).await?;
+        if matches!(
+            session.status,
+            BrowserSessionStatus::Closed | BrowserSessionStatus::Crashed
+        ) {
+            return Err(BrowserError::SessionClosed);
+        }
+        let completed_by = request
+            .by
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or("human");
+        let completion = self
+            .leases
+            .complete_handoff(
+                session_id,
+                &record.handoff.handoff_id,
+                Some(completed_by),
+                None,
             )
             .await?;
-        self.refresh_session_after_control(session_id).await;
-        Ok(approval)
+        let session = self
+            .publish_session_with_handoff(completion.session, Some(completion.handoff.clone()))
+            .await?;
+        let _ = self.handoffs.resolve(
+            &completion.handoff.handoff_id,
+            BrowserHandoffStatus::Completed,
+        );
+        Ok(BrowserHandoffResponse {
+            session,
+            handoff: Some(completion.handoff),
+            lease: Some(completion.lease),
+        })
+    }
+
+    /// Cancel the active handoff without granting an agent lease.
+    pub async fn cancel_handoff(
+        &self,
+        session_id: &str,
+        request: &BrowserHandoffCancelRequest,
+    ) -> BrowserResult<BrowserHandoffResponse> {
+        let _guard = self.handoff_lock.lock().await;
+        let handoff_id = match self.active_handoff_record(session_id).await? {
+            Some(record) => record.handoff.handoff_id,
+            None => match self
+                .storage
+                .get_latest_browser_handoff_record(session_id)
+                .await?
+            {
+                Some(record) if record.handoff.status == BrowserHandoffStatus::Cancelled => {
+                    let session = self.session_with_handoff(session_id).await?;
+                    let lease = self.leases.get_lease(session_id).await?;
+                    return Ok(BrowserHandoffResponse {
+                        session,
+                        handoff: Some(record.handoff),
+                        lease,
+                    });
+                }
+                Some(record) => {
+                    return Err(BrowserError::InvalidRequest(format!(
+                        "browser handoff `{}` is {} and cannot be cancelled",
+                        record.handoff.handoff_id,
+                        record.handoff.status.as_str()
+                    )));
+                }
+                None => {
+                    return Err(BrowserError::NotFound(format!(
+                        "browser handoff for session `{session_id}`"
+                    )));
+                }
+            },
+        };
+        let by = request
+            .by
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or("human");
+        self.finish_handoff_terminal_locked(
+            &handoff_id,
+            BrowserHandoffStatus::Cancelled,
+            Some(by),
+            braid_core::now_ms(),
+        )
+        .await
+    }
+
+    /// Extend the deadline of the active handoff without changing its status.
+    pub async fn extend_handoff(
+        &self,
+        session_id: &str,
+        request: &BrowserHandoffExtendRequest,
+    ) -> BrowserResult<BrowserHandoffResponse> {
+        let _guard = self.handoff_lock.lock().await;
+        let Some(active) = self.active_handoff_record(session_id).await? else {
+            return match self
+                .storage
+                .get_latest_browser_handoff_record(session_id)
+                .await?
+            {
+                Some(record) => Err(BrowserError::InvalidRequest(format!(
+                    "browser handoff `{}` is {} and cannot be extended",
+                    record.handoff.handoff_id,
+                    record.handoff.status.as_str()
+                ))),
+                None => Err(BrowserError::NotFound(format!(
+                    "browser handoff for session `{session_id}`"
+                ))),
+            };
+        };
+        let now = braid_core::now_ms();
+        if active.handoff.expires_at <= now {
+            self.finish_handoff_terminal_locked(
+                &active.handoff.handoff_id,
+                BrowserHandoffStatus::Expired,
+                Some("host"),
+                now,
+            )
+            .await?;
+            return Err(BrowserError::InvalidRequest(format!(
+                "browser handoff `{}` expired and cannot be extended; request a new handoff if the human still needs to act",
+                active.handoff.handoff_id
+            )));
+        }
+        let max_timeout = self.config.handoff.max_timeout_ms.max(1);
+        let extend_ms = request
+            .extend_ms
+            .unwrap_or(self.config.handoff.default_timeout_ms)
+            .clamp(1, max_timeout);
+        let base = active.handoff.expires_at.max(now);
+        let max_deadline = now.saturating_add(i64::try_from(max_timeout).unwrap_or(i64::MAX));
+        let expires_at = base
+            .saturating_add(i64::try_from(extend_ms).unwrap_or(i64::MAX))
+            .min(max_deadline);
+        let updated = self
+            .storage
+            .extend_browser_handoff(&active.handoff.handoff_id, expires_at, now)
+            .await?;
+        let session_row = self
+            .storage
+            .get_browser_session(session_id)
+            .await?
+            .ok_or_else(|| BrowserError::NotFound(format!("browser session `{session_id}`")))?;
+        let session = self
+            .publish_session_with_handoff(session_row, Some(updated.clone()))
+            .await?;
+        let lease = self.leases.get_lease(session_id).await?;
+        Ok(BrowserHandoffResponse {
+            session,
+            handoff: Some(updated),
+            lease,
+        })
+    }
+
+    /// Latest handoff snapshot of one session, expiring an overdue active handoff first.
+    pub async fn current_handoff(&self, session_id: &str) -> BrowserResult<BrowserHandoffResponse> {
+        let handoff = self.storage.get_latest_browser_handoff(session_id).await?;
+        if let Some(handoff) = &handoff
+            && matches!(
+                handoff.status,
+                BrowserHandoffStatus::Waiting | BrowserHandoffStatus::HumanProcessing
+            )
+            && handoff.expires_at <= braid_core::now_ms()
+        {
+            let now = braid_core::now_ms();
+            let _guard = self.handoff_lock.lock().await;
+            if let Ok(response) = self
+                .finish_handoff_terminal_locked(
+                    &handoff.handoff_id,
+                    BrowserHandoffStatus::Expired,
+                    Some("host"),
+                    now,
+                )
+                .await
+            {
+                return Ok(response);
+            }
+        }
+        let session = self.session_with_handoff(session_id).await?;
+        let handoff = self.storage.get_latest_browser_handoff(session_id).await?;
+        let lease = self.leases.get_lease(session_id).await?;
+        Ok(BrowserHandoffResponse {
+            session,
+            handoff,
+            lease,
+        })
+    }
+
+    async fn finish_handoff_terminal_locked(
+        &self,
+        handoff_id: &str,
+        status: BrowserHandoffStatus,
+        decided_by: Option<&str>,
+        now: i64,
+    ) -> BrowserResult<BrowserHandoffResponse> {
+        let transition = self
+            .storage
+            .finish_browser_handoff_without_agent_lease(handoff_id, status, decided_by, now)
+            .await?;
+        let _ = self
+            .leases
+            .release_active_without_promote(&transition.session.session_id)
+            .await;
+        let session = self
+            .publish_session_with_handoff(transition.session, Some(transition.handoff.clone()))
+            .await?;
+        let _ = self.handoffs.resolve(handoff_id, status);
+        let lease = self.leases.get_lease(&session.session_id).await?;
+        Ok(BrowserHandoffResponse {
+            session,
+            handoff: Some(transition.handoff),
+            lease,
+        })
     }
 
     async fn await_approval(
@@ -3356,6 +4077,7 @@ impl BrowserService {
             .verify_fencing(session_id, request.fencing_token, braid_core::now_ms())
             .await?;
         let session = self.sessions.get_session(session_id).await?;
+        self.ensure_no_active_handoff(session_id).await?;
         let space = self.spaces.get_space(&session.space_id).await?;
         self.require_url_not_denied(&space, &session.url, BrowserActionPermission::UploadFile)?;
         let selected = self
@@ -3624,6 +4346,15 @@ impl BrowserService {
         }
         None
     }
+}
+
+fn handoff_is_terminal(status: BrowserHandoffStatus) -> bool {
+    matches!(
+        status,
+        BrowserHandoffStatus::Completed
+            | BrowserHandoffStatus::Cancelled
+            | BrowserHandoffStatus::Expired
+    )
 }
 
 fn is_agent_cursor_action(kind: BrowserActionKind) -> bool {

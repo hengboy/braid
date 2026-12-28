@@ -413,6 +413,11 @@ impl BrowserSessionManager {
                                             .lock_or_recover()
                                             .get(&persisted.session_id)
                                             .cloned();
+                                        persisted.handoff = storage
+                                            .get_latest_browser_handoff(&persisted.session_id)
+                                            .await
+                                            .ok()
+                                            .flatten();
                                         if let Some(sanitized_url) =
                                             sanitize_visit_url(&persisted.url)
                                         {
@@ -481,6 +486,12 @@ async fn mark_session_terminal(
         };
         session.updated_at = now;
         if let Ok(persisted) = storage.upsert_browser_session(&session).await {
+            let mut persisted = persisted;
+            persisted.handoff = storage
+                .get_latest_browser_handoff(&persisted.session_id)
+                .await
+                .ok()
+                .flatten();
             publish_session_updated(event_bus, persisted);
         }
     }

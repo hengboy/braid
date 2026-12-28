@@ -408,6 +408,7 @@ impl SessionRuntime {
                 .as_ref()
                 .map(|snapshot| snapshot.snapshot_id.clone()),
             last_error: self.last_error.clone(),
+            handoff: None,
             created_at: self.created_at,
             updated_at: self.updated_at,
         }

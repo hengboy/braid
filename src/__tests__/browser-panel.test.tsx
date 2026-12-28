@@ -12,6 +12,7 @@ import type {
   BrowserExtensionEntry,
   BrowserGrabHoverResponse,
   BrowserGrabPayload,
+  BrowserHandoff,
   BrowserHostFacts,
   BrowserLocalServerEntry,
   BrowserNavigationError,
@@ -246,6 +247,27 @@ function sessionFixture(
   };
 }
 
+function handoffFixture(
+  overrides: Partial<BrowserHandoff> = {},
+): BrowserHandoff {
+  return {
+    handoff_id: "handoff-1",
+    session_id: "session-1",
+    thread_id: "thread-1",
+    turn_id: null,
+    reason: "请在页面完成登录",
+    next_step: "继续提交表单",
+    status: "waiting",
+    requested_by: "agent-1",
+    created_at: 1,
+    updated_at: 1,
+    expires_at: 10000,
+    completed_at: null,
+    completed_by: null,
+    ...overrides,
+  };
+}
+
 function leaseFixture(overrides: Partial<ControlLease> = {}): ControlLease {
   return {
     session_id: "session-1",
@@ -413,6 +435,9 @@ type HostFixture = {
   prepareResponse?: BrowserRuntimeStatusResponse;
   takeoverLease?: ControlLease | null;
   releaseLease?: ControlLease | null;
+  completeLease?: ControlLease | null;
+  cancelLease?: ControlLease | null;
+  cancelSessionStatus?: BrowserSession["status"];
   navigateUrl?: string;
   history?: Record<
     string,
@@ -999,6 +1024,83 @@ function installFetch(host: HostFixture): {
         active_match_ordinal: text.length > 0 ? 1 : 0,
       };
       return jsonResponse(result);
+    }
+    const handoffMatch =
+      /^\/api\/browser\/sessions\/([^/]+)\/handoff(?:\/(complete|cancel|extend))?$/.exec(
+        path,
+      );
+    if (handoffMatch) {
+      const sessionId = decodeURIComponent(handoffMatch[1] ?? "");
+      const action = handoffMatch[2] ?? null;
+      const currentSession =
+        host.sessions.find((session) => session.session_id === sessionId) ??
+        sessionFixture({ session_id: sessionId });
+      if (method === "GET" && action === null) {
+        return jsonResponse({
+          session: currentSession,
+          handoff: currentSession.handoff ?? null,
+          lease: host.leases?.[sessionId] ?? null,
+        });
+      }
+      if (method === "POST" && action) {
+        const currentHandoff =
+          currentSession.handoff ?? handoffFixture({ session_id: sessionId });
+        let nextHandoff: BrowserHandoff;
+        let nextStatus = currentSession.status;
+        let nextLease: ControlLease | null = host.leases?.[sessionId] ?? null;
+        if (action === "complete") {
+          nextHandoff = {
+            ...currentHandoff,
+            status: "completed",
+            completed_at: 2,
+            completed_by: (body as { by?: string | null })?.by ?? "human",
+            updated_at: 2,
+          };
+          nextStatus = "active";
+          nextLease =
+            host.completeLease === undefined
+              ? leaseFixture({
+                  session_id: sessionId,
+                  owner_kind: "agent",
+                  fencing_token: 9,
+                })
+              : host.completeLease;
+        } else if (action === "cancel") {
+          nextHandoff = {
+            ...currentHandoff,
+            status: "cancelled",
+            updated_at: 2,
+          };
+          nextStatus = host.cancelSessionStatus ?? "active";
+          nextLease = host.cancelLease === undefined ? null : host.cancelLease;
+        } else {
+          const extendMs = (body as { extend_ms?: number | null })?.extend_ms;
+          nextHandoff = {
+            ...currentHandoff,
+            expires_at:
+              currentHandoff.expires_at +
+              (typeof extendMs === "number" ? extendMs : 60000),
+            updated_at: 2,
+          };
+        }
+        const nextSession: BrowserSession = {
+          ...currentSession,
+          status: nextStatus,
+          handoff: nextHandoff,
+          updated_at: currentSession.updated_at + 1,
+        };
+        host.sessions = host.sessions.map((session) =>
+          session.session_id === sessionId ? nextSession : session,
+        );
+        if (action !== "extend") {
+          host.leases = { ...(host.leases ?? {}), [sessionId]: nextLease };
+        }
+        return jsonResponse({
+          session: nextSession,
+          handoff: nextHandoff,
+          lease: nextLease,
+        });
+      }
     }
     const leaseActionMatch =
       /^\/api\/browser\/sessions\/([^/]+)\/(takeover|release-control)$/.exec(
@@ -1860,6 +1962,39 @@ describe("BrowserPanel", () => {
     ).not.toBeInTheDocument();
   });
 
+  it("toggles Follow Agent in the toolbar and persists the preference", async () => {
+    const user = userEvent.setup();
+    window.localStorage.removeItem("braid.browser.followAgent");
+    const host = createHostFixture();
+    renderPanel(host);
+
+    await waitFor(() =>
+      expect(screen.getByRole("textbox", { name: "Address bar" })).toHaveValue(
+        "https://example.com",
+      ),
+    );
+    const toggle = screen.getByRole("button", { name: "Follow Agent" });
+    expect(toggle).toHaveAttribute("aria-pressed", "true");
+    const changed = vi.fn();
+    window.addEventListener("braid:browser-follow-agent-changed", changed);
+    try {
+      await user.click(toggle);
+      expect(toggle).toHaveAttribute("aria-pressed", "false");
+      expect(window.localStorage.getItem("braid.browser.followAgent")).toBe(
+        "false",
+      );
+      expect(changed).toHaveBeenCalledTimes(1);
+      await user.click(toggle);
+      expect(toggle).toHaveAttribute("aria-pressed", "true");
+      expect(window.localStorage.getItem("braid.browser.followAgent")).toBe(
+        "true",
+      );
+    } finally {
+      window.removeEventListener("braid:browser-follow-agent-changed", changed);
+      window.localStorage.removeItem("braid.browser.followAgent");
+    }
+  });
+
   it("clears optimistic human control when the lease is released out of band", async () => {
     const host = createHostFixture();
     const store = createBraidStore();
@@ -2483,6 +2618,237 @@ describe("BrowserPanel", () => {
         ),
       ).toBe(true);
     });
+  });
+
+  it("completes an active browser handoff in one click and updates session control", async () => {
+    const user = userEvent.setup();
+    const host = createHostFixture({
+      sessions: [
+        sessionFixture({
+          status: "waiting_human",
+          handoff: handoffFixture(),
+        }),
+      ],
+    });
+    const view = renderPanel(host);
+
+    await waitFor(() =>
+      expect(screen.getByRole("textbox", { name: "Address bar" })).toHaveValue(
+        "https://example.com",
+      ),
+    );
+    const card = await screen.findByTestId("browser-handoff-card");
+    expect(card).toHaveAttribute("data-handoff-status", "waiting");
+    expect(within(card).getByText("等待你处理")).toBeInTheDocument();
+    expect(within(card).getByText("请在页面完成登录")).toBeInTheDocument();
+    expect(
+      within(card).getByText("完成后 Agent 将继续：继续提交表单"),
+    ).toBeInTheDocument();
+    const panel = document.querySelector("[data-browser-panel]");
+    expect(panel).toHaveAttribute("data-browser-control-mode", "waiting_human");
+
+    await user.click(
+      within(card).getByRole("button", { name: "已完成，交还 Agent 继续" }),
+    );
+    await waitFor(() => {
+      expect(
+        view.calls.some(
+          (call) =>
+            call.method === "POST" &&
+            call.path === "/api/browser/sessions/session-1/handoff/complete",
+        ),
+      ).toBe(true);
+    });
+    const completeCall = view.calls.find(
+      (call) =>
+        call.path === "/api/browser/sessions/session-1/handoff/complete",
+    );
+    expect(completeCall?.body).toEqual({ by: "human" });
+    expect(
+      view.calls.some(
+        (call) =>
+          call.path === "/api/browser/sessions/session-1/release-control",
+      ),
+    ).toBe(false);
+    await waitFor(() =>
+      expect(
+        screen.queryByTestId("browser-handoff-card"),
+      ).not.toBeInTheDocument(),
+    );
+    await waitFor(() =>
+      expect(panel).toHaveAttribute("data-browser-control-mode", "agent"),
+    );
+    expect(
+      view.store
+        .getState()
+        .hosts[HOST_ID]?.browser?.sessions.find(
+          (session) => session.session_id === "session-1",
+        )?.status,
+    ).toBe("active");
+  });
+
+  it("shows the human processing handoff state and completes it in one click", async () => {
+    const user = userEvent.setup();
+    const host = createHostFixture({
+      sessions: [
+        sessionFixture({
+          status: "waiting_human",
+          handoff: handoffFixture({
+            status: "human_processing",
+            reason: "请输入验证码",
+          }),
+        }),
+      ],
+    });
+    const view = renderPanel(host);
+
+    await waitFor(() =>
+      expect(screen.getByRole("textbox", { name: "Address bar" })).toHaveValue(
+        "https://example.com",
+      ),
+    );
+    const card = await screen.findByTestId("browser-handoff-card");
+    expect(card).toHaveAttribute("data-handoff-status", "human_processing");
+    expect(
+      within(card).getByText("你正在处理，完成后交还 Agent"),
+    ).toBeInTheDocument();
+    expect(within(card).getByText("请输入验证码")).toBeInTheDocument();
+
+    await user.click(
+      within(card).getByRole("button", { name: "已完成，交还 Agent 继续" }),
+    );
+    await waitFor(() => {
+      expect(
+        view.calls.some(
+          (call) =>
+            call.method === "POST" &&
+            call.path === "/api/browser/sessions/session-1/handoff/complete",
+        ),
+      ).toBe(true);
+    });
+    await waitFor(() =>
+      expect(
+        screen.queryByTestId("browser-handoff-card"),
+      ).not.toBeInTheDocument(),
+    );
+  });
+
+  it("cancels an active browser handoff without claiming the agent resumed", async () => {
+    const user = userEvent.setup();
+    const host = createHostFixture({
+      sessions: [
+        sessionFixture({
+          status: "waiting_human",
+          handoff: handoffFixture(),
+        }),
+      ],
+    });
+    const view = renderPanel(host);
+
+    await waitFor(() =>
+      expect(screen.getByRole("textbox", { name: "Address bar" })).toHaveValue(
+        "https://example.com",
+      ),
+    );
+    const card = await screen.findByTestId("browser-handoff-card");
+    await user.click(within(card).getByRole("button", { name: "取消交接" }));
+    await waitFor(() => {
+      expect(
+        view.calls.some(
+          (call) =>
+            call.method === "POST" &&
+            call.path === "/api/browser/sessions/session-1/handoff/cancel",
+        ),
+      ).toBe(true);
+    });
+    const cancelCall = view.calls.find(
+      (call) => call.path === "/api/browser/sessions/session-1/handoff/cancel",
+    );
+    expect(cancelCall?.body).toEqual({ by: "human" });
+    expect(
+      view.calls.some(
+        (call) =>
+          call.path === "/api/browser/sessions/session-1/release-control",
+      ),
+    ).toBe(false);
+    await waitFor(() =>
+      expect(
+        screen.queryByTestId("browser-handoff-card"),
+      ).not.toBeInTheDocument(),
+    );
+    await waitFor(() =>
+      expect(document.querySelector("[data-browser-panel]")).toHaveAttribute(
+        "data-browser-control-mode",
+        "idle",
+      ),
+    );
+  });
+
+  it("extends an active browser handoff deadline and keeps the waiting card", async () => {
+    const user = userEvent.setup();
+    const host = createHostFixture({
+      sessions: [
+        sessionFixture({
+          status: "waiting_human",
+          handoff: handoffFixture(),
+        }),
+      ],
+    });
+    const view = renderPanel(host);
+
+    await waitFor(() =>
+      expect(screen.getByRole("textbox", { name: "Address bar" })).toHaveValue(
+        "https://example.com",
+      ),
+    );
+    const card = await screen.findByTestId("browser-handoff-card");
+    await user.click(within(card).getByRole("button", { name: "延长等待" }));
+    await waitFor(() => {
+      expect(
+        view.calls.some(
+          (call) =>
+            call.method === "POST" &&
+            call.path === "/api/browser/sessions/session-1/handoff/extend",
+        ),
+      ).toBe(true);
+    });
+    const extendCall = view.calls.find(
+      (call) => call.path === "/api/browser/sessions/session-1/handoff/extend",
+    );
+    expect(extendCall?.body).toEqual({});
+    expect(screen.getByTestId("browser-handoff-card")).toHaveAttribute(
+      "data-handoff-status",
+      "waiting",
+    );
+  });
+
+  it("does not render an active waiting card for terminal handoff statuses", async () => {
+    for (const status of ["completed", "cancelled", "expired"] as const) {
+      const host = createHostFixture({
+        sessions: [
+          sessionFixture({
+            status: "waiting_human",
+            handoff: handoffFixture({ status }),
+          }),
+        ],
+      });
+      const view = renderPanel(host);
+      await waitFor(() =>
+        expect(
+          screen.getByRole("textbox", { name: "Address bar" }),
+        ).toHaveValue("https://example.com"),
+      );
+      expect(
+        screen.queryByTestId("browser-handoff-card"),
+      ).not.toBeInTheDocument();
+      expect(
+        screen.queryByRole("region", { name: "等待人工协作" }),
+      ).not.toBeInTheDocument();
+      expect(
+        document.querySelector("[data-browser-panel]"),
+      ).not.toHaveAttribute("data-browser-control-mode", "waiting_human");
+      view.unmount();
+    }
   });
 
   it("opens the isolated downloads and redacted audit drawers with Escape dismissal", async () => {
@@ -6649,6 +7015,91 @@ describe("BrowserPanel", () => {
     expect(
       view.store.getState().hosts[HOST_ID]?.browser.sessions[0]?.discarded,
     ).toBe(false);
+  });
+
+  it("renders the handoff card on the desktop native surface and completes it in one click", async () => {
+    const user = userEvent.setup();
+    const originalBridge = window.braidDesktop;
+    const originalCreateElement = document.createElement.bind(document);
+    vi.spyOn(document, "createElement").mockImplementation(((
+      tagName: string,
+      options?: ElementCreationOptions,
+    ) => {
+      const element = originalCreateElement(tagName, options);
+      if (tagName.toLowerCase() === "webview") {
+        Object.defineProperty(element, "getWebContentsId", {
+          configurable: true,
+          value: () => 42,
+        });
+      }
+      return element;
+    }) as typeof document.createElement);
+    const desktopCall = vi.fn(async (action: string) => {
+      if (action === "prepareSurface") {
+        return {
+          session: {},
+          partition: "persist:braid-local-space-1",
+          markerUrl: "data:text/html,braid-browser-attach-token",
+        };
+      }
+      if (action === "registerGuest") {
+        return { session: {} };
+      }
+      return undefined;
+    });
+    window.braidDesktop = {
+      ...(window.braidDesktop ?? {}),
+      browser: {
+        call: desktopCall,
+        onEvent: vi.fn(() => () => {}),
+      },
+    } as typeof window.braidDesktop;
+    try {
+      const host = createHostFixture({
+        sessions: [
+          sessionFixture({
+            status: "waiting_human",
+            handoff: handoffFixture(),
+          }),
+        ],
+      });
+      const view = renderPanel(host, { nativeBrowserSurface: true });
+      await waitFor(() =>
+        expect(
+          screen.getByRole("textbox", { name: "Address bar" }),
+        ).toHaveValue("https://example.com"),
+      );
+      expect(
+        view.container.querySelector("[data-browser-desktop-surface]"),
+      ).not.toBeNull();
+      const card = await screen.findByTestId("browser-handoff-card");
+      expect(card).toHaveAttribute("data-handoff-status", "waiting");
+      expect(within(card).getByText("等待你处理")).toBeInTheDocument();
+      expect(within(card).getByText("请在页面完成登录")).toBeInTheDocument();
+      expect(
+        within(card).getByText("完成后 Agent 将继续：继续提交表单"),
+      ).toBeInTheDocument();
+
+      await user.click(
+        within(card).getByRole("button", { name: "已完成，交还 Agent 继续" }),
+      );
+      await waitFor(() =>
+        expect(
+          view.calls.some(
+            (call) =>
+              call.method === "POST" &&
+              call.path === "/api/browser/sessions/session-1/handoff/complete",
+          ),
+        ).toBe(true),
+      );
+      await waitFor(() =>
+        expect(
+          screen.queryByTestId("browser-handoff-card"),
+        ).not.toBeInTheDocument(),
+      );
+    } finally {
+      window.braidDesktop = originalBridge;
+    }
   });
 
   it("annotates elements through the desktop webview capture layer", async () => {

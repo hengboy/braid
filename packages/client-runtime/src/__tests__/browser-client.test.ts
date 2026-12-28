@@ -969,6 +969,96 @@ describe("BrowserClient HTTP surface", () => {
     expect(runtime.status).toBe("not_installed");
   });
 
+  it("serializes browser handoff endpoints and returns the handoff snapshot", async () => {
+    const handoff = {
+      handoff_id: "handoff-1",
+      session_id: "session-1",
+      thread_id: null,
+      turn_id: null,
+      reason: "Sign in",
+      next_step: "Continue",
+      status: "waiting" as const,
+      requested_by: "agent-1",
+      created_at: 1,
+      updated_at: 1,
+      expires_at: 100,
+      completed_at: null,
+      completed_by: null,
+    };
+    const snapshot = {
+      session: sessionFixture({ status: "waiting_human", handoff }),
+      handoff,
+      lease: leaseFixture(),
+    };
+    const { fetchImpl, calls } = requestRecorder((request) => {
+      if (request.url.endsWith("/handoff/complete")) {
+        return jsonResponse({
+          ...snapshot,
+          handoff: { ...handoff, status: "completed" },
+          session: sessionFixture({
+            status: "active",
+            handoff: { ...handoff, status: "completed" },
+          }),
+        });
+      }
+      if (request.url.endsWith("/handoff/cancel")) {
+        return jsonResponse({
+          ...snapshot,
+          handoff: { ...handoff, status: "cancelled" },
+        });
+      }
+      if (request.url.endsWith("/handoff/extend")) {
+        return jsonResponse({
+          ...snapshot,
+          handoff: { ...handoff, expires_at: 200 },
+        });
+      }
+      if (request.url.endsWith("/handoff")) {
+        return jsonResponse(snapshot);
+      }
+      return jsonResponse({}, 404);
+    });
+    const client = new BrowserClient({
+      baseUrl: "http://127.0.0.1:9000",
+      fetchImpl,
+    });
+
+    const fetched = await client.getHandoff("session-1");
+    expect(fetched.handoff?.handoff_id).toBe("handoff-1");
+    expect(calls[0]?.method).toBe("GET");
+    expect(calls[0]?.url).toBe(
+      "http://127.0.0.1:9000/api/browser/sessions/session-1/handoff",
+    );
+
+    const completed = await client.completeHandoff("session-1", {
+      by: "human",
+    });
+    expect(completed.handoff?.status).toBe("completed");
+    expect(calls[1]?.method).toBe("POST");
+    expect(calls[1]?.url).toBe(
+      "http://127.0.0.1:9000/api/browser/sessions/session-1/handoff/complete",
+    );
+    expect(calls[1]?.body).toEqual({ by: "human" });
+
+    const cancelled = await client.cancelHandoff("session-1");
+    expect(cancelled.handoff?.status).toBe("cancelled");
+    expect(calls[2]?.method).toBe("POST");
+    expect(calls[2]?.url).toBe(
+      "http://127.0.0.1:9000/api/browser/sessions/session-1/handoff/cancel",
+    );
+    expect(calls[2]?.body).toEqual({});
+
+    const extended = await client.extendHandoff("session-1", {
+      extend_ms: 5000,
+    });
+    expect(extended.handoff?.expires_at).toBe(200);
+    expect(calls[3]?.method).toBe("POST");
+    expect(calls[3]?.url).toBe(
+      "http://127.0.0.1:9000/api/browser/sessions/session-1/handoff/extend",
+    );
+    expect(calls[3]?.body).toEqual({ extend_ms: 5000 });
+  });
+
   it("serializes browser subagent requests and unwraps results", async () => {
     const run = subagentRunFixture();
     const detail = subagentDetailFixture();

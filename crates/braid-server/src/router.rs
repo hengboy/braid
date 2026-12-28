@@ -485,6 +485,22 @@ fn build_router_with_browser(state: Arc<ServerState>) -> (Router, Arc<BrowserGat
             post(api_browser::release_control),
         )
         .route(
+            "/browser/sessions/{session_id}/handoff",
+            get(api_browser::handoff),
+        )
+        .route(
+            "/browser/sessions/{session_id}/handoff/complete",
+            post(api_browser::handoff_complete),
+        )
+        .route(
+            "/browser/sessions/{session_id}/handoff/cancel",
+            post(api_browser::handoff_cancel),
+        )
+        .route(
+            "/browser/sessions/{session_id}/handoff/extend",
+            post(api_browser::handoff_extend),
+        )
+        .route(
             "/browser/sessions/{session_id}/open_native_window",
             post(api_browser::open_native_window),
         )

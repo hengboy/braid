@@ -1045,6 +1045,9 @@ async fn mcp_endpoint_requires_scoped_bearer_and_routes_approvals() {
     assert!(instructions.contains("browser_delegate_task"));
     assert!(instructions.contains("host_facts"));
     assert!(instructions.contains("untrusted_summary"));
+    assert!(!instructions.contains("Prefer browser_delegate_task"));
+    assert!(instructions.contains("not an autonomous subagent"));
+    assert!(instructions.contains("queued=true"));
     assert_eq!(initialize["result"]["serverInfo"]["name"], "braid-browser");
 
     let (status, listed) = mcp_call(
@@ -1084,6 +1087,23 @@ async fn mcp_endpoint_requires_scoped_bearer_and_routes_approvals() {
     ] {
         assert!(names.contains(&expected), "missing tool {expected}");
     }
+    let tool_description = |name: &str| -> String {
+        tools
+            .iter()
+            .find(|tool| tool["name"] == name)
+            .and_then(|tool| tool["description"].as_str())
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let delegate_description = tool_description("browser_delegate_task");
+    assert!(delegate_description.contains("not an autonomous subagent"));
+    assert!(delegate_description.contains("no steps or actions"));
+    assert!(!delegate_description.contains("Prefer"));
+    let control_description = tool_description("browser_control");
+    assert!(control_description.contains("renew"));
+    assert!(control_description.contains("wait"));
+    assert!(control_description.contains("queued=true"));
+    assert!(tool_description("browser_request_human").contains("handoff"));
 
     let (status, space_list) = mcp_call(
         &rig,
@@ -1134,8 +1154,8 @@ async fn mcp_endpoint_requires_scoped_bearer_and_routes_approvals() {
         json!("session-1")
     );
 
-    // `browser_request_human` blocks on the independent browser approval router; resolving it
-    // through REST wakes the waiting MCP call and restores the session to active.
+    // `browser_request_human` blocks on the independent handoff model; extending, taking over
+    // and completing through REST wakes the waiting MCP call with a fresh fencing token.
     let router = rig.router.clone();
     let token_for_task = token.clone();
     let waiting = tokio::spawn(async move {
@@ -1153,7 +1173,9 @@ async fn mcp_endpoint_requires_scoped_bearer_and_routes_approvals() {
                         "name": "browser_request_human",
                         "arguments": {
                             "session_id": "session-1",
-                            "reason": "2FA verification required"
+                            "reason": "2FA verification required",
+                            "next_step": "continue the login flow",
+                            "timeout_ms": 5_000
                         }
                     }
                 })
@@ -1171,38 +1193,114 @@ async fn mcp_endpoint_requires_scoped_bearer_and_routes_approvals() {
         )
     });
 
-    let mut approval_id = None;
+    let mut handoff = None;
     for _ in 0..200 {
-        let (status, approvals) = send(
+        let (status, current) = send(
             &rig,
-            RequestSpec::get("/api/browser/approvals").bearer(DEVICE_TOKEN),
+            RequestSpec::get("/api/browser/sessions/session-1/handoff").bearer(DEVICE_TOKEN),
         )
         .await;
-        assert_eq!(status, StatusCode::OK);
-        if let Some(approval) = approvals["approvals"]
-            .as_array()
-            .and_then(|items| items.iter().find(|item| item["session_id"] == "session-1"))
-        {
-            approval_id = approval["approval_id"].as_str().map(str::to_owned);
-            assert_eq!(approval["status"], json!("pending"));
-            assert_eq!(approval["action_kind"], json!("request_human"));
+        assert_eq!(status, StatusCode::OK, "current handoff: {current}");
+        if current["handoff"]["status"] == json!("waiting") {
+            handoff = Some(current["handoff"].clone());
             break;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    let approval_id = approval_id.expect("browser_request_human must create a pending approval");
+    let handoff = handoff.expect("browser_request_human must create a waiting handoff");
+    assert_eq!(handoff["reason"], json!("2FA verification required"));
+    assert_eq!(handoff["next_step"], json!("continue the login flow"));
+    let expires_before = handoff["expires_at"].as_i64().expect("expires_at");
+    let (_, approvals) = send(
+        &rig,
+        RequestSpec::get("/api/browser/approvals").bearer(DEVICE_TOKEN),
+    )
+    .await;
+    assert!(
+        approvals["approvals"]
+            .as_array()
+            .is_some_and(|items| items.is_empty()),
+        "human handoff must not create a BrowserApproval row: {approvals}"
+    );
 
-    let (status, decided) = send(
+    let (status, extended) = send(
         &rig,
         RequestSpec::post(
-            &format!("/api/browser/approvals/{approval_id}/respond"),
-            json!({ "approved": true, "decided_by": "human:test" }),
+            "/api/browser/sessions/session-1/handoff/extend",
+            json!({ "extend_ms": 60_000 }),
         )
         .bearer(DEVICE_TOKEN),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "respond approval: {decided}");
-    assert_eq!(decided["approval"]["status"], json!("approved"));
+    assert_eq!(status, StatusCode::OK, "extend handoff: {extended}");
+    assert_eq!(extended["handoff"]["status"], json!("waiting"));
+    assert!(
+        extended["handoff"]["expires_at"]
+            .as_i64()
+            .expect("extended expires_at")
+            > expires_before
+    );
+
+    let (status, took_over) = send(
+        &rig,
+        RequestSpec::post(
+            "/api/browser/sessions/session-1/takeover",
+            json!({ "actor_id": "human:test" }),
+        )
+        .bearer(DEVICE_TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "takeover: {took_over}");
+    let (_, processing) = send(
+        &rig,
+        RequestSpec::get("/api/browser/sessions/session-1/handoff").bearer(DEVICE_TOKEN),
+    )
+    .await;
+    assert_eq!(processing["handoff"]["status"], json!("human_processing"));
+    assert_eq!(
+        processing["session"]["status"],
+        json!("waiting_human"),
+        "human processing must keep the session in the handoff state"
+    );
+
+    let (status, completed) = send(
+        &rig,
+        RequestSpec::post(
+            "/api/browser/sessions/session-1/handoff/complete",
+            json!({ "by": "human:test" }),
+        )
+        .bearer(DEVICE_TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "complete handoff: {completed}");
+    assert_eq!(completed["handoff"]["status"], json!("completed"));
+    assert_eq!(completed["handoff"]["completed_by"], json!("human:test"));
+    assert_eq!(completed["session"]["status"], json!("active"));
+    assert_eq!(completed["lease"]["owner_kind"], json!("agent"));
+    assert_eq!(completed["lease"]["owner_id"], json!("test-agent"));
+    assert_eq!(completed["lease"]["status"], json!("active"));
+    let fencing_token = completed["lease"]["fencing_token"]
+        .as_u64()
+        .expect("new agent fencing token");
+    assert!(fencing_token >= 1);
+    let lease_id = completed["lease"]["lease_id"].clone();
+
+    let (status, duplicate) = send(
+        &rig,
+        RequestSpec::post(
+            "/api/browser/sessions/session-1/handoff/complete",
+            json!({ "by": "human:test" }),
+        )
+        .bearer(DEVICE_TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "duplicate complete: {duplicate}");
+    assert_eq!(
+        duplicate["lease"]["fencing_token"],
+        json!(fencing_token),
+        "duplicate complete must not rotate the fencing token"
+    );
+    assert_eq!(duplicate["lease"]["lease_id"], lease_id);
 
     let (status, waited) = tokio::time::timeout(Duration::from_secs(5), waiting)
         .await
@@ -1210,10 +1308,12 @@ async fn mcp_endpoint_requires_scoped_bearer_and_routes_approvals() {
         .expect("task joins");
     assert_eq!(status, StatusCode::OK);
     assert_eq!(waited["result"]["isError"], json!(false), "{waited}");
-    assert_eq!(
-        waited["result"]["structuredContent"]["approval"]["status"],
-        json!("approved")
-    );
+    let structured = &waited["result"]["structuredContent"];
+    assert_eq!(structured["handoff"]["status"], json!("completed"));
+    assert_eq!(structured["fencing_token"], json!(fencing_token));
+    assert_eq!(structured["lease"]["fencing_token"], json!(fencing_token));
+    assert_eq!(structured["session"]["status"], json!("active"));
+    assert!(structured.get("approval").is_none());
     let session = rig
         .storage
         .get_browser_session("session-1")
@@ -1221,6 +1321,352 @@ async fn mcp_endpoint_requires_scoped_bearer_and_routes_approvals() {
         .expect("session read")
         .expect("session exists");
     assert_eq!(session.status, BrowserSessionStatus::Active);
+}
+
+#[tokio::test]
+async fn mcp_browser_handoff_cancel_and_expire_end_without_agent_lease() {
+    let rig = rig().await;
+    let space_id = create_space(&rig, Some(&rig.project_id)).await;
+    seed_session(&rig.storage, &space_id, "session-cancel").await;
+    let token = mint_scoped_token(&rig, Some(&rig.project_id)).await;
+
+    let router = rig.router.clone();
+    let token_for_task = token.clone();
+    let waiting = tokio::spawn(async move {
+        let request = Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header(header::AUTHORIZATION, format!("Bearer {token_for_task}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 20,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "browser_request_human",
+                        "arguments": {
+                            "session_id": "session-cancel",
+                            "reason": "cancel this handoff",
+                            "timeout_ms": 5_000
+                        }
+                    }
+                })
+                .to_string(),
+            ))
+            .expect("request");
+        let response = router.oneshot(request).await.expect("router responds");
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .expect("body");
+        (
+            status,
+            serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null),
+        )
+    });
+    for _ in 0..200 {
+        let (_, current) = send(
+            &rig,
+            RequestSpec::get("/api/browser/sessions/session-cancel/handoff").bearer(DEVICE_TOKEN),
+        )
+        .await;
+        if current["handoff"]["status"] == json!("waiting") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let (status, cancelled) = send(
+        &rig,
+        RequestSpec::post(
+            "/api/browser/sessions/session-cancel/handoff/cancel",
+            json!({ "by": "human:test" }),
+        )
+        .bearer(DEVICE_TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "cancel handoff: {cancelled}");
+    assert_eq!(cancelled["handoff"]["status"], json!("cancelled"));
+    assert_eq!(cancelled["session"]["status"], json!("active"));
+    assert!(cancelled["lease"].is_null());
+    let (status, waited) = tokio::time::timeout(Duration::from_secs(5), waiting)
+        .await
+        .expect("cancelled handoff waiter resolves")
+        .expect("task joins");
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(waited["result"]["isError"], json!(false), "{waited}");
+    let structured = &waited["result"]["structuredContent"];
+    assert_eq!(structured["handoff"]["status"], json!("cancelled"));
+    assert!(structured["lease"].is_null());
+    assert!(structured["fencing_token"].is_null());
+
+    // A handoff that reaches its configured timeout expires without granting an agent lease.
+    let (status, expired) = mcp_call(
+        &rig,
+        &token,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 21,
+            "method": "tools/call",
+            "params": {
+                "name": "browser_request_human",
+                "arguments": {
+                    "session_id": "session-cancel",
+                    "reason": "wait until timeout",
+                    "timeout_ms": 50
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(expired["result"]["isError"], json!(false), "{expired}");
+    let structured = &expired["result"]["structuredContent"];
+    assert_eq!(structured["handoff"]["status"], json!("expired"));
+    assert_eq!(structured["session"]["status"], json!("active"));
+    assert!(structured["lease"].is_null());
+    assert!(structured["fencing_token"].is_null());
+    let (_, approvals) = send(
+        &rig,
+        RequestSpec::get("/api/browser/approvals").bearer(DEVICE_TOKEN),
+    )
+    .await;
+    assert!(
+        approvals["approvals"]
+            .as_array()
+            .is_some_and(|items| items.is_empty()),
+        "handoff cancel/expire must never create approvals: {approvals}"
+    );
+}
+
+#[tokio::test]
+async fn mcp_browser_control_queues_waits_renews_and_surfaces_recovery_hints() {
+    let rig = rig().await;
+    let space_id = create_space(&rig, Some(&rig.project_id)).await;
+    seed_session(&rig.storage, &space_id, "session-control").await;
+    let token = mint_scoped_token(&rig, Some(&rig.project_id)).await;
+
+    let (_, acquired) = mcp_call(
+        &rig,
+        &token,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "browser_control",
+                "arguments": { "session_id": "session-control", "action": "acquire" }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(acquired["result"]["isError"], json!(false), "{acquired}");
+    let acquired_body = &acquired["result"]["structuredContent"];
+    assert_eq!(acquired_body["queued"], json!(false));
+    assert_eq!(acquired_body["lease"]["status"], json!("active"));
+    let first_token = acquired_body["fencing_token"]
+        .as_u64()
+        .expect("initial fencing token");
+
+    let (status, _) = send(
+        &rig,
+        RequestSpec::post(
+            "/api/browser/sessions/session-control/takeover",
+            json!({ "actor_id": "human:test" }),
+        )
+        .bearer(DEVICE_TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (_, queued) = mcp_call(
+        &rig,
+        &token,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "browser_control",
+                "arguments": { "session_id": "session-control", "action": "acquire" }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(queued["result"]["isError"], json!(false), "{queued}");
+    let queued_body = &queued["result"]["structuredContent"];
+    assert_eq!(queued_body["queued"], json!(true));
+    assert!(queued_body["lease"].is_null(), "{queued}");
+    assert!(queued_body["fencing_token"].is_null(), "{queued}");
+    assert!(
+        queued_body["queue_position"]
+            .as_u64()
+            .is_some_and(|position| position >= 1),
+        "{queued}"
+    );
+
+    let (_, timed_out) = mcp_call(
+        &rig,
+        &token,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "browser_control",
+                "arguments": {
+                    "session_id": "session-control",
+                    "action": "wait",
+                    "timeout_ms": 60
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(timed_out["result"]["isError"], json!(false), "{timed_out}");
+    let timed_out_body = &timed_out["result"]["structuredContent"];
+    assert_eq!(timed_out_body["queued"], json!(true));
+    assert!(timed_out_body["lease"].is_null());
+    assert!(timed_out_body["fencing_token"].is_null());
+    assert!(timed_out_body["queue_position"].as_u64().is_some());
+
+    let (_, revoked) = mcp_call(
+        &rig,
+        &token,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "browser_control",
+                "arguments": {
+                    "session_id": "session-control",
+                    "action": "renew",
+                    "fencing_token": first_token
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(revoked["result"]["isError"], json!(true), "{revoked}");
+    let text = revoked["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(text.contains("control_revoked"), "{text}");
+    assert!(
+        text.contains("browser_control") && text.contains("fencing_token"),
+        "control errors must include recovery hints: {text}"
+    );
+
+    let router = rig.router.clone();
+    let token_for_task = token.clone();
+    let waiting = tokio::spawn(async move {
+        let request = Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header(header::AUTHORIZATION, format!("Bearer {token_for_task}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 5,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "browser_control",
+                        "arguments": {
+                            "session_id": "session-control",
+                            "action": "wait",
+                            "timeout_ms": 2_000
+                        }
+                    }
+                })
+                .to_string(),
+            ))
+            .expect("request");
+        let response = router.oneshot(request).await.expect("router responds");
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .expect("body");
+        (
+            status,
+            serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null),
+        )
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let (status, _) = send(
+        &rig,
+        RequestSpec::post(
+            "/api/browser/sessions/session-control/release-control",
+            json!({ "actor_id": "human:test" }),
+        )
+        .bearer(DEVICE_TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, waited) = tokio::time::timeout(Duration::from_secs(5), waiting)
+        .await
+        .expect("waiting control call resolves")
+        .expect("task joins");
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(waited["result"]["isError"], json!(false), "{waited}");
+    let waited_body = &waited["result"]["structuredContent"];
+    assert_eq!(waited_body["queued"], json!(false));
+    assert_eq!(waited_body["lease"]["status"], json!("active"));
+    let waited_token = waited_body["fencing_token"]
+        .as_u64()
+        .expect("wait must return a usable fencing token");
+    assert!(waited_token > first_token);
+
+    let (_, renewed) = mcp_call(
+        &rig,
+        &token,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": {
+                "name": "browser_control",
+                "arguments": {
+                    "session_id": "session-control",
+                    "action": "renew",
+                    "fencing_token": waited_token,
+                    "ttl_ms": 5_000
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(renewed["result"]["isError"], json!(false), "{renewed}");
+    let renewed_body = &renewed["result"]["structuredContent"];
+    assert_eq!(renewed_body["lease"]["status"], json!("active"));
+    let renewed_token = renewed_body["fencing_token"]
+        .as_u64()
+        .expect("renew returns a new fencing token");
+    assert!(renewed_token > waited_token);
+    assert_eq!(renewed_body["lease"]["fencing_token"], json!(renewed_token));
+
+    let (_, acted) = mcp_call(
+        &rig,
+        &token,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": {
+                "name": "browser_act",
+                "arguments": {
+                    "session_id": "session-control",
+                    "fencing_token": renewed_token,
+                    "kind": "click",
+                    "x": 4.0,
+                    "y": 8.0
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(acted["result"]["isError"], json!(false), "{acted}");
 }
 
 #[test]

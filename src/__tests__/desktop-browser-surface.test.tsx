@@ -1,4 +1,4 @@
-import type { BrowserGrabPayload } from "@braid/protocol-ts";
+import type { BrowserGrabPayload, BrowserHandoff } from "@braid/protocol-ts";
 import {
   act,
   fireEvent,
@@ -315,5 +315,115 @@ describe("DesktopBrowserSurface", () => {
     expect(parseFloat(highlight.style.top)).toBeCloseTo(20.8333, 3);
     expect(parseFloat(highlight.style.width)).toBeCloseTo(15.625, 4);
     expect(parseFloat(highlight.style.height)).toBeCloseTo(8.3333, 3);
+  });
+
+  it("renders the shared handoff card with actions, busy and error states", async () => {
+    installBridge();
+    mockWebviewCreate();
+    const onOpenNativeWindow = vi.fn();
+    const onReturnControl = vi.fn();
+    const onCancelHandoff = vi.fn();
+    const onExtendHandoff = vi.fn();
+    const handoff: BrowserHandoff = {
+      handoff_id: "handoff-1",
+      session_id: "session-1",
+      thread_id: "thread-1",
+      turn_id: null,
+      reason: "请在页面完成登录",
+      next_step: "继续提交表单",
+      status: "waiting",
+      requested_by: "agent-1",
+      created_at: 1,
+      updated_at: 1,
+      expires_at: 10000,
+      completed_at: null,
+      completed_by: null,
+    };
+    const view = render(
+      <DesktopBrowserSurface
+        sessionId="session-1"
+        spaceId="space-1"
+        initialUrl="about:blank"
+        handoff={handoff}
+        handoffError="完成失败，请重试"
+        nativeWindowSupported={false}
+        onOpenNativeWindow={onOpenNativeWindow}
+        onReturnControl={onReturnControl}
+        onCancelHandoff={onCancelHandoff}
+        onExtendHandoff={onExtendHandoff}
+      />,
+    );
+    const card = await screen.findByTestId("browser-handoff-card");
+    expect(card).toHaveAttribute("data-handoff-status", "waiting");
+    expect(within(card).getByText("等待你处理")).toBeInTheDocument();
+    expect(within(card).getByText("请在页面完成登录")).toBeInTheDocument();
+    expect(
+      within(card).getByText("完成后 Agent 将继续：继续提交表单"),
+    ).toBeInTheDocument();
+    expect(within(card).getByRole("alert")).toHaveTextContent(
+      "完成失败，请重试",
+    );
+    expect(
+      within(card).getByRole("button", { name: "在原生窗口完成" }),
+    ).toBeDisabled();
+
+    fireEvent.click(
+      within(card).getByRole("button", { name: "已完成，交还 Agent 继续" }),
+    );
+    expect(onReturnControl).toHaveBeenCalledTimes(1);
+    fireEvent.click(within(card).getByRole("button", { name: "延长等待" }));
+    expect(onExtendHandoff).toHaveBeenCalledTimes(1);
+    fireEvent.click(within(card).getByRole("button", { name: "取消交接" }));
+    expect(onCancelHandoff).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(within(card).getByRole("button", { name: "关闭协作提示" }));
+    expect(screen.queryByTestId("browser-handoff-card")).toBeNull();
+
+    view.rerender(
+      <DesktopBrowserSurface
+        sessionId="session-1"
+        spaceId="space-1"
+        initialUrl="about:blank"
+        handoff={{
+          ...handoff,
+          handoff_id: "handoff-2",
+          status: "human_processing",
+        }}
+        handoffBusy
+        onOpenNativeWindow={onOpenNativeWindow}
+        onReturnControl={onReturnControl}
+        onCancelHandoff={onCancelHandoff}
+        onExtendHandoff={onExtendHandoff}
+      />,
+    );
+    const nextCard = await screen.findByTestId("browser-handoff-card");
+    expect(nextCard).toHaveAttribute("data-handoff-status", "human_processing");
+    expect(
+      within(nextCard).getByText("你正在处理，完成后交还 Agent"),
+    ).toBeInTheDocument();
+    expect(
+      within(nextCard).getByRole("button", { name: "已完成，交还 Agent 继续" }),
+    ).toBeDisabled();
+  });
+
+  it("shows the legacy waiting_human card when no handoff object is present", async () => {
+    installBridge();
+    mockWebviewCreate();
+    render(
+      <DesktopBrowserSurface
+        sessionId="session-1"
+        spaceId="space-1"
+        initialUrl="about:blank"
+        legacyWaiting
+        onOpenNativeWindow={vi.fn()}
+        onReturnControl={vi.fn()}
+      />,
+    );
+    const card = await screen.findByTestId("browser-handoff-card");
+    expect(card).toHaveAttribute("data-handoff-status", "");
+    expect(
+      within(card).getByText("需要人工完成验证或登录"),
+    ).toBeInTheDocument();
+    expect(within(card).queryByRole("button", { name: "取消交接" })).toBeNull();
   });
 });

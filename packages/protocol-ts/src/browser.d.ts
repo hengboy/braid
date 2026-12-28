@@ -221,6 +221,43 @@ export type BrowserGrabRequest = { x: number, y: number, include_screenshot: boo
 export type BrowserGrabResponse = { payload: BrowserGrabPayload, };
 
 /**
+ * One browser human handoff request awaiting, undergoing or finishing human work.
+ *
+ * Handoffs are independent of [`BrowserApproval`]: they track whether a human finished a task,
+ * not whether an action is permitted.
+ */
+export type BrowserHandoff = { handoff_id: string, session_id: string, thread_id?: string | null, turn_id?: string | null, reason: string, next_step?: string | null, status: BrowserHandoffStatus, requested_by: string, created_at: number, updated_at: number, expires_at: number, completed_at?: number | null, completed_by?: string | null, };
+
+/**
+ * Request body for cancelling the active handoff without returning Agent control.
+ */
+export type BrowserHandoffCancelRequest = { by?: string | null, };
+
+/**
+ * Request body for completing the active handoff and returning control to the agent.
+ */
+export type BrowserHandoffCompleteRequest = { by?: string | null, };
+
+/**
+ * Request body for extending the active handoff deadline.
+ */
+export type BrowserHandoffExtendRequest = { 
+/**
+ * Milliseconds to add to the current deadline; omitted extends by the configured default.
+ */
+extend_ms?: number | null, };
+
+/**
+ * Session, handoff and lease snapshot returned by handoff endpoints.
+ */
+export type BrowserHandoffResponse = { session: BrowserSession, handoff?: BrowserHandoff | null, lease?: ControlLease | null, };
+
+/**
+ * Lifecycle of one browser human handoff request, independent of action approvals.
+ */
+export type BrowserHandoffStatus = "waiting" | "human_processing" | "completed" | "cancelled" | "expired" | "unknown";
+
+/**
  * Navigation availability and zoom state of a browser session.
  */
 export type BrowserHistoryResponse = { can_go_back: boolean, can_go_forward: boolean, zoom_percent: number, };
@@ -247,7 +284,15 @@ export type BrowserInputEvent = { "kind": "click", x: number, y: number, button?
 /**
  * Current control lease of one browser session.
  */
-export type BrowserLeaseResponse = { session_id: string, lease?: ControlLease | null, };
+export type BrowserLeaseResponse = { session_id: string, lease?: ControlLease | null, 
+/**
+ * Whether the caller is waiting in the session control queue without a usable lease.
+ */
+queued: boolean, 
+/**
+ * One-based queue position while `queued` is true.
+ */
+queue_position?: number | null, };
 
 /**
  * One local loopback development server discovered on the host.
@@ -372,7 +417,11 @@ export type BrowserScreenshotResponse = { blob_sha256: string, mime: string, wid
 /**
  * One live browser page inside a space.
  */
-export type BrowserSession = { session_id: string, space_id: string, thread_id?: string | null, target_id?: string | null, url: string, title: string, favicon_url?: string | null, muted: boolean, loading: boolean, discarded?: boolean | null, status: BrowserSessionStatus, last_snapshot_id?: string | null, last_error?: BrowserNavigationError | null, created_at: number, updated_at: number, };
+export type BrowserSession = { session_id: string, space_id: string, thread_id?: string | null, target_id?: string | null, url: string, title: string, favicon_url?: string | null, muted: boolean, loading: boolean, discarded?: boolean | null, status: BrowserSessionStatus, last_snapshot_id?: string | null, last_error?: BrowserNavigationError | null, 
+/**
+ * Latest human handoff of this session, if one has been requested.
+ */
+handoff?: BrowserHandoff | null, created_at: number, updated_at: number, };
 
 /**
  * One browser session response.

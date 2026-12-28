@@ -141,7 +141,11 @@ export async function rawRpc(page, method, params) {
           );
         socket.onmessage = (event) => {
           const frame = JSON.parse(event.data);
-          if (frame.id === 1 && frame.result) {
+          if (frame.id === 1 && frame.error) {
+            clearTimeout(timer);
+            socket.close();
+            resolve(frame.error);
+          } else if (frame.id === 1 && frame.result) {
             socket.send(
               JSON.stringify({
                 jsonrpc: "2.0",

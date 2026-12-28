@@ -8,10 +8,14 @@ use thiserror::Error;
 #[derive(Debug, Error)]
 pub enum BrowserError {
     /// The caller presented a fencing token that no longer owns the session.
-    #[error("browser control lease revoked")]
+    #[error(
+        "browser control lease revoked; call browser_control with action 'wait' or 'acquire' to obtain a fresh fencing_token (or action 'status' to inspect the owner), and call browser_request_human if a human still controls the page"
+    )]
     ControlRevoked,
     /// A snapshot reference is stale or the page changed since the snapshot was captured.
-    #[error("browser snapshot reference is stale")]
+    #[error(
+        "browser snapshot reference is stale; call browser_snapshot to capture fresh refs and retry"
+    )]
     StaleSnapshot,
     /// The URL/action policy denied the operation.
     #[error("policy denied: {0}")]
@@ -23,7 +27,9 @@ pub enum BrowserError {
     #[error("approval required: {0}")]
     ApprovalRequired(String),
     /// The browser session was closed or crashed.
-    #[error("browser session is closed")]
+    #[error(
+        "browser session is closed; call browser_session_open to open a new session (or reopen the page with browser_session_open url)"
+    )]
     SessionClosed,
     /// Staged uploads were cleared after a cross-domain navigation.
     #[error("staged uploads were cleared after crossing to another domain")]
@@ -38,7 +44,9 @@ pub enum BrowserError {
     #[error("browser resource not found: {0}")]
     NotFound(String),
     /// The control lease expired before the operation completed.
-    #[error("browser control lease expired")]
+    #[error(
+        "browser control lease expired; call browser_control with action 'acquire' or 'wait' to obtain a new lease and fencing_token, or browser_request_human if a human must take over the page"
+    )]
     LeaseExpired,
     /// A caller supplied an invalid request.
     #[error("invalid browser request: {0}")]
@@ -91,3 +99,36 @@ impl BrowserError {
 
 /// Convenience result alias for the browser crate.
 pub type BrowserResult<T> = Result<T, BrowserError>;
+
+#[cfg(test)]
+mod tests {
+    use super::BrowserError;
+
+    #[test]
+    fn control_errors_include_actionable_recovery_hints() {
+        let revoked = BrowserError::ControlRevoked.to_string();
+        assert!(revoked.contains("browser_control"), "{revoked}");
+        assert!(
+            revoked.contains("wait") && revoked.contains("acquire"),
+            "{revoked}"
+        );
+        assert!(revoked.contains("fencing_token"), "{revoked}");
+        assert!(revoked.contains("browser_request_human"), "{revoked}");
+
+        let expired = BrowserError::LeaseExpired.to_string();
+        assert!(!expired.contains("renew"), "{expired}");
+        assert!(expired.contains("browser_control"), "{expired}");
+        assert!(expired.contains("fencing_token"), "{expired}");
+        assert!(
+            expired.contains("wait") && expired.contains("acquire"),
+            "{expired}"
+        );
+        assert!(expired.contains("browser_request_human"), "{expired}");
+
+        let stale = BrowserError::StaleSnapshot.to_string();
+        assert!(stale.contains("browser_snapshot"), "{stale}");
+
+        let closed = BrowserError::SessionClosed.to_string();
+        assert!(closed.contains("browser_session_open"), "{closed}");
+    }
+}

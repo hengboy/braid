@@ -1,3 +1,4 @@
+import { BrowserClient } from "@braid/client-runtime";
 import type {
   BrowserApproval,
   BrowserSession,
@@ -6,7 +7,7 @@ import type {
 } from "@braid/protocol-ts";
 import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   chooseLabelledOption,
   createFakeClient,
@@ -162,6 +163,33 @@ function eventEmitter(client: ReturnType<typeof createFakeClient>) {
         event,
       });
     });
+  };
+}
+
+function installDesktopBrowserBridge() {
+  const listeners = new Set<(message: unknown) => void>();
+  const original = window.braidDesktop;
+  window.braidDesktop = {
+    ...(window.braidDesktop ?? {}),
+    browser: {
+      call: vi.fn(async () => null),
+      onEvent: vi.fn((listener: (message: unknown) => void) => {
+        listeners.add(listener);
+        return () => {
+          listeners.delete(listener);
+        };
+      }),
+    },
+  } as typeof window.braidDesktop;
+  return {
+    emit(message: unknown) {
+      for (const listener of [...listeners]) {
+        listener(message);
+      }
+    },
+    restore() {
+      window.braidDesktop = original;
+    },
   };
 }
 
@@ -325,6 +353,10 @@ describe("pending browser link requests", () => {
 describe("thread-scoped browser attention", () => {
   beforeEach(() => {
     localStorage.clear();
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
   });
 
   function setupTwoThreads() {
@@ -667,7 +699,7 @@ describe("thread-scoped browser attention", () => {
     ).toHaveAttribute("aria-current", "true");
   });
 
-  it("switches to the opener thread and binds an agent-opened session there instead of the viewed thread", async () => {
+  it("keeps the current thread for an agent session in another thread and opens it from attention", async () => {
     const user = userEvent.setup();
     const { client, emit } = setupTwoThreads();
     renderApp(client);
@@ -687,7 +719,29 @@ describe("thread-scoped browser attention", () => {
         client.store.getState().hosts[client.hostId]?.browser.pendingAgentOpens,
       ).toEqual([]),
     );
-    await screen.findByRole("heading", { name: "Beta" });
+    // The user's conversation and workbench stay untouched; only a lightweight
+    // cross-conversation hint appears.
+    expect(
+      await screen.findByRole("heading", { name: "Alpha" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole("region", { name: "Workbench panel" }),
+    ).toBeNull();
+    expect(screen.queryByTestId("browser-panel-stub")).toBeNull();
+    expect(
+      screen.getByText("Agent is working in the browser"),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText("Browser is working in the background."),
+    ).toBeInTheDocument();
+    expect(screen.getByText("Beta page")).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Alpha" })).toBeInTheDocument();
+
+    // Clicking the hint navigates to the owning conversation and opens it.
+    await user.click(screen.getByRole("button", { name: "Open browser" }));
+    await waitFor(() =>
+      expect(screen.getByRole("heading", { name: "Beta" })).toBeInTheDocument(),
+    );
     const panel = await screen.findByRole("region", {
       name: "Workbench panel",
     });
@@ -703,14 +757,13 @@ describe("thread-scoped browser attention", () => {
         "session-beta-agent",
       ),
     );
+    expect(screen.queryByText("Agent is working in the browser")).toBeNull();
 
     await openThread("Alpha");
     expect(
       screen.queryByRole("region", { name: "Workbench panel" }),
     ).toBeNull();
-    expect(screen.queryByTestId("browser-panel-stub")).toBeNull();
-
-    await user.click(screen.getByRole("button", { name: "Beta" }));
+    await openThread("Beta");
     const reopened = await screen.findByRole("region", {
       name: "Workbench panel",
     });
@@ -724,6 +777,7 @@ describe("thread-scoped browser attention", () => {
       ),
     );
 
+    // An unbound session in another project draft stays out of this thread too.
     await openThread("Alpha");
     emit({
       type: "browser_session_opened_by_agent",
@@ -746,7 +800,131 @@ describe("thread-scoped browser attention", () => {
     expect(screen.queryByTestId("browser-panel-stub")).toBeNull();
   });
 
-  it("leaves a visible host tool page and reveals the Browser tab for auto-open", async () => {
+  it("does not steal focus again when the same agent session navigates repeatedly", async () => {
+    const user = userEvent.setup();
+    const { client, emit } = setupTwoThreads();
+    renderApp(client);
+    await openThread("Alpha");
+
+    emit({
+      type: "browser_session_opened_by_agent",
+      session: browserSession({
+        session_id: "session-agent",
+        thread_id: "thread-1",
+        title: "Agent page",
+      }),
+      project_id: "proj-1",
+    });
+    const panel = await screen.findByRole("region", {
+      name: "Workbench panel",
+    });
+    await waitFor(() =>
+      expect(screen.getByTestId("browser-panel-stub")).toHaveAttribute(
+        "data-session-id",
+        "session-agent",
+      ),
+    );
+
+    // The user moves to another workbench tab.
+    await user.click(
+      within(panel).getByRole("button", { name: "New workbench tab" }),
+    );
+    await user.click(screen.getByRole("menuitem", { name: "Files" }));
+    await waitFor(() =>
+      expect(within(panel).getByRole("tab", { name: "Files" })).toHaveAttribute(
+        "aria-selected",
+        "true",
+      ),
+    );
+
+    // A repeated navigation updates attention instead of stealing focus.
+    emit({
+      type: "browser_session_opened_by_agent",
+      session: browserSession({
+        session_id: "session-agent",
+        thread_id: "thread-1",
+        url: "https://shop.example.org/cart",
+        title: "Agent page 2",
+      }),
+      project_id: "proj-1",
+    });
+    await waitFor(() =>
+      expect(
+        client.store.getState().hosts[client.hostId]?.browser.pendingAgentOpens,
+      ).toEqual([]),
+    );
+    expect(within(panel).getByRole("tab", { name: "Files" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    expect(
+      panel.querySelectorAll('[data-workbench-tab-kind="browser"]'),
+    ).toHaveLength(1);
+    expect(
+      screen.getByText("Agent is working in the browser"),
+    ).toBeInTheDocument();
+    expect(
+      within(panel).getByTestId("browser-tab-attention"),
+    ).toBeInTheDocument();
+
+    // Releasing agent ownership clears the background agent attention.
+    emit({
+      type: "browser_lease_changed",
+      session_id: "session-agent",
+      lease: null,
+    });
+    expect(screen.queryByText("Agent is working in the browser")).toBeNull();
+  });
+
+  it("does not auto-focus over an editable field and opens the session from attention", async () => {
+    const user = userEvent.setup();
+    const { client, emit } = setupTwoThreads();
+    renderApp(client);
+    await openThread("Alpha");
+
+    const composer = screen.getByRole("textbox", { name: "Message" });
+    await user.click(composer);
+    await user.type(composer, "drafting a message");
+    expect(document.activeElement).toBe(composer);
+
+    emit({
+      type: "browser_session_opened_by_agent",
+      session: browserSession({
+        session_id: "session-agent",
+        thread_id: "thread-1",
+        title: "Agent page",
+      }),
+      project_id: "proj-1",
+    });
+    await waitFor(() =>
+      expect(
+        client.store.getState().hosts[client.hostId]?.browser.pendingAgentOpens,
+      ).toEqual([]),
+    );
+    expect(
+      screen.queryByRole("region", { name: "Workbench panel" }),
+    ).toBeNull();
+    expect(screen.queryByTestId("browser-panel-stub")).toBeNull();
+    expect(
+      screen.getByText("Agent is working in the browser"),
+    ).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Open browser" }));
+    const panel = await screen.findByRole("region", {
+      name: "Workbench panel",
+    });
+    expect(
+      panel.querySelectorAll('[data-workbench-tab-kind="browser"]'),
+    ).toHaveLength(1);
+    await waitFor(() =>
+      expect(screen.getByTestId("browser-panel-stub")).toHaveAttribute(
+        "data-session-id",
+        "session-agent",
+      ),
+    );
+  });
+
+  it("keeps a visible host tool page while background agent activity waits in attention", async () => {
     const user = userEvent.setup();
     const { client, emit } = setupTwoThreads();
     renderApp(client);
@@ -762,9 +940,7 @@ describe("thread-scoped browser attention", () => {
     );
     await user.click(within(palette).getByRole("option", { name: "Usage" }));
 
-    expect(
-      await screen.findByRole("region", { name: "Usage" }),
-    ).toBeInTheDocument();
+    const usage = await screen.findByRole("region", { name: "Usage" });
     expect(
       screen.queryByRole("region", { name: "Workbench panel" }),
     ).toBeNull();
@@ -778,29 +954,40 @@ describe("thread-scoped browser attention", () => {
       }),
       project_id: "proj-1",
     });
+    await waitFor(() =>
+      expect(
+        client.store.getState().hosts[client.hostId]?.browser.pendingAgentOpens,
+      ).toEqual([]),
+    );
+    expect(screen.getByRole("region", { name: "Usage" })).toBeInTheDocument();
+    expect(
+      screen.queryByRole("region", { name: "Workbench panel" }),
+    ).toBeNull();
+    expect(screen.queryByTestId("browser-panel-stub")).toBeNull();
 
+    await user.click(within(usage).getByRole("button", { name: "Back" }));
     await waitFor(() =>
       expect(screen.queryByRole("region", { name: "Usage" })).toBeNull(),
     );
+    expect(
+      screen.getByText("Agent is working in the browser"),
+    ).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Open browser" }));
     const panel = await screen.findByRole("region", {
       name: "Workbench panel",
     });
     expect(
-      panel.querySelectorAll('[data-workbench-tab-kind="browser"]'),
-    ).toHaveLength(1);
-    expect(
       within(panel).getByRole("tab", { name: /Agent page/ }),
     ).toHaveAttribute("aria-selected", "true");
-    const browserStub = await screen.findByTestId("browser-panel-stub");
     await waitFor(() =>
-      expect(browserStub).toHaveAttribute(
+      expect(screen.getByTestId("browser-panel-stub")).toHaveAttribute(
         "data-session-id",
         "session-agent-tool",
       ),
     );
   });
 
-  it("binds project-scoped agent sessions to their matching project draft", async () => {
+  it("binds project-scoped agent sessions to their matching project draft when not editing", async () => {
     const user = userEvent.setup();
     const client = createFakeClient();
     client.store.setHostDescriptor(client.hostId, hostDescriptor());
@@ -830,6 +1017,10 @@ describe("thread-scoped browser attention", () => {
       screen.queryByRole("region", { name: "Workbench panel" }),
     ).toBeNull();
 
+    // The draft composer is focused by default; leave it before the navigation.
+    act(() => {
+      (document.activeElement as HTMLElement | null)?.blur();
+    });
     emit({
       type: "browser_session_opened_by_agent",
       session: browserSession({
@@ -867,16 +1058,237 @@ describe("thread-scoped browser attention", () => {
     });
     await waitFor(() =>
       expect(
-        panel
-          .querySelector(
-            '[data-browser-tab-active="true"] [data-testid="browser-panel-stub"]',
-          )
-          ?.getAttribute("data-session-id"),
-      ).toBe("session-space-project"),
+        client.store.getState().hosts[client.hostId]?.browser.pendingAgentOpens,
+      ).toEqual([]),
     );
+    // A new session arriving while another tab is active does not steal focus.
     expect(
       panel.querySelectorAll('[data-workbench-tab-kind="browser"]'),
-    ).toHaveLength(2);
+    ).toHaveLength(1);
+    expect(
+      panel
+        .querySelector(
+          '[data-browser-tab-active="true"] [data-testid="browser-panel-stub"]',
+        )
+        ?.getAttribute("data-session-id"),
+    ).toBe("session-project");
+  });
+
+  it("does not auto-focus a current-thread agent session when Follow Agent is off", async () => {
+    window.localStorage.setItem("braid.browser.followAgent", "false");
+    try {
+      const { client, emit } = setupTwoThreads();
+      renderApp(client);
+      await openThread("Alpha");
+
+      emit({
+        type: "browser_session_opened_by_agent",
+        session: browserSession({
+          session_id: "session-agent-follow-off",
+          thread_id: "thread-1",
+          title: "Follow off page",
+        }),
+        project_id: "proj-1",
+      });
+      await waitFor(() =>
+        expect(
+          client.store.getState().hosts[client.hostId]?.browser
+            .pendingAgentOpens,
+        ).toEqual([]),
+      );
+      expect(
+        screen.queryByRole("region", { name: "Workbench panel" }),
+      ).toBeNull();
+      expect(screen.queryByTestId("browser-panel-stub")).toBeNull();
+      expect(
+        screen.getByText("Agent is working in the browser"),
+      ).toBeInTheDocument();
+      expect(screen.getByText("Follow off page")).toBeInTheDocument();
+
+      // Turning follow back on through the shared window event restores the
+      // current-thread auto-focus behavior for later agent opens.
+      window.localStorage.setItem("braid.browser.followAgent", "true");
+      act(() => {
+        window.dispatchEvent(new Event("braid:browser-follow-agent-changed"));
+      });
+      emit({
+        type: "browser_session_opened_by_agent",
+        session: browserSession({
+          session_id: "session-agent-follow-on",
+          thread_id: "thread-1",
+          title: "Follow on page",
+        }),
+        project_id: "proj-1",
+      });
+      const panel = await screen.findByRole("region", {
+        name: "Workbench panel",
+      });
+      expect(
+        panel.querySelectorAll('[data-workbench-tab-kind="browser"]'),
+      ).toHaveLength(1);
+      await waitFor(() =>
+        expect(screen.getByTestId("browser-panel-stub")).toHaveAttribute(
+          "data-session-id",
+          "session-agent-follow-on",
+        ),
+      );
+    } finally {
+      window.localStorage.removeItem("braid.browser.followAgent");
+    }
+  });
+
+  it("records attention without switching conversations for a desktop remount request in another thread", async () => {
+    const bridge = installDesktopBrowserBridge();
+    try {
+      const { client, emit } = setupTwoThreads();
+      renderApp(client);
+      await openThread("Alpha");
+      emit({
+        type: "browser_session_updated",
+        session: browserSession({
+          session_id: "session-beta-remount",
+          thread_id: "thread-2",
+          title: "Beta remount page",
+        }),
+      });
+      await waitFor(() =>
+        expect(
+          client.store
+            .getState()
+            .hosts[client.hostId]?.browser.sessions.some(
+              (session) => session.session_id === "session-beta-remount",
+            ),
+        ).toBe(true),
+      );
+      expect(screen.queryByText("Agent is working in the browser")).toBeNull();
+
+      act(() => {
+        bridge.emit({
+          type: "session_remount_requested",
+          session_id: "session-beta-remount",
+        });
+      });
+      expect(
+        screen.getByRole("heading", { name: "Alpha" }),
+      ).toBeInTheDocument();
+      expect(
+        screen.queryByRole("region", { name: "Workbench panel" }),
+      ).toBeNull();
+      expect(screen.queryByTestId("browser-panel-stub")).toBeNull();
+      expect(
+        screen.getByText("Agent is working in the browser"),
+      ).toBeInTheDocument();
+      expect(screen.getByText("Beta remount page")).toBeInTheDocument();
+    } finally {
+      bridge.restore();
+    }
+  });
+
+  it("does not reopen a detached agent session on a desktop remount request", async () => {
+    const user = userEvent.setup();
+    const bridge = installDesktopBrowserBridge();
+    try {
+      const { client, emit } = setupTwoThreads();
+      renderApp(client);
+      await openThread("Alpha");
+      emit({
+        type: "browser_session_opened_by_agent",
+        session: browserSession({
+          session_id: "session-agent-remount",
+          thread_id: "thread-1",
+          title: "Agent remount page",
+        }),
+        project_id: "proj-1",
+      });
+      const panel = await screen.findByRole("region", {
+        name: "Workbench panel",
+      });
+      await waitFor(() =>
+        expect(screen.getByTestId("browser-panel-stub")).toHaveAttribute(
+          "data-session-id",
+          "session-agent-remount",
+        ),
+      );
+      await user.click(
+        within(panel).getByRole("button", {
+          name: "Close Agent remount page",
+        }),
+      );
+      await waitFor(() =>
+        expect(
+          screen.queryByRole("region", { name: "Workbench panel" }),
+        ).toBeNull(),
+      );
+      expect(
+        await screen.findByText("Agent is working in the browser"),
+      ).toBeInTheDocument();
+
+      act(() => {
+        bridge.emit({
+          type: "session_remount_requested",
+          session_id: "session-agent-remount",
+        });
+      });
+      expect(
+        screen.queryByRole("region", { name: "Workbench panel" }),
+      ).toBeNull();
+      expect(screen.queryByTestId("browser-panel-stub")).toBeNull();
+      expect(
+        screen.getByRole("heading", { name: "Alpha" }),
+      ).toBeInTheDocument();
+      expect(
+        screen.getByText("Agent is working in the browser"),
+      ).toBeInTheDocument();
+    } finally {
+      bridge.restore();
+    }
+  });
+
+  it("opens the bound Browser tab for a desktop remount request in the current thread", async () => {
+    const bridge = installDesktopBrowserBridge();
+    try {
+      const { client, emit } = setupTwoThreads();
+      renderApp(client);
+      await openThread("Alpha");
+      emit({
+        type: "browser_session_updated",
+        session: browserSession({
+          session_id: "session-remount-current",
+          thread_id: "thread-1",
+          title: "Remount current page",
+        }),
+      });
+      await waitFor(() =>
+        expect(
+          client.store
+            .getState()
+            .hosts[client.hostId]?.browser.sessions.some(
+              (session) => session.session_id === "session-remount-current",
+            ),
+        ).toBe(true),
+      );
+
+      act(() => {
+        bridge.emit({
+          type: "session_remount_requested",
+          session_id: "session-remount-current",
+        });
+      });
+      const panel = await screen.findByRole("region", {
+        name: "Workbench panel",
+      });
+      expect(
+        within(panel).getByRole("tab", { name: /Remount current page/ }),
+      ).toHaveAttribute("aria-selected", "true");
+      await waitFor(() =>
+        expect(screen.getByTestId("browser-panel-stub")).toHaveAttribute(
+          "data-session-id",
+          "session-remount-current",
+        ),
+      );
+    } finally {
+      bridge.restore();
+    }
   });
 
   it("never auto-opens the Browser tab for a plain human session update", async () => {
@@ -907,9 +1319,20 @@ describe("thread-scoped browser attention", () => {
     expect(screen.queryByTestId("browser-panel-stub")).toBeNull();
   });
 
-  it("does not reopen the Browser tab after it is closed and the session updates", async () => {
+  it("closing an active agent tab detaches the view and keeps the session behind attention", async () => {
     const user = userEvent.setup();
     const { client, emit } = setupTwoThreads();
+    const browserClient = client as unknown as {
+      baseUrl?: string;
+      wsUrl?: string;
+      ptyToken?: string;
+    };
+    browserClient.baseUrl = "http://127.0.0.1:9000";
+    browserClient.wsUrl = "ws://127.0.0.1:9000/ws/rpc";
+    browserClient.ptyToken = "test-token";
+    const closeSpy = vi
+      .spyOn(BrowserClient.prototype, "closeSession")
+      .mockResolvedValue(undefined);
     renderApp(client);
     await openThread("Alpha");
 
@@ -918,6 +1341,7 @@ describe("thread-scoped browser attention", () => {
       session: browserSession({
         session_id: "session-agent",
         thread_id: "thread-1",
+        title: "Agent page",
       }),
       project_id: "proj-1",
     });
@@ -932,23 +1356,27 @@ describe("thread-scoped browser attention", () => {
     );
 
     await user.click(
-      within(panel).getByRole("button", { name: "Close New Tab" }),
+      within(panel).getByRole("button", { name: "Close Agent page" }),
     );
     await waitFor(() =>
       expect(
         screen.queryByRole("region", { name: "Workbench panel" }),
       ).toBeNull(),
     );
-    await waitFor(() =>
-      expect(
-        client.store
-          .getState()
-          .hosts[client.hostId]?.browser.sessions.some(
-            (item) => item.session_id === "session-agent",
-          ),
-      ).toBe(false),
-    );
+    expect(closeSpy).not.toHaveBeenCalled();
+    expect(
+      client.store
+        .getState()
+        .hosts[client.hostId]?.browser.sessions.some(
+          (item) => item.session_id === "session-agent",
+        ),
+    ).toBe(true);
+    expect(
+      screen.getByText("Agent is working in the browser"),
+    ).toBeInTheDocument();
+    expect(screen.getByText("Agent page")).toBeInTheDocument();
 
+    // Later session updates refresh the attention title without reopening.
     emit({
       type: "browser_session_updated",
       session: browserSession({
@@ -971,5 +1399,104 @@ describe("thread-scoped browser attention", () => {
       screen.queryByRole("region", { name: "Workbench panel" }),
     ).toBeNull();
     expect(screen.queryByTestId("browser-panel-stub")).toBeNull();
+    expect(screen.getByText("Cart")).toBeInTheDocument();
+
+    // A later agent navigation does not reopen the user-closed tab either.
+    emit({
+      type: "browser_session_opened_by_agent",
+      session: browserSession({
+        session_id: "session-agent",
+        thread_id: "thread-1",
+        url: "https://shop.example.org/cart",
+        title: "Cart",
+      }),
+      project_id: "proj-1",
+    });
+    await waitFor(() =>
+      expect(
+        client.store.getState().hosts[client.hostId]?.browser.pendingAgentOpens,
+      ).toEqual([]),
+    );
+    expect(
+      screen.queryByRole("region", { name: "Workbench panel" }),
+    ).toBeNull();
+    expect(screen.queryByTestId("browser-panel-stub")).toBeNull();
+    expect(screen.getByText("Cart")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Open browser" }));
+    const reopened = await screen.findByRole("region", {
+      name: "Workbench panel",
+    });
+    expect(within(reopened).getByRole("tab", { name: /Cart/ })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    await waitFor(() =>
+      expect(screen.getByTestId("browser-panel-stub")).toHaveAttribute(
+        "data-session-id",
+        "session-agent",
+      ),
+    );
+    expect(closeSpy).not.toHaveBeenCalled();
+  });
+
+  it("still closes the host session when closing an ordinary human browser tab", async () => {
+    const user = userEvent.setup();
+    const { client } = setupTwoThreads();
+    const browserClient = client as unknown as {
+      baseUrl?: string;
+      wsUrl?: string;
+      ptyToken?: string;
+    };
+    browserClient.baseUrl = "http://127.0.0.1:9000";
+    browserClient.wsUrl = "ws://127.0.0.1:9000/ws/rpc";
+    browserClient.ptyToken = "test-token";
+    const closeSpy = vi
+      .spyOn(BrowserClient.prototype, "closeSession")
+      .mockResolvedValue(undefined);
+    renderApp(client);
+    await openThread("Alpha");
+
+    await user.click(screen.getByTestId("session-context-shortcut-browser"));
+    const pendingStub = await screen.findByTestId("browser-panel-stub");
+    await user.click(
+      within(pendingStub).getByRole("button", {
+        name: "resolve pending session",
+      }),
+    );
+    const panel = await screen.findByRole("region", {
+      name: "Workbench panel",
+    });
+    await waitFor(() =>
+      expect(screen.getByTestId("browser-panel-stub")).toHaveAttribute(
+        "data-session-id",
+        "session-from-first-thread",
+      ),
+    );
+    client.store.upsertBrowserSession(
+      client.hostId,
+      browserSession({
+        session_id: "session-from-first-thread",
+        thread_id: "thread-1",
+        title: "Resolved Page",
+      }),
+    );
+
+    await user.click(
+      within(panel).getByRole("button", { name: "Close Resolved Page" }),
+    );
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("region", { name: "Workbench panel" }),
+      ).toBeNull(),
+    );
+    expect(closeSpy).toHaveBeenCalledWith("session-from-first-thread");
+    expect(
+      client.store
+        .getState()
+        .hosts[client.hostId]?.browser.sessions.some(
+          (item) => item.session_id === "session-from-first-thread",
+        ),
+    ).toBe(false);
   });
 });
