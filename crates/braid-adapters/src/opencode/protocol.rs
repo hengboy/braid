@@ -230,16 +230,22 @@ pub fn catalog_context_windows(response: &Value) -> HashMap<String, u64> {
 /// expresses supervised (ask for every action), an ask catch-all followed by an `edit` allow
 /// expresses auto-accept edits, and one allow catch-all expresses full access.
 pub fn permission_rules(mode: PermissionMode) -> Value {
-    match mode {
+    let mut rules = match mode {
         PermissionMode::FullAccess => {
-            json!([{ "action": "*", "resource": "*", "effect": "allow" }])
+            vec![json!({ "action": "*", "resource": "*", "effect": "allow" })]
         }
-        PermissionMode::AutoAcceptEdits => json!([
-            { "action": "*", "resource": "*", "effect": "ask" },
-            { "action": "edit", "resource": "*", "effect": "allow" },
-        ]),
-        _ => json!([{ "action": "*", "resource": "*", "effect": "ask" }]),
-    }
+        PermissionMode::AutoAcceptEdits => vec![
+            json!({ "action": "*", "resource": "*", "effect": "ask" }),
+            json!({ "action": "edit", "resource": "*", "effect": "allow" }),
+        ],
+        _ => vec![json!({ "action": "*", "resource": "*", "effect": "ask" })],
+    };
+    // Provider-native browser/skill access is always denied so Braid agents use
+    // the injected braid-browser MCP tools instead of OpenCode's desktop-only
+    // browser namespace (which fails with browser.not_attached on headless hosts).
+    rules.push(json!({ "action": "browser", "resource": "*", "effect": "deny" }));
+    rules.push(json!({ "action": "skill", "resource": "browser", "effect": "deny" }));
+    Value::Array(rules)
 }
 
 /// Parses a provider-qualified model selection into the server's model reference.

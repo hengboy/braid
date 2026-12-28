@@ -3237,7 +3237,7 @@ async fn v2_supervised_new_session_carries_location_model_and_ask_permissions() 
     );
     assert_eq!(
         body["permissions"],
-        json!([{"action":"*","resource":"*","effect":"ask"}]),
+        json!([{"action":"*","resource":"*","effect":"ask"},{"action":"browser","resource":"*","effect":"deny"},{"action":"skill","resource":"browser","effect":"deny"}]),
         "supervised create must ask for all permissions: {body}"
     );
 }
@@ -3268,7 +3268,7 @@ async fn v2_full_access_new_session_allows_all_permissions() {
     let body = recorded_json(create);
     assert_eq!(
         body["permissions"],
-        json!([{"action":"*","resource":"*","effect":"allow"}]),
+        json!([{"action":"*","resource":"*","effect":"allow"},{"action":"browser","resource":"*","effect":"deny"},{"action":"skill","resource":"browser","effect":"deny"}]),
         "full-access create must allow all permissions: {body}"
     );
 }
@@ -3314,7 +3314,7 @@ async fn v2_resumed_session_updates_permissions_and_model_before_prompt() {
         .expect("resumed turn should post a prompt");
     assert_eq!(
         recorded_json(&requests[patch_index])["permissions"],
-        json!([{"action":"*","resource":"*","effect":"allow"}]),
+        json!([{"action":"*","resource":"*","effect":"allow"},{"action":"browser","resource":"*","effect":"deny"},{"action":"skill","resource":"browser","effect":"deny"}]),
         "resume must apply the current permission mode: {:?}",
         requests[patch_index]
     );
@@ -3389,7 +3389,7 @@ async fn v2_unchanged_session_skips_redundant_setup_and_changes_only_the_delta()
             .expect("permission patch");
         assert_eq!(
             recorded_json(last_permission)["permissions"],
-            json!([{"action":"*","resource":"*","effect":"ask"}]),
+            json!([{"action":"*","resource":"*","effect":"ask"},{"action":"browser","resource":"*","effect":"deny"},{"action":"skill","resource":"browser","effect":"deny"}]),
             "permission change must send the new mode"
         );
     }
@@ -3634,7 +3634,7 @@ async fn v2_legacy_default_model_omits_create_model() {
     );
     assert_eq!(
         body["permissions"],
-        json!([{"action":"*","resource":"*","effect":"ask"}]),
+        json!([{"action":"*","resource":"*","effect":"ask"},{"action":"browser","resource":"*","effect":"deny"},{"action":"skill","resource":"browser","effect":"deny"}]),
         "legacy create still carries supervised permissions: {body}"
     );
 }
@@ -4665,22 +4665,36 @@ async fn session_creation_sends_permission_rules_per_mode() {
     let cases = [
         (
             PermissionMode::Supervised,
-            json!([{ "action": "*", "resource": "*", "effect": "ask" }]),
+            json!([
+                { "action": "*", "resource": "*", "effect": "ask" },
+                { "action": "browser", "resource": "*", "effect": "deny" },
+                { "action": "skill", "resource": "browser", "effect": "deny" },
+            ]),
         ),
         (
             PermissionMode::AutoAcceptEdits,
             json!([
                 { "action": "*", "resource": "*", "effect": "ask" },
-                { "action": "edit", "resource": "*", "effect": "allow" }
+                { "action": "edit", "resource": "*", "effect": "allow" },
+                { "action": "browser", "resource": "*", "effect": "deny" },
+                { "action": "skill", "resource": "browser", "effect": "deny" },
             ]),
         ),
         (
             PermissionMode::FullAccess,
-            json!([{ "action": "*", "resource": "*", "effect": "allow" }]),
+            json!([
+                { "action": "*", "resource": "*", "effect": "allow" },
+                { "action": "browser", "resource": "*", "effect": "deny" },
+                { "action": "skill", "resource": "browser", "effect": "deny" },
+            ]),
         ),
         (
             PermissionMode::Unknown,
-            json!([{ "action": "*", "resource": "*", "effect": "ask" }]),
+            json!([
+                { "action": "*", "resource": "*", "effect": "ask" },
+                { "action": "browser", "resource": "*", "effect": "deny" },
+                { "action": "skill", "resource": "browser", "effect": "deny" },
+            ]),
         ),
     ];
     for (index, (mode, expected_permissions)) in cases.into_iter().enumerate() {
