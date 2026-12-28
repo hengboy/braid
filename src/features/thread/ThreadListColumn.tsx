@@ -1,7 +1,7 @@
 import { NO_PROJECT_ID } from "@braid/client-runtime";
 import type {
   Activity,
-  AgentTeamRunSummary,
+  AgentTeamWorkerSummary,
   Project,
   ProviderSummary,
   Thread,
@@ -169,8 +169,8 @@ export type ThreadListColumnProps = {
   /** Loaded turns keyed by thread id, used to derive involved agents. */
   turnsByThread?: Readonly<Record<string, readonly Turn[]>>;
   /** Agent Team child runs keyed by parent thread id. */
-  agentTeamRunsByThread?: Readonly<
-    Record<string, readonly AgentTeamRunSummary[]>
+  agentTeamWorkersByThread?: Readonly<
+    Record<string, readonly AgentTeamWorkerSummary[]>
   >;
   /** Opens an Agent Team child run's dynamic trace tab. */
   onOpenAgentTeamRun?: (
@@ -282,8 +282,8 @@ type SidebarHostViewInput = {
   workspacesById?: Readonly<Record<string, Workspace>>;
   activitiesByThread?: Readonly<Record<string, readonly Activity[]>>;
   turnsByThread?: Readonly<Record<string, readonly Turn[]>>;
-  agentTeamRunsByThread?: Readonly<
-    Record<string, readonly AgentTeamRunSummary[]>
+  agentTeamWorkersByThread?: Readonly<
+    Record<string, readonly AgentTeamWorkerSummary[]>
   >;
   doneThreadTimes?: Readonly<Record<string, number>>;
   backgroundRunningThreadIds?: ReadonlySet<string>;
@@ -515,7 +515,7 @@ export function ThreadListColumn({
   workspacesById,
   activitiesByThread,
   turnsByThread,
-  agentTeamRunsByThread,
+  agentTeamWorkersByThread,
   onOpenAgentTeamRun,
   onSelectProject,
   onSelectThread,
@@ -623,7 +623,7 @@ export function ThreadListColumn({
             workspacesById: group.workspacesById,
             activitiesByThread: group.activitiesByThread,
             turnsByThread: group.turnsByThread,
-            agentTeamRunsByThread: group.agentTeamRunsByThread,
+            agentTeamWorkersByThread: group.agentTeamWorkersByThread,
             doneThreadTimes: group.doneThreadTimes,
             backgroundRunningThreadIds: group.backgroundRunningThreadIds,
             draftThreadIds: group.draftThreadIds,
@@ -652,7 +652,7 @@ export function ThreadListColumn({
           workspacesById,
           activitiesByThread,
           turnsByThread,
-          agentTeamRunsByThread,
+          agentTeamWorkersByThread,
           doneThreadTimes,
           backgroundRunningThreadIds,
           draftThreadIds,
@@ -674,7 +674,7 @@ export function ThreadListColumn({
     archivedThreads,
     backgroundRunningThreadIds,
     collapsedProjectIds,
-    agentTeamRunsByThread,
+    agentTeamWorkersByThread,
     doneThreadTimes,
     draftThreadIds,
     hostGroups,
@@ -809,7 +809,9 @@ export function ThreadListColumn({
         handedOffFromProvider={handedOffFromProvider}
         handedOffFromLabel={handedOffFromLabel}
         involvedAgents={involvedAgents}
-        agentTeamRuns={view.agentTeamRunsByThread?.[thread.thread_id] ?? []}
+        agentTeamWorkers={
+          view.agentTeamWorkersByThread?.[thread.thread_id] ?? []
+        }
         onOpenAgentTeamRun={(rowThreadId, runId, title) => {
           if (!onOpenAgentTeamRun) {
             return;

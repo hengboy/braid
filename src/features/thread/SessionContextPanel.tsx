@@ -5,12 +5,13 @@ import {
 } from "@braid/client-runtime";
 import type {
   AgentTeamPolicy,
-  AgentTeamRunSummary,
+  AgentTeamWorkerSummary,
   BackgroundTaskSummary,
   ContextUsage,
   PluginSummary,
   SubagentSummary,
   ToolTodoItem,
+  Turn,
   Workspace,
 } from "@braid/protocol-ts";
 import {
@@ -60,7 +61,20 @@ import {
   getPluginSectionIcon,
   getPluginSettingsCategoryEntries,
 } from "../plugins";
-import { agentTeamRunActive, agentTeamStatusMeta } from "./agent-team-runs";
+import {
+  agentWorkerActive,
+  agentWorkerAgentLabel,
+  agentWorkerStatusMeta,
+  agentWorkerTitle,
+  finiteCost,
+  formatCompactTokens,
+  formatUsd,
+  summarizeSessionCost,
+  usageTokens,
+  workerDurationLabel,
+  workerTotalUsage,
+} from "./AgentTeamWorkerRow";
+import { workerShortId } from "./agent-team-runs";
 import {
   formatContextTokens,
   formatContextWindowTokens,
@@ -68,7 +82,12 @@ import {
   getContextRemainingTokens,
   getContextUsagePercent,
 } from "./context-usage";
-import type { SessionArtifact } from "./session-artifacts";
+import {
+  artifactKindLabel,
+  artifactPathParts,
+  classifySessionArtifact,
+  type SessionArtifact,
+} from "./session-artifacts";
 import { formatRelativeActivity } from "./ThreadRow";
 import type { SessionPushPreview } from "./usePushPreview";
 import type {
@@ -126,24 +145,30 @@ export type SessionContextPanelProps = {
   /** Re-reads the step list from the host; offered only on the stale strip. */
   onRetrySteps?: () => void;
   /**
-   * Markdown files the conversation's write tools produced, newest first;
-   * absent or empty hides the Artifacts section.
+   * Auto-derived and persisted artifacts of this conversation, newest/pinned
+   * first; absent or empty hides the Artifacts section.
    */
   artifacts?: SessionArtifact[];
   /** Opens or focuses one artifact in the right-hand workbench file tab. */
   onOpenArtifact?: (path: string) => void;
-  /** Child runs the selected thread launched. */
+  /** Toggles whether one artifact is pinned as default handoff context. */
+  onSetArtifactPinned?: (artifact: SessionArtifact, pinned: boolean) => void;
+  /** Native child runs the selected thread launched. */
   subagents: SubagentSummary[];
   /** Opens or focuses one child run in the right-hand workbench panel. */
   onOpenSubagent: (subagentId: string, title?: string) => void;
-  /** Agent Team child runs attached to this thread. */
-  agentTeamRuns?: readonly AgentTeamRunSummary[];
+  /** Agent Workers attached to this thread. */
+  agentTeamWorkers?: readonly AgentTeamWorkerSummary[];
+  /** Main Session turns, used for the conversation-wide cost rollup. */
+  turns?: readonly Turn[];
   /** Effective Agent Team policy supplying the concurrency slot cap. */
   agentTeamPolicy?: AgentTeamPolicy | null;
-  /** Whether the Agent Team plugin is active; false hides agent_team surfaces. */
+  /** Whether the Agent Team plugin is active; false disables new actions. */
   agentTeamEnabled?: boolean;
-  /** Opens or focuses one Agent Team child run trace tab. */
-  onOpenAgentTeamRun?: (runId: string, title?: string) => void;
+  /** Opens or focuses one Agent Worker conversation in the workbench. */
+  onOpenAgentTeamWorker?: (workerId: string, title?: string) => void;
+  /** Legacy alias for `onOpenAgentTeamWorker`. */
+  onOpenAgentTeamRun?: (workerId: string, title?: string) => void;
   /** Installed plugins listed in the panel; non-installed entries are ignored. */
   plugins?: readonly PluginSummary[];
   /** Plugin commands contributed to the session context surface. */
@@ -328,11 +353,16 @@ function BackgroundTaskRow({
 }
 
 /** Basename and directory prefix of one artifact path. */
-function artifactPathParts(path: string): { name: string; directory: string } {
-  const slash = path.lastIndexOf("/");
-  return slash < 0
-    ? { name: path, directory: "" }
-    : { name: path.slice(slash + 1), directory: path.slice(0, slash) };
+function artifactKindTone(
+  kind: SessionArtifact["kind"],
+): "info" | "success" | "neutral" {
+  if (kind === "spec" || kind === "plan") {
+    return "info";
+  }
+  if (kind === "report") {
+    return "success";
+  }
+  return "neutral";
 }
 
 /**
@@ -491,11 +521,14 @@ export function SessionContextPanel({
   onRetrySteps,
   artifacts,
   onOpenArtifact,
+  onSetArtifactPinned,
   subagents,
   onOpenSubagent,
-  agentTeamRuns = [],
+  agentTeamWorkers = [],
+  turns = [],
   agentTeamPolicy = null,
   agentTeamEnabled = true,
+  onOpenAgentTeamWorker,
   onOpenAgentTeamRun,
   plugins = [],
   pluginCommands = [],
@@ -535,13 +568,42 @@ export function SessionContextPanel({
   const [backgroundHistoryOpen, setBackgroundHistoryOpen] = useState(false);
   const [hostServicesOpen, setHostServicesOpen] = useState(false);
   const [artifactsOpen, setArtifactsOpen] = useState(false);
+  const [costBreakdownOpen, setCostBreakdownOpen] = useState(false);
   /** Tasks whose stop was sent and whose status the host has not updated yet. */
   const [cancellingTasks, setCancellingTasks] = useState<string[]>([]);
   const running = subagents.filter((run) => run.status === "running");
+  const openWorker = onOpenAgentTeamWorker ?? onOpenAgentTeamRun;
+  const workerRows = agentTeamWorkers ?? [];
   const agentTeamActiveCount = agentTeamEnabled
-    ? agentTeamRuns.filter(agentTeamRunActive).length
+    ? workerRows.filter(agentWorkerActive).length
     : 0;
   const agentTeamMaxConcurrency = agentTeamPolicy?.max_concurrency ?? 4;
+  const showsAgentWorkersSection = agentTeamEnabled || workerRows.length > 0;
+  const costSummary = useMemo(
+    () => summarizeSessionCost(turns, workerRows),
+    [turns, workerRows],
+  );
+  const costItemsWithWeight = costSummary.items.map((item) => ({
+    item,
+    weight:
+      item.costUsd !== null && item.costUsd > 0
+        ? item.costUsd
+        : item.tokens > 0
+          ? item.tokens
+          : 0,
+  }));
+  const costTotalWeight = costItemsWithWeight.reduce(
+    (total, entry) => total + entry.weight,
+    0,
+  );
+  const costHasReportedCost = costSummary.items.some(
+    (item) => item.costUsd !== null,
+  );
+  const costTotalLabel = costHasReportedCost
+    ? formatUsd(costSummary.costUsd)
+    : costSummary.missingCostCount > 0
+      ? "—"
+      : "$0.00";
   const history = subagents
     .filter((run) => run.status !== "running")
     .sort((a, b) => historyTime(b) - historyTime(a));
@@ -732,8 +794,7 @@ export function SessionContextPanel({
   // absent until a write tool produced one.
   const artifactRows = artifacts ?? [];
   const hiddenSet = new Set<ContextPanelItem>(hiddenItems ?? localHiddenItems);
-  const showsSubagentsSection =
-    subagents.length > 0 || (agentTeamEnabled && agentTeamRuns.length > 0);
+  const showsSubagentsSection = subagents.length > 0;
   const showsPluginsSection =
     installedPlugins.length > 0 && !hiddenSet.has("plugins");
   const clearPluginsCloseTimer = () => {
@@ -1258,22 +1319,40 @@ export function SessionContextPanel({
             >
               {artifactRows.map((artifact) => {
                 const { name, directory } = artifactPathParts(artifact.path);
+                const kind =
+                  artifact.kind ?? classifySessionArtifact(artifact.path);
+                const badgeLabel = artifactKindLabel(kind);
+                const pinned = artifact.pinned === true;
                 return (
-                  <li key={artifact.path}>
+                  <li
+                    key={artifact.id ?? artifact.path}
+                    className="flex items-start gap-1"
+                  >
                     <button
                       type="button"
                       data-session-context-artifact={artifact.path}
+                      data-artifact-kind={kind}
+                      data-artifact-pinned={pinned ? "true" : undefined}
                       title={artifact.path}
                       onClick={() => onOpenArtifact?.(artifact.path)}
-                      className="flex w-full cursor-pointer items-center gap-1.5 rounded-sm px-1 py-1 text-left transition-colors hover:bg-surface-muted focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
+                      className="flex min-w-0 flex-1 cursor-pointer items-start gap-1.5 rounded-sm px-1 py-1 text-left transition-colors hover:bg-surface-muted focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
                     >
                       <FileText
                         aria-hidden="true"
-                        className="size-3.5 shrink-0 text-muted-foreground"
+                        className="mt-0.5 size-3.5 shrink-0 text-muted-foreground"
                       />
-                      <span className="flex min-w-0 flex-1 flex-col">
-                        <span className="min-w-0 truncate text-xs font-medium text-foreground">
-                          {name}
+                      <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+                        <span className="flex min-w-0 items-center gap-1">
+                          <Badge
+                            tone={artifactKindTone(kind)}
+                            data-testid="session-context-artifact-kind"
+                            className="shrink-0 px-1 py-0 text-[9.5px] leading-[14px]"
+                          >
+                            {t(badgeLabel)}
+                          </Badge>
+                          <span className="min-w-0 truncate text-xs font-medium text-foreground">
+                            {name}
+                          </span>
                         </span>
                         <span className="min-w-0 truncate font-mono text-[0.65rem] text-muted-foreground">
                           {directory}
@@ -1287,6 +1366,28 @@ export function SessionContextPanel({
                         )}
                       </span>
                     </button>
+                    <button
+                      type="button"
+                      aria-pressed={pinned}
+                      aria-label={
+                        pinned
+                          ? t("Unpin {name}", { name })
+                          : t("Pin {name}", { name })
+                      }
+                      title={t("Pin as default handoff context")}
+                      disabled={!onSetArtifactPinned}
+                      data-testid="session-context-artifact-pin"
+                      data-session-context-artifact-pin={artifact.path}
+                      onClick={() => onSetArtifactPinned?.(artifact, !pinned)}
+                      className={cn(
+                        "mt-1 shrink-0 cursor-pointer rounded-sm border px-1.5 py-0.5 text-[10px] font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-focus disabled:cursor-not-allowed disabled:opacity-45",
+                        pinned
+                          ? "border-accent/40 bg-accent/15 text-accent"
+                          : "border-border bg-surface text-muted-foreground hover:border-border-strong hover:text-foreground",
+                      )}
+                    >
+                      {pinned ? t("Pinned") : t("Pin")}
+                    </button>
                   </li>
                 );
               })}
@@ -1295,100 +1396,295 @@ export function SessionContextPanel({
         </div>
       ) : null}
 
-      {showsSubagentsSection ? (
-        hiddenSet.has("subagents") ? null : (
-          <div className="border-t border-border">
-            <div className="flex items-center gap-1.5 px-2.5 py-2">
-              <span className="text-xs font-semibold text-foreground">
-                {t("Subagents")}
-              </span>
-              {agentTeamEnabled && agentTeamRuns.length > 0 ? (
-                <Badge
-                  tone="neutral"
-                  data-testid="session-context-agent-team-slots"
-                  title={t("Agent Team concurrency slots")}
-                  className="shrink-0 px-1.5 py-0 text-[10px] leading-[15px] tabular-nums"
-                >
-                  {`${agentTeamActiveCount}/${agentTeamMaxConcurrency}`}
-                </Badge>
-              ) : null}
-              {running.length > 0 ? (
-                <span className="text-2xs text-muted-foreground">
-                  {t("{count} running", { count: running.length })}
-                </span>
-              ) : null}
-            </div>
-            {agentTeamEnabled && agentTeamRuns.length > 0 ? (
-              <ul aria-label={t("Agent Team runs")} className="flex flex-col">
-                {agentTeamRuns.map((run) => {
-                  const status = agentTeamStatusMeta(run.status);
-                  const active = agentTeamRunActive(run);
-                  const title = run.title.trim() || run.role_id || run.run_id;
-                  return (
-                    <li key={run.run_id}>
-                      <button
-                        type="button"
-                        data-session-context-agent-team-run={run.run_id}
-                        title={title}
-                        onClick={() => onOpenAgentTeamRun?.(run.run_id, title)}
-                        className="flex w-full cursor-pointer items-center gap-1.5 rounded-sm px-2.5 py-1.5 text-left transition-colors hover:bg-surface-muted focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
-                      >
-                        <StatusIcon
-                          kind={status.kind}
-                          label={t(status.label)}
-                          data-running-marker={active ? "" : undefined}
-                        />
-                        <AgentLogo
-                          providerId={run.provider}
-                          className="size-3.5 shrink-0 text-foreground/75"
-                        />
-                        <span className="min-w-0 flex-1 truncate text-xs font-medium text-foreground">
-                          {title}
-                        </span>
-                        <span className="shrink-0 text-[0.7rem] text-muted-foreground tabular-nums">
-                          {formatElapsed(
-                            run.started_at ?? run.created_at,
-                            run.finished_at,
-                            undefined,
-                            t,
-                          )}
-                        </span>
-                      </button>
-                    </li>
-                  );
-                })}
-              </ul>
+      {showsAgentWorkersSection && !hiddenSet.has("subagents") ? (
+        <div
+          className="border-t border-border"
+          data-testid="session-context-agent-workers"
+        >
+          <div className="flex items-center gap-1.5 px-2.5 py-2">
+            <span className="text-xs font-semibold text-foreground">
+              {t("Agent Workers")}
+            </span>
+            <Badge
+              tone="neutral"
+              data-testid="session-context-agent-team-slots"
+              title={t("Agent Team concurrency slots")}
+              className="shrink-0 px-1.5 py-0 text-[10px] leading-[15px] tabular-nums"
+            >
+              {`${agentTeamActiveCount}/${agentTeamMaxConcurrency}`}
+            </Badge>
+            {!agentTeamEnabled ? (
+              <Badge
+                tone="neutral"
+                data-testid="session-context-agent-workers-readonly"
+                title={t("Agent Team plugin is disabled; history is read-only")}
+                className="shrink-0 px-1.5 py-0 text-[10px] leading-[15px]"
+              >
+                {t("Read-only")}
+              </Badge>
             ) : null}
+          </div>
+          <button
+            type="button"
+            aria-expanded={costBreakdownOpen}
+            data-testid="session-context-cost-rollup"
+            onClick={() => setCostBreakdownOpen((open) => !open)}
+            className="mx-2.5 mb-1.5 flex w-[calc(100%-1.25rem)] cursor-pointer flex-col gap-1.5 rounded-md border border-border bg-surface-muted px-2 py-1.5 text-left transition-colors hover:border-border-strong focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
+          >
+            <span className="flex items-center justify-between gap-2 text-xs">
+              <span className="text-muted-foreground">
+                {t("Session-wide cost")}
+              </span>
+              <span
+                data-testid="session-context-cost-total"
+                className="flex items-center gap-1.5 font-semibold text-foreground tabular-nums"
+              >
+                <span>
+                  {`${costTotalLabel} · ${formatCompactTokens(costSummary.tokens)} tok`}
+                </span>
+                {costSummary.partial ? (
+                  <Badge
+                    tone="warning"
+                    data-testid="session-context-cost-partial"
+                    title={t(
+                      "Some turns or workers did not report a finite cost",
+                    )}
+                    className="px-1 py-0 text-[9.5px] leading-[13px]"
+                  >
+                    {t("Partial cost")}
+                  </Badge>
+                ) : null}
+              </span>
+            </span>
+            <span className="flex items-center justify-between gap-2 text-[10px] text-muted-foreground tabular-nums">
+              <span
+                data-testid="session-context-cost-duration"
+                title={t("Total elapsed time across Main Session and workers")}
+              >
+                {`${t("Duration")} ${formatElapsed(0, costSummary.durationMs, undefined, t)}`}
+              </span>
+              <span
+                data-testid="session-context-cost-item-count"
+                title={t("Main Session plus {count} workers", {
+                  count: Math.max(0, costSummary.items.length - 1),
+                })}
+              >
+                {`${costSummary.items.length} ${t("agents")}`}
+              </span>
+            </span>
+            {costTotalWeight > 0 ? (
+              <span className="flex h-1.5 overflow-hidden rounded-full bg-border">
+                {costItemsWithWeight.map(({ item, weight }, index) =>
+                  weight > 0 ? (
+                    <span
+                      key={item.key}
+                      aria-hidden="true"
+                      className={cn(
+                        ["bg-accent", "bg-success", "bg-warning", "bg-danger"][
+                          index % 4
+                        ],
+                      )}
+                      style={{ width: `${(weight / costTotalWeight) * 100}%` }}
+                    />
+                  ) : null,
+                )}
+              </span>
+            ) : null}
+          </button>
+          {costBreakdownOpen ? (
+            <ul
+              aria-label={t("Cost breakdown")}
+              data-testid="session-context-cost-breakdown"
+              className="flex flex-col gap-0.5 px-3 pb-1.5 text-[10px] text-muted-foreground tabular-nums"
+            >
+              {costSummary.items.map((item) => (
+                <li
+                  key={item.key}
+                  data-cost-item={item.key}
+                  className="flex items-center justify-between gap-2"
+                >
+                  <span className="min-w-0 truncate">
+                    {item.key === "main_session"
+                      ? t("Main Session")
+                      : item.label}
+                  </span>
+                  <span className="shrink-0">
+                    {`${
+                      item.costUsd === null ? "—" : formatUsd(item.costUsd)
+                    } · ${formatCompactTokens(item.tokens)}${
+                      item.missingCost ? ` · ${t("Partial")}` : ""
+                    }`}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          ) : null}
+          {workerRows.length > 0 ? (
+            <ul aria-label={t("Agent Workers")} className="flex flex-col">
+              {workerRows.map((worker) => {
+                const status = agentWorkerStatusMeta(worker.status);
+                const active = agentWorkerActive(worker);
+                const title = agentWorkerTitle(worker);
+                const usage = workerTotalUsage(worker);
+                const cost = finiteCost(usage);
+                return (
+                  <li key={worker.worker_id}>
+                    <button
+                      type="button"
+                      data-session-context-agent-worker={worker.worker_id}
+                      data-session-context-agent-worker-status={worker.status}
+                      title={title}
+                      onClick={() => openWorker?.(worker.worker_id, title)}
+                      className="flex w-full cursor-pointer items-center gap-1.5 rounded-sm px-2.5 py-1.5 text-left transition-colors hover:bg-surface-muted focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
+                    >
+                      <StatusIcon
+                        kind={status.kind}
+                        size="sm"
+                        label={t(status.label)}
+                        data-running-marker={active ? "" : undefined}
+                      />
+                      <AgentLogo
+                        providerId={worker.provider}
+                        className="size-3.5 shrink-0 text-foreground/75"
+                      />
+                      <span className="flex min-w-0 flex-1 flex-col">
+                        <span className="flex min-w-0 items-center gap-1">
+                          <span className="min-w-0 truncate text-xs font-medium text-foreground">
+                            {agentWorkerAgentLabel(worker)}
+                          </span>
+                          <Badge
+                            tone={status.tone}
+                            className="shrink-0 px-1 py-0 text-[9.5px] leading-[13px]"
+                          >
+                            {t(status.label)}
+                          </Badge>
+                        </span>
+                        <span className="min-w-0 truncate font-mono text-[0.65rem] text-muted-foreground tabular-nums">
+                          {`#W${workerShortId(worker)} · ${workerDurationLabel(
+                            worker,
+                            t,
+                          )} · ${
+                            cost === null
+                              ? usage
+                                ? t("Partial cost")
+                                : "—"
+                              : formatUsd(cost)
+                          }`}
+                        </span>
+                      </span>
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
+          ) : (
+            <p className="px-2.5 pb-2 text-[11px] text-muted-foreground">
+              {t("No Agent Workers yet.")}
+            </p>
+          )}
+        </div>
+      ) : null}
+
+      {showsSubagentsSection && !hiddenSet.has("subagents") ? (
+        <div
+          className="border-t border-border"
+          data-testid="session-context-subagents"
+        >
+          <div className="flex items-center gap-1.5 px-2.5 py-2">
+            <span className="text-xs font-semibold text-foreground">
+              {t("Native Subagents")}
+            </span>
             {running.length > 0 ? (
-              <ul aria-label={t("Running subagents")} className="flex flex-col">
-                {running.map((run) => {
-                  const progress = runningProgress(run);
-                  return (
+              <span className="text-2xs text-muted-foreground">
+                {t("{count} running", { count: running.length })}
+              </span>
+            ) : null}
+          </div>
+          {running.length > 0 ? (
+            <ul aria-label={t("Running subagents")} className="flex flex-col">
+              {running.map((run) => {
+                const progress = runningProgress(run);
+                return (
+                  <li key={run.subagent_id}>
+                    <button
+                      type="button"
+                      data-session-context-running-run={run.subagent_id}
+                      title={run.title.trim() || run.subagent_id}
+                      onClick={() => onOpenSubagent(run.subagent_id, run.title)}
+                      className={cn(
+                        "flex w-full cursor-pointer gap-1.5 rounded-sm px-2.5 py-1.5 text-left transition-colors hover:bg-surface-muted focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
+                        progress ? "items-start" : "items-center",
+                      )}
+                    >
+                      <span className={progress ? "mt-1 flex" : "flex"}>
+                        <SubagentStatusDot run={run} />
+                      </span>
+                      <span className="flex min-w-0 flex-1 flex-col">
+                        <span className="min-w-0 truncate text-xs font-medium text-foreground">
+                          {run.title.trim() || run.subagent_id}
+                        </span>
+                        {progress ? (
+                          <span className="min-w-0 truncate text-[0.7rem] text-muted-foreground">
+                            {progress}
+                          </span>
+                        ) : null}
+                      </span>
+                      <span className="shrink-0 text-[0.7rem] text-muted-foreground tabular-nums">
+                        {formatElapsed(
+                          run.started_at,
+                          run.finished_at,
+                          undefined,
+                          t,
+                        )}
+                      </span>
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
+          ) : null}
+          {history.length > 0 ? (
+            <div className="border-t border-border">
+              <button
+                type="button"
+                aria-expanded={historyOpen}
+                data-session-context-history-toggle
+                onClick={() => setHistoryOpen((open) => !open)}
+                className="flex w-full cursor-pointer items-center gap-1.5 px-2.5 py-1.5 text-left text-xs text-muted-foreground transition-colors hover:bg-surface-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
+              >
+                {t("History ({count})", { count: history.length })}
+                {historyOpen ? (
+                  <ChevronDown
+                    aria-hidden="true"
+                    className="ml-auto size-3 shrink-0"
+                  />
+                ) : (
+                  <ChevronRight
+                    aria-hidden="true"
+                    className="ml-auto size-3 shrink-0"
+                  />
+                )}
+              </button>
+              {historyOpen ? (
+                <ul
+                  aria-label={t("Subagent history")}
+                  data-session-context-history
+                  className="max-h-60 overflow-y-auto overscroll-y-none border-t border-border"
+                >
+                  {history.map((run) => (
                     <li key={run.subagent_id}>
                       <button
                         type="button"
-                        data-session-context-running-run={run.subagent_id}
+                        data-session-context-history-run={run.subagent_id}
                         title={run.title.trim() || run.subagent_id}
                         onClick={() =>
                           onOpenSubagent(run.subagent_id, run.title)
                         }
-                        className={cn(
-                          "flex w-full cursor-pointer gap-1.5 rounded-sm px-2.5 py-1.5 text-left transition-colors hover:bg-surface-muted focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
-                          progress ? "items-start" : "items-center",
-                        )}
+                        className="flex w-full cursor-pointer items-center gap-1.5 rounded-sm px-2.5 py-1.5 text-left transition-colors hover:bg-surface-muted focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
                       >
-                        <span className={progress ? "mt-1 flex" : "flex"}>
-                          <SubagentStatusDot run={run} />
-                        </span>
-                        <span className="flex min-w-0 flex-1 flex-col">
-                          <span className="min-w-0 truncate text-xs font-medium text-foreground">
-                            {run.title.trim() || run.subagent_id}
-                          </span>
-                          {progress ? (
-                            <span className="min-w-0 truncate text-[0.7rem] text-muted-foreground">
-                              {progress}
-                            </span>
-                          ) : null}
+                        <SubagentStatusDot run={run} />
+                        <span className="min-w-0 flex-1 truncate text-xs text-foreground">
+                          {run.title.trim() || run.subagent_id}
                         </span>
                         <span className="shrink-0 text-[0.7rem] text-muted-foreground tabular-nums">
                           {formatElapsed(
@@ -1400,70 +1696,12 @@ export function SessionContextPanel({
                         </span>
                       </button>
                     </li>
-                  );
-                })}
-              </ul>
-            ) : null}
-            {history.length > 0 ? (
-              <div className="border-t border-border">
-                <button
-                  type="button"
-                  aria-expanded={historyOpen}
-                  data-session-context-history-toggle
-                  onClick={() => setHistoryOpen((open) => !open)}
-                  className="flex w-full cursor-pointer items-center gap-1.5 px-2.5 py-1.5 text-left text-xs text-muted-foreground transition-colors hover:bg-surface-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
-                >
-                  {t("History ({count})", { count: history.length })}
-                  {historyOpen ? (
-                    <ChevronDown
-                      aria-hidden="true"
-                      className="ml-auto size-3 shrink-0"
-                    />
-                  ) : (
-                    <ChevronRight
-                      aria-hidden="true"
-                      className="ml-auto size-3 shrink-0"
-                    />
-                  )}
-                </button>
-                {historyOpen ? (
-                  <ul
-                    aria-label={t("Subagent history")}
-                    data-session-context-history
-                    className="max-h-60 overflow-y-auto overscroll-y-none border-t border-border"
-                  >
-                    {history.map((run) => (
-                      <li key={run.subagent_id}>
-                        <button
-                          type="button"
-                          data-session-context-history-run={run.subagent_id}
-                          title={run.title.trim() || run.subagent_id}
-                          onClick={() =>
-                            onOpenSubagent(run.subagent_id, run.title)
-                          }
-                          className="flex w-full cursor-pointer items-center gap-1.5 rounded-sm px-2.5 py-1.5 text-left transition-colors hover:bg-surface-muted focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
-                        >
-                          <SubagentStatusDot run={run} />
-                          <span className="min-w-0 flex-1 truncate text-xs text-foreground">
-                            {run.title.trim() || run.subagent_id}
-                          </span>
-                          <span className="shrink-0 text-[0.7rem] text-muted-foreground tabular-nums">
-                            {formatElapsed(
-                              run.started_at,
-                              run.finished_at,
-                              undefined,
-                              t,
-                            )}
-                          </span>
-                        </button>
-                      </li>
-                    ))}
-                  </ul>
-                ) : null}
-              </div>
-            ) : null}
-          </div>
-        )
+                  ))}
+                </ul>
+              ) : null}
+            </div>
+          ) : null}
+        </div>
       ) : null}
 
       {showsBackgroundTasks && !hiddenSet.has("backgroundTasks") ? (

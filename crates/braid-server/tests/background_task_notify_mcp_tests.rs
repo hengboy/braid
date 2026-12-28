@@ -428,7 +428,7 @@ async fn controller_token_without_turn_scope_does_not_list_or_call_notify() {
         "turn-less controller token must not list background_task_notify: {names:?}"
     );
     assert!(
-        names.contains(&"agent_team_list_roles".to_owned()),
+        names.contains(&"agent_team_list_agents".to_owned()),
         "turn-less controller token keeps the agent_team tools"
     );
     let result = call_tool(&rig, &token, "background_task_notify", json!({})).await;

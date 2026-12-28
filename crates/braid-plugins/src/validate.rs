@@ -103,7 +103,7 @@ pub fn is_privileged_capability(capability: PluginCapability) -> bool {
     matches!(
         capability,
         PluginCapability::AgentSpawn
-            | PluginCapability::RoleOrchestrate
+            | PluginCapability::AgentOrchestrate
             | PluginCapability::WorktreeManage
             | PluginCapability::ThreadWakeup
             | PluginCapability::ApprovalRequest
@@ -857,14 +857,14 @@ fn validate_strict(
                 .push("MCP server name and transport must not be empty".to_string());
         }
     }
-    for role in &strict.contributes.roles {
-        if role.role_id.trim().is_empty() || role.display_name.trim().is_empty() {
-            contribution_failures.push("role id and display name must not be empty".to_string());
+    for agent in &strict.contributes.agents {
+        if agent.agent_id.trim().is_empty() || agent.display_name.trim().is_empty() {
+            contribution_failures.push("agent id and display name must not be empty".to_string());
         }
-        if role.max_child_depth > 8 {
+        if agent.max_child_depth > 8 {
             contribution_failures.push(format!(
-                "role `{}` maxChildDepth {} exceeds the host limit of 8",
-                role.role_id, role.max_child_depth
+                "agent `{}` maxChildDepth {} exceeds the host limit of 8",
+                agent.agent_id, agent.max_child_depth
             ));
         }
     }
@@ -910,7 +910,7 @@ fn validate_strict(
         code: "contributions".into(),
         passed: contribution_failures.is_empty(),
         message: if contribution_failures.is_empty() {
-            "commands, MCP servers, roles, composer mentions and skills are well-formed".into()
+            "commands, MCP servers, agents, composer mentions and skills are well-formed".into()
         } else {
             contribution_failures.join("; ")
         },

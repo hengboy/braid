@@ -125,13 +125,26 @@ export const zhProjectsTools: Record<string, string> = {
   "{turns} turns missing cost": "{turns} 个回合缺少费用",
   "Loading usage…": "正在加载用量…",
   "{missing} of {total} providers missing cost":
-    "{total} 个服务商中有 {missing} 个缺少费用",
+    "{total} 个 Provider 中有 {missing} 个缺少费用",
   "No cost was reported for this period": "此时间段未报告费用",
   "Total tokens": "总 Token",
   tokens: "Token",
   "{count} tokens": "{count} 个 Token",
   "in {input} · out {output}": "输入 {input} · 输出 {output}",
-  "All {count} providers reported a cost": "全部 {count} 个服务商均已报告费用",
+  "All {count} providers reported a cost":
+    "全部 {count} 个 Provider 均已报告费用",
+  "All turns reported a cost": "全部回合均已报告费用",
+  "All chains": "全部链路",
+  "Main Session only": "仅主会话",
+  "Agent Team only": "仅 Agent Team",
+  "Usage source": "用量来源",
+  "By Agent": "按 Agent",
+  "Totals and per-agent cost reflect the selected source. Trend and provider, model and project breakdown are shown under All chains.":
+    "总计与按 Agent 费用仅反映所选来源。趋势及 Provider、模型、项目分布请在全部链路中查看。",
+  "No usage from {source} in the last {days} days.":
+    "最近 {days} 天没有来自{source}的用量。",
+  "Switch back to All chains to see the host total.":
+    "切换回全部链路以查看主机总计。",
   reported: "已报告",
   Partial: "部分",
   " · {detail}": " · {detail}",
@@ -157,7 +170,7 @@ export const zhProjectsTools: Record<string, string> = {
   "Bars rank tokens · % is share of tokens":
     "柱形按 Token 排序 · % 为 Token 占比",
   Distribution: "分布",
-  Providers: "服务商",
+  Providers: "Provider",
   Models: "模型",
   "Usage covers the trailing {days} days across every project on this host. Per-group costs are shown only when every included turn reports one; the cost total sums the turns that reported one.":
     "用量涵盖此主机上所有项目最近 {days} 天。仅当包含的每个回合都报告费用时才显示各分组费用；费用总计汇总已报告费用的回合。",
@@ -183,7 +196,7 @@ export const zhProjectsTools: Record<string, string> = {
   "Analysis runner mode": "分析任务运行模式",
   "Follow new draft defaults": "跟随新草稿默认值",
   Custom: "自定义",
-  "Analysis provider": "分析服务商",
+  "Analysis provider": "分析 Provider",
   "Analysis model": "分析模型",
   "Analysis reasoning effort": "分析推理强度",
   Effective: "生效配置",

@@ -6,7 +6,7 @@
     {
       "id": "braid.agent-team",
       "name": "Agent Team",
-      "description": "Multi-agent Agent Team workflows with automatic lead feedback and orchestrator roles.",
+      "description": "Multi-agent Agent Team workflows with automatic lead feedback and orchestrator agents.",
       "categories": ["agent-team", "agents"],
       "official": true,
       "source": {
@@ -16,15 +16,15 @@
       "releases": [
         {
           "version": "1.1.0",
-          "contentHash": "ac1859ab2939e86b1d2198a3e555d4046cf8305907d0e25dab0be56c104d39ad",
+          "contentHash": "b710d5d625945b9ee23466bacc4940441ba1ba368a91d6885570b34463e4922c",
           "execution": "sidecar",
           "minimumBraid": "0.1.0",
-          "changelog": "Add Agent Team settings panel, provider catalog access and declarative roles command.",
+          "changelog": "Add Team Agents, Playbooks, heterogeneous routing, three-tab settings and declarative settings command.",
           "capabilities": [
             "thread:read",
             "thread:wakeup",
             "agent:spawn",
-            "role:orchestrate",
+            "agent:orchestrate",
             "worktree:manage",
             "approval:request",
             "workspace:read",
@@ -39,12 +39,12 @@
           "version": "1.0.0",
           "execution": "sidecar",
           "minimumBraid": "0.1.0",
-          "changelog": "Add orchestrator roles, automatic lead feedback and runtime policy settings.",
+          "changelog": "Add orchestration, automatic main-session feedback and runtime policy settings.",
           "capabilities": [
             "thread:read",
             "thread:wakeup",
             "agent:spawn",
-            "role:orchestrate",
+            "agent:orchestrate",
             "worktree:manage",
             "approval:request",
             "workspace:read",
@@ -59,12 +59,12 @@
           "version": "0.9.0",
           "execution": "sidecar",
           "minimumBraid": "0.1.0",
-          "changelog": "Initial Agent Team sidecar with role mentions and host bridge.",
+          "changelog": "Initial Agent Team sidecar with Team Agent mentions and host bridge.",
           "capabilities": [
             "thread:read",
             "thread:wakeup",
             "agent:spawn",
-            "role:orchestrate",
+            "agent:orchestrate",
             "worktree:manage",
             "approval:request",
             "workspace:read",

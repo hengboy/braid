@@ -134,8 +134,8 @@ export async function rawRpc(page, method, params) {
               method: "session.hello",
               params: {
                 client_name: "e2e",
-                protocol_version: 4,
-                min_compatible_protocol: 4,
+                protocol_version: 5,
+                min_compatible_protocol: 5,
               },
             }),
           );
@@ -651,7 +651,7 @@ export async function closeReview(page) {
 export async function openSettings(page) {
   const dialog = page.getByRole("dialog", { name: "Settings" });
   if (!(await dialog.isVisible().catch(() => false))) {
-    await page.getByRole("button", { name: "Settings" }).click();
+    await page.getByRole("button", { name: "Settings", exact: true }).click();
   }
   await dialog.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
   return dialog;

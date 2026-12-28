@@ -51,7 +51,7 @@ export type PluginContentSection = "commands" | "skills" | "mcp" | "extensions";
 export type PluginDetailAnchor = PluginDetailSection | PluginContentSection;
 
 /** Groups rendered by the Installed "By content" inventory. */
-export type PluginContentGroupId = "skills" | "commands" | "roles" | "mcp";
+export type PluginContentGroupId = "skills" | "commands" | "agents" | "mcp";
 
 export const ORIGIN_LABEL_KEYS: Record<PluginOrigin, string> = {
   official: "Official",
@@ -87,7 +87,7 @@ export const CATEGORY_GROUP_DESCRIPTION_KEYS: Record<
   string
 > = {
   "agent-team":
-    "Multi-agent Agent Team, role orchestration and thread-level automation.",
+    "Multi-agent Agent Team, agent orchestration and thread-level automation.",
   productivity: "Faster input, reusable instructions and prompt workflows.",
   workspace: "Bring documents, notes and workspace context into sessions.",
   development: "Connect code hosting, issue tracking and browser verification.",
@@ -115,7 +115,7 @@ export const CONTENT_GROUPS: readonly {
 }[] = [
   { id: "skills", labelKey: "Skills & rules", anchor: "skills" },
   { id: "commands", labelKey: "Commands & prompts", anchor: "commands" },
-  { id: "roles", labelKey: "Custom roles", anchor: "extensions" },
+  { id: "agents", labelKey: "Custom Agents", anchor: "extensions" },
   { id: "mcp", labelKey: "MCP servers", anchor: "mcp" },
 ];
 
@@ -182,7 +182,7 @@ const CAPABILITY_DESCRIPTIONS: Record<PluginCapability, string> = {
   "thread:read": "Read thread metadata and messages",
   "thread:wakeup": "Wake or continue the lead thread",
   "agent:spawn": "Spawn child agents in threads",
-  "role:orchestrate": "Orchestrate delegated roles",
+  "agent:orchestrate": "Orchestrate delegated agents",
   "worktree:manage": "Create and manage git worktrees",
   "approval:request": "Request approvals for guarded actions",
   "workspace:read": "Read workspace files",
@@ -503,13 +503,13 @@ export function pluginUpdateEligibility(
   };
 }
 
-/** Number of panels, settings pages and roles a plugin contributes. */
+/** Number of panels, settings pages and Team Agents a plugin contributes. */
 export function pluginExtensionCount(plugin: PluginSummary): number {
   const contributions = plugin.contributes;
   const settingsPages = getPluginSettingsCategoryEntries(plugin).length;
   return (
     (contributions?.panels?.length ?? 0) +
-    (contributions?.roles?.length ?? 0) +
+    (contributions?.agents?.length ?? 0) +
     settingsPages
   );
 }
@@ -596,8 +596,8 @@ function pluginSearchText(
     for (const mention of contributions?.composer_mentions ?? []) {
       parts.push(mention);
     }
-    for (const role of contributions?.roles ?? []) {
-      parts.push(role.role_id, role.display_name);
+    for (const agent of contributions?.agents ?? []) {
+      parts.push(agent.agent_id, agent.display_name);
     }
     for (const server of contributions?.mcp_servers ?? []) {
       parts.push(
@@ -651,7 +651,7 @@ export function pluginContentGroups(
   const groups: Record<PluginContentGroupId, PluginContentItem[]> = {
     skills: [],
     commands: [],
-    roles: [],
+    agents: [],
     mcp: [],
   };
   for (const owner of active) {
@@ -712,20 +712,20 @@ export function pluginContentGroups(
         searchText,
       });
     }
-    for (const role of contributions?.roles ?? []) {
-      const name = role.display_name || role.role_id;
-      const description = role.system_prompt ?? "";
+    for (const agent of contributions?.agents ?? []) {
+      const name = agent.display_name || agent.agent_id;
+      const description = agent.system_prompt ?? "";
       const searchText =
-        `${name} ${role.role_id} ${description} ${owner.name}`.toLowerCase();
+        `${name} ${agent.agent_id} ${description} ${owner.name}`.toLowerCase();
       if (!itemMatches(owner, needle, searchText)) {
         continue;
       }
-      groups.roles.push({
-        id: `${owner.qualified_key}:role:${role.role_id}`,
+      groups.agents.push({
+        id: `${owner.qualified_key}:agent:${agent.agent_id}`,
         kind: "role",
         name,
         description,
-        detail: role.role_id,
+        detail: agent.agent_id,
         owner,
         anchor: "extensions",
         searchText,

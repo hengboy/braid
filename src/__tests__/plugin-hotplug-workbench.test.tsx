@@ -1,19 +1,25 @@
 import type {
-  AgentTeamRoleProfile,
-  AgentTeamRunSummary,
+  AgentTeamAgentProfile,
+  AgentTeamPlaybookDefinition,
+  AgentTeamWorkerSummary,
+  AgentTeamWorkerTurn,
   PluginListResponse,
   PluginPanelActionRequest,
   PluginPanelActionResponse,
   PluginPanelRenderRequest,
   PluginSummary,
   PluginUiTreeNode,
+  ThreadArtifact,
+  UsageSummary,
 } from "@braid/protocol-ts";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { HostSettingsDialog } from "../features/hosts/HostSettingsDialog";
-import { AgentTeamRunPanel } from "../features/thread/AgentTeamRunPanel";
-import { AgentTeamRunRow } from "../features/thread/AgentTeamRunRow";
+import { AgentTeamWorkerPanel } from "../features/thread/AgentTeamWorkerPanel";
+import { AgentTeamWorkerRow } from "../features/thread/AgentTeamWorkerRow";
+import { UsagePanel } from "../features/tools/UsagePanel";
 import { I18nProvider } from "../lib/i18n";
 import { makeHostDescriptor } from "./host-fixtures";
 import {
@@ -40,7 +46,7 @@ function contributions(
     composer_mentions: [],
     commands: [],
     mcp_servers: [],
-    roles: [],
+    agents: [],
     skills: [],
     ...overrides,
   };
@@ -53,7 +59,7 @@ function pluginSummary(overrides: Partial<PluginSummary> = {}): PluginSummary {
     publisher: "braid",
     name: "Agent Team",
     description: "Multi-agent Agent Team sessions.",
-    version: "1.0.0",
+    version: "1.1.0",
     latest_version: null,
     previous_version: null,
     execution: "sidecar",
@@ -65,7 +71,14 @@ function pluginSummary(overrides: Partial<PluginSummary> = {}): PluginSummary {
     content_hash: "agent-team-hash",
     consent_fingerprint: "agent-team-fingerprint",
     access_growth: false,
-    capabilities: ["thread:read", "agent:spawn"],
+    capabilities: [
+      "thread:read",
+      "thread:wakeup",
+      "agent:spawn",
+      "agent:orchestrate",
+      "worktree:manage",
+      "settings:own",
+    ],
     contributes: contributions({
       panels: [
         {
@@ -95,7 +108,8 @@ function pluginSummary(overrides: Partial<PluginSummary> = {}): PluginSummary {
         {
           id: "agent-team",
           title: "Agent Team",
-          description: "Manage all Agents, models and collaboration policies.",
+          description:
+            "Manage Team Agents, model overrides and collaboration policies.",
           icon: "users",
           order: 10,
           parent_id: null,
@@ -106,11 +120,19 @@ function pluginSummary(overrides: Partial<PluginSummary> = {}): PluginSummary {
           keywords: [],
         },
       ],
+      composer_mentions: [
+        "@scout",
+        "@implementer",
+        "@reviewer",
+        "@orchestrator",
+        "@feature-flow",
+      ],
       commands: [
         {
-          id: "agent-team.open_roles",
+          id: "agent-team.open_settings",
           title: "Agent Team settings...",
-          description: "Manage all Agents, models and collaboration policies.",
+          description:
+            "Manage Team Agents, model overrides and collaboration policies.",
           icon: "users",
           surfaces: ["palette", "thread_actions", "session_context"],
           action: {
@@ -119,12 +141,18 @@ function pluginSummary(overrides: Partial<PluginSummary> = {}): PluginSummary {
           },
         },
       ],
-      roles: [
+      agents: [
         {
-          role_id: "orchestrator",
+          agent_id: "orchestrator",
           display_name: "Orchestrator",
           can_delegate: true,
           max_child_depth: 1,
+        },
+        {
+          agent_id: "scout",
+          display_name: "Scout",
+          can_delegate: false,
+          max_child_depth: 0,
         },
       ],
     }),
@@ -174,11 +202,11 @@ function workspaceNotesPlugin(
   });
 }
 
-function roleProfile(
-  overrides: Partial<AgentTeamRoleProfile> = {},
-): AgentTeamRoleProfile {
+function agentProfile(
+  overrides: Partial<AgentTeamAgentProfile> = {},
+): AgentTeamAgentProfile {
   return {
-    role_id: "scout",
+    agent_id: "scout",
     display_name: "Scout",
     builtin: true,
     provider: "claude",
@@ -194,28 +222,28 @@ function roleProfile(
   };
 }
 
-function orchestrationRoles(): AgentTeamRoleProfile[] {
+function orchestrationAgents(): AgentTeamAgentProfile[] {
   return [
-    roleProfile({
-      role_id: "scout",
+    agentProfile({
+      agent_id: "scout",
       display_name: "Scout",
       system_prompt: "Scout.",
     }),
-    roleProfile({
-      role_id: "orchestrator",
+    agentProfile({
+      agent_id: "orchestrator",
       display_name: "Orchestrator",
-      system_prompt: "Coordinate delegated child roles.",
+      system_prompt: "Coordinate delegated child agents.",
       can_delegate: true,
       max_child_depth: 1,
     }),
-    roleProfile({
-      role_id: "implementer",
+    agentProfile({
+      agent_id: "implementer",
       display_name: "Implementer",
-      permission_policy: "auto_write",
+      permission_policy: "isolated_write",
       system_prompt: "Implement.",
     }),
-    roleProfile({
-      role_id: "reviewer",
+    agentProfile({
+      agent_id: "reviewer",
       display_name: "Reviewer",
       prefer_heterogeneous: true,
       system_prompt: "Review.",
@@ -223,52 +251,334 @@ function orchestrationRoles(): AgentTeamRoleProfile[] {
   ];
 }
 
-function agentTeamRun(
-  overrides: Partial<AgentTeamRunSummary> = {},
-): AgentTeamRunSummary {
+function playbookFixtures(): AgentTeamPlaybookDefinition[] {
+  return [
+    {
+      playbook_id: "feature-flow",
+      display_name: "Feature Flow",
+      description: "Scout, confirm plan, implement and review.",
+      builtin: true,
+      stages: [
+        {
+          stage_id: "scout",
+          title: "Scout",
+          gate: "automatic",
+          agent_id: "scout",
+          expected_verdict: null,
+        },
+        {
+          stage_id: "plan",
+          title: "Confirm Plan",
+          gate: "human_confirm",
+          agent_id: null,
+          expected_verdict: null,
+        },
+        {
+          stage_id: "implement",
+          title: "Implement",
+          gate: "automatic",
+          agent_id: "implementer",
+          expected_verdict: null,
+        },
+      ],
+    },
+    {
+      playbook_id: "review-gate",
+      display_name: "Review Gate",
+      description: "Independent reviewer pass.",
+      builtin: true,
+      stages: [],
+    },
+  ];
+}
+
+function worker(
+  overrides: Partial<AgentTeamWorkerSummary> = {},
+): AgentTeamWorkerSummary {
   return {
-    run_id: "run-1",
+    worker_id: "worker-1",
+    short_id: "impl-2",
     parent_thread_id: "thread-1",
     parent_turn_id: null,
     trigger_source: "user_mention",
-    role_id: "reviewer",
-    title: "Review auth flow",
+    agent_id: "implementer",
+    title: "Implement cursor export",
     provider: "claude",
-    provider_session_id: null,
+    provider_session_id: "session-1",
     model: "claude-model-1",
     reasoning_effort: "high",
     permission_policy: "isolated_write",
     isolation_mode: "isolated_worktree",
-    workspace_id: "ws-child",
-    worktree_branch: "braid/agent-team-run-1",
+    workspace_id: "ws-1",
+    worktree_branch: "braid/agent-team-impl",
     worktree_merge_state: "pending",
     merge_conflict: null,
     task_packet: {
-      goal: "Review the auth flow",
-      read_scope: ["src/auth"],
-      write_scope: [],
+      goal: "Implement cursor export",
+      read_scope: ["src/export"],
+      write_scope: ["src/export/**"],
       anchor_refs: [],
-      verify_commands: [],
-      expected_verdict: "approved",
+      verify_commands: ["pnpm test"],
+      expected_verdict: "done",
+      upstream_worker_ids: [],
+      parent_context_mode: "none",
+      handoff_digest: null,
+      artifact_refs: [],
+      attachment_ids: [],
+      workspace_from_worker_id: null,
     },
     status: "completed",
-    verdict: "approved",
-    result_summary: "Found no blocking issues.",
+    verdict: "done",
+    result_summary: "Implemented cursor export.",
     error_code: null,
     error_message: null,
     usage: null,
+    total_usage: {
+      input_tokens: 1000,
+      output_tokens: 500,
+      total_tokens: 1500,
+      cost_usd: 0.02,
+    },
     changed_files: [],
+    verification_results: [],
+    routing_note: null,
     review_round: 0,
-    summarized_to_lead: false,
+    summarized_to_lead: true,
+    consumed_by_wait: false,
     item_count: 0,
+    turn_count: 1,
     last_sequence: 0,
-    created_at: 1_700_000_100_000,
-    started_at: 1_700_000_110_000,
-    finished_at: 1_700_000_200_000,
-    parent_run_id: null,
-    depth: 0,
+    created_at: 1000,
+    started_at: 1000,
+    finished_at: 2000,
+    parent_worker_id: null,
+    depth: 1,
     auto_feedback: false,
+    playbook_run_id: null,
     ...overrides,
+  };
+}
+
+function scoutWorker(): AgentTeamWorkerSummary {
+  return worker({
+    worker_id: "worker-scout",
+    short_id: "scout-1",
+    agent_id: "scout",
+    title: "Research export bottleneck",
+    permission_policy: "read_only",
+    isolation_mode: "shared_read",
+    workspace_id: "ws-1",
+    worktree_branch: null,
+    worktree_merge_state: "none",
+    changed_files: [
+      {
+        path: "docs/scout-report-w1.md",
+        additions: 64,
+        deletions: 0,
+        is_new: true,
+      },
+    ],
+    result_summary: "Found the export bottleneck.",
+  });
+}
+
+function workerTurn(
+  overrides: Partial<AgentTeamWorkerTurn> = {},
+): AgentTeamWorkerTurn {
+  return {
+    turn_id: "wt-1",
+    worker_id: "worker-scout",
+    ordinal: 1,
+    status: "completed",
+    user_message: {
+      text: "Research export bottleneck",
+      attachments: [],
+    },
+    items: [
+      {
+        item_id: "item-r1",
+        ordinal: 1,
+        kind: "reasoning",
+        segment_id: "r1",
+        text: "Read the export loop first.",
+        created_at: 1100,
+      },
+      {
+        item_id: "item-t1",
+        ordinal: 2,
+        kind: "tool_call",
+        tool_call_id: "tool-write-1",
+        text: "write",
+        created_at: 1200,
+      },
+      {
+        item_id: "item-a1",
+        ordinal: 3,
+        kind: "assistant_text",
+        segment_id: "a1",
+        text: "Wrote the scout report.",
+        created_at: 1300,
+      },
+    ],
+    tool_calls: [
+      {
+        tool_call_id: "tool-write-1",
+        name: "write",
+        status: "completed",
+        output_preview: null,
+        blob_sha256: null,
+        category: "file_change",
+        title: "Write scout report",
+        started_at: 1200,
+        finished_at: 1250,
+        metadata: {
+          files: [
+            {
+              path: "docs/scout-report-w1.md",
+              additions: 64,
+              deletions: 0,
+              is_new: true,
+            },
+          ],
+          todos: [],
+        },
+      },
+    ],
+    usage: {
+      input_tokens: 1000,
+      output_tokens: 500,
+      total_tokens: 1500,
+      cost_usd: 0.02,
+    },
+    assistant_message: "Wrote the scout report.",
+    reasoning_summary: "Read the export loop first.",
+    error_code: null,
+    error_message: null,
+    auth_required: false,
+    created_at: 1000,
+    started_at: 1000,
+    finished_at: 2000,
+    first_token_at: 1100,
+    ...overrides,
+  };
+}
+
+function planArtifact(overrides: Partial<ThreadArtifact> = {}): ThreadArtifact {
+  return {
+    artifact_id: "artifact-plan",
+    thread_id: "thread-1",
+    path: ".ai-workflow/plans/feature/plan.md",
+    title: "Feature plan",
+    kind: "plan",
+    source: "main_session",
+    source_worker_id: null,
+    pinned: true,
+    created_at: 100,
+    updated_at: 100,
+    ...overrides,
+  };
+}
+
+function usageSummary(withHistory: boolean): UsageSummary {
+  const base: UsageSummary = {
+    days: 30,
+    totals: {
+      input_tokens: 450,
+      output_tokens: 150,
+      total_tokens: 600,
+      cost_usd: 0.3,
+    },
+    cost: { reported_usd: 0.3, reported_turns: 1, missing_turns: 0 },
+    sources: [
+      {
+        source: "main_session",
+        usage: {
+          input_tokens: 450,
+          output_tokens: 150,
+          total_tokens: 600,
+          cost_usd: 0.3,
+        },
+        cost: { reported_usd: 0.3, reported_turns: 1, missing_turns: 0 },
+      },
+    ],
+    by_agent: [
+      {
+        key: "main_session",
+        usage: {
+          input_tokens: 450,
+          output_tokens: 150,
+          total_tokens: 600,
+          cost_usd: 0.3,
+        },
+        cost: { reported_usd: 0.3, reported_turns: 1, missing_turns: 0 },
+      },
+    ],
+    providers: [
+      {
+        key: "claude",
+        usage: {
+          input_tokens: 450,
+          output_tokens: 150,
+          total_tokens: 600,
+          cost_usd: 0.3,
+        },
+        cost: { reported_usd: 0.3, reported_turns: 1, missing_turns: 0 },
+      },
+    ],
+    models: [
+      {
+        key: "claude-model-1",
+        usage: {
+          input_tokens: 450,
+          output_tokens: 150,
+          total_tokens: 600,
+          cost_usd: 0.3,
+        },
+        cost: { reported_usd: 0.3, reported_turns: 1, missing_turns: 0 },
+      },
+    ],
+    projects: [],
+    daily: [],
+    weekly: [],
+  };
+  if (!withHistory) {
+    return base;
+  }
+  return {
+    ...base,
+    totals: {
+      input_tokens: 700,
+      output_tokens: 300,
+      total_tokens: 1000,
+      cost_usd: null,
+    },
+    cost: { reported_usd: 1.2, reported_turns: 2, missing_turns: 1 },
+    sources: [
+      ...base.sources,
+      {
+        source: "agent_team",
+        usage: {
+          input_tokens: 250,
+          output_tokens: 150,
+          total_tokens: 400,
+          cost_usd: 0.9,
+        },
+        cost: { reported_usd: 0.9, reported_turns: 1, missing_turns: 0 },
+      },
+    ],
+    by_agent: [
+      ...base.by_agent,
+      {
+        key: "implementer",
+        usage: {
+          input_tokens: 250,
+          output_tokens: 150,
+          total_tokens: 400,
+          cost_usd: 0.9,
+        },
+        cost: { reported_usd: 0.9, reported_turns: 1, missing_turns: 0 },
+      },
+    ],
   };
 }
 
@@ -380,6 +690,9 @@ function installPluginHarness(initialPlugins?: PluginSummary[]) {
       values: request.values,
     }),
   );
+  const listAgentTeamAgents = vi.fn(async () => orchestrationAgents());
+  const listAgentTeamPlaybooks = vi.fn(async () => playbookFixtures());
+  const getUsage = vi.fn(async () => usageSummary(false));
   Object.assign(client.http, {
     listPlugins,
     disablePlugin,
@@ -393,12 +706,21 @@ function installPluginHarness(initialPlugins?: PluginSummary[]) {
     updatePlugin: vi.fn(),
     rollbackPlugin: vi.fn(),
     uninstallPlugin: vi.fn(),
-    listAgentTeamRoles: vi.fn(async () => orchestrationRoles()),
+    listAgentTeamAgents,
+    listAgentTeamPlaybooks,
+    getUsage,
   });
-  const roles = orchestrationRoles();
-  Object.assign(client as unknown as Record<string, unknown>, {
-    agentTeamRoleList: vi.fn(async () => ({ roles })),
-  });
+  const agentTeamWorkerTurns = vi.fn(
+    async (params: { thread_id: string; worker_id: string }) => {
+      const host = client.store.getState().hosts[HOST_ID];
+      return {
+        worker_id: params.worker_id,
+        turns: host?.workerTurns?.[params.worker_id] ?? [],
+        hot: host?.workerHotSnapshots?.[params.worker_id] ?? null,
+      };
+    },
+  );
+  Object.assign(client, { agentTeamWorkerTurns });
   return {
     client,
     listPlugins,
@@ -407,7 +729,57 @@ function installPluginHarness(initialPlugins?: PluginSummary[]) {
     renderPluginPanel,
     getPluginSettings,
     updatePluginSettings,
+    listAgentTeamAgents,
+    listAgentTeamPlaybooks,
+    getUsage,
+    agentTeamWorkerTurns,
   };
+}
+
+async function toggleAgentTeam(
+  user: ReturnType<typeof userEvent.setup>,
+  sidebar: HTMLElement,
+  enabled: boolean,
+): Promise<void> {
+  await user.click(within(sidebar).getByRole("button", { name: "Plugins" }));
+  const marketplace = await screen.findByRole("region", {
+    name: "Plugin marketplace",
+  });
+  await user.click(within(marketplace).getByRole("tab", { name: "Installed" }));
+  const toggle = await within(marketplace).findByRole("switch", {
+    name: "Toggle Agent Team",
+  });
+  expect(toggle).toHaveAttribute("aria-checked", String(enabled));
+  await user.click(toggle);
+  await waitFor(() =>
+    expect(toggle).toHaveAttribute("aria-checked", String(!enabled)),
+  );
+  await user.click(
+    within(marketplace).getByRole("button", { name: "Back to workspace" }),
+  );
+  await waitFor(() =>
+    expect(
+      screen.queryByRole("region", { name: "Plugin marketplace" }),
+    ).toBeNull(),
+  );
+}
+
+async function openUsage(
+  user: ReturnType<typeof userEvent.setup>,
+  sidebar: HTMLElement,
+): Promise<HTMLElement> {
+  await user.click(within(sidebar).getByRole("button", { name: "Usage" }));
+  const usage = await screen.findByRole("region", { name: "Usage" });
+  await within(usage).findByText("Total tokens");
+  return usage;
+}
+
+async function closeUsage(
+  user: ReturnType<typeof userEvent.setup>,
+  usage: HTMLElement,
+): Promise<void> {
+  await user.click(within(usage).getByRole("button", { name: "Back" }));
+  await screen.findByRole("region", { name: "Thread workspace" });
 }
 
 beforeEach(() => {
@@ -423,11 +795,21 @@ describe("plugin hot-plug workbench wiring", () => {
     client.http.listProjects.mockResolvedValue([project()]);
     client.http.listThreads.mockResolvedValue([harnessThread()]);
     client.http.listWorkspaces.mockResolvedValue([workspaceFixture()]);
-    seedThread(client);
-    client.store.applyEvent(HOST_ID, {
-      seq: 40,
-      stream_id: HOST_ID,
-      event: { type: "agent_team_run_updated", run: agentTeamRun() },
+    harness.getUsage.mockResolvedValue(usageSummary(true));
+    const scout = scoutWorker();
+    const implementer = worker();
+    seedThread(
+      client,
+      { title: "Auth refactor" },
+      {
+        agentTeamWorkers: [scout, implementer],
+        threadArtifacts: [planArtifact()],
+      },
+    );
+    client.store.applyAgentTeamWorkerTurns(HOST_ID, {
+      worker_id: scout.worker_id,
+      turns: [workerTurn()],
+      hot: null,
     });
 
     renderApp(client);
@@ -452,11 +834,6 @@ describe("plugin hot-plug workbench wiring", () => {
     ).toBeTruthy();
 
     await openThread("Auth refactor");
-    await waitFor(() =>
-      expect(
-        sidebar.querySelector("[data-agent-team-agent-lines]"),
-      ).not.toBeNull(),
-    );
     const contextPanel = screen.getByTestId("session-context-panel");
     await user.hover(
       within(contextPanel).getByTestId("session-context-plugins"),
@@ -464,22 +841,8 @@ describe("plugin hot-plug workbench wiring", () => {
     expect(
       within(
         await screen.findByTestId("session-context-plugins-popover"),
-      ).getByRole("button", {
-        name: "Agent Team settings...",
-      }),
+      ).getByRole("button", { name: "Agent Team settings..." }),
     ).toBeInTheDocument();
-
-    const agentTeamContextButton = document.querySelector(
-      '[data-session-context-agent-team-run="run-1"]',
-    ) as HTMLElement | null;
-    expect(agentTeamContextButton).not.toBeNull();
-    await user.click(agentTeamContextButton as HTMLElement);
-    const workbench = await screen.findByRole("region", {
-      name: "Workbench panel",
-    });
-    expect(
-      workbench.querySelector('[data-workbench-tab-kind="agent_team"]'),
-    ).not.toBeNull();
 
     const workspace = await screen.findByRole("region", {
       name: "Thread workspace",
@@ -492,67 +855,98 @@ describe("plugin hot-plug workbench wiring", () => {
     ).toBeInTheDocument();
     await user.keyboard("{Escape}");
 
-    await user.click(pluginsButton);
-    const marketplace = await screen.findByRole("region", {
-      name: "Plugin marketplace",
+    // Enabled: Composer shows Team Agents, Playbooks and Agent Workers.
+    const composer = await screen.findByLabelText("Message");
+    await user.click(composer);
+    await user.keyboard("@");
+    const mentionList = await screen.findByRole("listbox", {
+      name: "Skills and commands",
     });
-    expect(pluginsButton).toHaveAttribute("aria-pressed", "true");
+    await within(mentionList).findByRole("group", { name: "Team Agents" });
     expect(
-      screen.queryByRole("region", { name: "Workbench panel" }),
-    ).toBeNull();
-    await user.click(
-      within(marketplace).getByRole("tab", { name: "Installed" }),
-    );
+      within(mentionList).getByRole("group", { name: "Team Agents" }),
+    ).toBeVisible();
+    expect(
+      within(mentionList).getByRole("group", { name: "Playbooks" }),
+    ).toBeVisible();
+    expect(
+      within(mentionList).getByRole("group", { name: "Agent Workers" }),
+    ).toBeVisible();
+    expect(
+      within(mentionList).getByRole("option", { name: /^@scout —/ }),
+    ).toBeInTheDocument();
+    expect(
+      within(mentionList).getByRole("option", { name: /^@implementer —/ }),
+    ).toBeInTheDocument();
+    expect(
+      within(mentionList).getByRole("option", { name: /^@feature-flow/ }),
+    ).toBeInTheDocument();
+    expect(
+      within(mentionList).getByRole("option", { name: /^@worker:impl-2/ }),
+    ).toBeInTheDocument();
+    expect(within(mentionList).queryByText(/@role:/)).toBeNull();
+    await user.keyboard("{Escape}");
+    await user.clear(composer);
 
-    const toggle = await within(marketplace).findByRole("switch", {
-      name: "Toggle Agent Team",
-    });
-    expect(toggle).toHaveAttribute("aria-checked", "true");
-    await user.click(toggle);
+    // Enabled: Task Packet drawer opens with pinned handoff artifacts.
+    await user.click(composer);
+    await user.keyboard("@implementer ship cursor export");
+    const capsule = await screen.findByTestId("task-packet-capsule");
+    expect(capsule).toHaveTextContent("Dispatch to @implementer");
+    await user.click(capsule);
+    const drawer = await screen.findByRole("dialog", { name: "Task Packet" });
+    expect(
+      within(drawer).getByRole("checkbox", { name: "Artifact: Feature plan" }),
+    ).toBeChecked();
+    expect(
+      within(drawer).getByRole("checkbox", {
+        name: "Main Session recent summary",
+      }),
+    ).toBeChecked();
+    await user.keyboard("{Escape}");
     await waitFor(() =>
-      expect(toggle).toHaveAttribute("aria-checked", "false"),
+      expect(screen.queryByTestId("task-packet-drawer")).toBeNull(),
     );
+    await user.clear(composer);
+
+    // Enabled: one-click relay from the worker row prefills the Composer.
+    const scoutRow = await screen.findByTestId(
+      "agent-team-worker-worker-scout",
+    );
+    const relay = within(scoutRow).getByRole("button", {
+      name: "Dispatch @implementer",
+    });
+    expect(relay).toBeEnabled();
+    await user.click(relay);
+    const relayedComposer = await screen.findByLabelText("Message");
+    await waitFor(() =>
+      expect(relayedComposer.textContent).toContain("Based on @worker:scout-1"),
+    );
+    expect(await screen.findByTestId("task-packet-capsule")).toHaveTextContent(
+      "Dispatch to @implementer",
+    );
+    await user.clear(relayedComposer);
+
+    // Enabled: historical Worker detail shows the structured conversation and
+    // an active Follow-up input.
+    await user.click(
+      within(scoutRow).getByTestId("agent-team-worker-open-worker-scout"),
+    );
+    const workerPanel = await screen.findByTestId("agent-team-worker-panel");
+    expect(workerPanel).toHaveTextContent("@scout");
+    expect(
+      await within(workerPanel).findByText("Wrote the scout report."),
+    ).toBeVisible();
+    expect(
+      within(workerPanel).getByLabelText("Follow up with Agent Worker"),
+    ).toBeEnabled();
+
+    // Hot-disable keeps the historical worker tab open read-only.
+    await toggleAgentTeam(user, sidebar, true);
     expect(harness.disablePlugin).toHaveBeenCalledWith("braid.agent-team");
     await waitFor(() =>
       expect(harness.listPlugins.mock.calls.length).toBeGreaterThan(1),
     );
-
-    await user.click(
-      within(marketplace).getByRole("button", { name: "Back to workspace" }),
-    );
-    await waitFor(() =>
-      expect(
-        screen.queryByRole("region", { name: "Plugin marketplace" }),
-      ).toBeNull(),
-    );
-    expect(pluginsButton).toHaveAttribute("aria-pressed", "false");
-    // The open agent-team tab closes immediately when the plugin turns off.
-    expect(
-      screen.queryByRole("region", { name: "Workbench panel" }),
-    ).toBeNull();
-
-    await waitFor(() =>
-      expect(sidebar.querySelector("[data-agent-team-agent-lines]")).toBeNull(),
-    );
-    expect(
-      document.querySelector('[data-session-context-agent-team-run="run-1"]'),
-    ).toBeNull();
-    expect(
-      screen.queryByRole("button", { name: "Agent Team settings..." }),
-    ).toBeNull();
-    expect(screen.queryByTestId("session-context-agent-team-slots")).toBeNull();
-
-    const composer = await screen.findByLabelText("Message");
-    await user.click(composer);
-    await user.keyboard("agent:claude hello");
-    expect(
-      screen.queryByRole("listbox", { name: "Skills and commands" }),
-    ).toBeNull();
-    await user.keyboard("{Enter}");
-    await waitFor(() =>
-      expect(dispatched(client, "message_submit").length).toBeGreaterThan(0),
-    );
-    expect(dispatched(client, "agent_team_run_spawn")).toHaveLength(0);
 
     const workspaceAfterDisable = await screen.findByRole("region", {
       name: "Thread workspace",
@@ -570,133 +964,146 @@ describe("plugin hot-plug workbench wiring", () => {
     ).toBeNull();
     await user.keyboard("{Escape}");
 
-    await user.click(within(sidebar).getByRole("button", { name: "Settings" }));
-    const settings = await screen.findByRole("dialog", { name: "Settings" });
-    const settingsNav = within(settings).getByRole("navigation", {
-      name: "Settings categories",
-    });
+    const readonlyWorkerPanel = screen.getByTestId("agent-team-worker-panel");
+    expect(readonlyWorkerPanel).toBeVisible();
+    expect(screen.getByTestId("worker-readonly-notice")).toHaveTextContent(
+      "read-only",
+    );
+    expect(screen.queryByLabelText("Follow up with Agent Worker")).toBeNull();
     expect(
-      within(settingsNav).queryByRole("button", { name: "Agent Team" }),
+      screen.queryByRole("button", { name: "Send summary to lead" }),
     ).toBeNull();
-    await user.click(
-      within(settingsNav).getByRole("button", { name: "Workspace Notes" }),
+    expect(
+      screen.getByTestId("session-context-agent-workers-readonly"),
+    ).toBeVisible();
+
+    const disabledScoutRow = screen.getByTestId(
+      "agent-team-worker-worker-scout",
     );
     expect(
-      await within(settings).findByLabelText("Note style"),
-    ).toBeInTheDocument();
-    expect(harness.getPluginSettings).toHaveBeenCalledWith(
-      "braid.workspace-notes",
-    );
-    await user.click(
-      within(settings).getByRole("button", { name: "Close settings" }),
-    );
-
-    await user.click(pluginsButton);
-    const marketplaceAgain = await screen.findByRole("region", {
-      name: "Plugin marketplace",
-    });
-    const notesCard = await within(marketplaceAgain).findByRole("article", {
-      name: "Workspace Notes",
-    });
-    await user.click(notesCard);
-    await user.click(
-      await within(marketplaceAgain).findByRole("button", {
-        name: "Open panel",
+      within(disabledScoutRow).getByRole("button", {
+        name: "Dispatch @implementer",
       }),
-    );
-    await waitFor(() =>
-      expect(
-        screen.queryByRole("region", { name: "Plugin marketplace" }),
-      ).toBeNull(),
-    );
-    const pluginWorkbench = await screen.findByRole("region", {
-      name: "Workbench panel",
-    });
+    ).toBeDisabled();
     expect(
-      pluginWorkbench.querySelector('[data-workbench-tab-kind="plugin_panel"]'),
-    ).not.toBeNull();
-    expect(
-      await within(pluginWorkbench).findByText("Rendered from plugin tree"),
-    ).toBeInTheDocument();
-    expect(harness.renderPluginPanel).toHaveBeenCalledWith(
-      "braid.workspace-notes",
-      "notes",
-      {
-        thread_id: "thread-1",
-        project_id: "proj-1",
-        surface: null,
-        scope: null,
-        locale: "en",
-        tab: null,
-      },
-    );
+      within(disabledScoutRow).getByRole("button", { name: "Pin" }),
+    ).toBeDisabled();
 
-    await user.click(pluginsButton);
-    const marketplaceFinal = await screen.findByRole("region", {
-      name: "Plugin marketplace",
+    // Disabled: Composer hides Agent Team groups, keeps generic Artifacts,
+    // hides the Task Packet drawer and stops intercepting @<agent>.
+    const disabledComposer = await screen.findByLabelText("Message");
+    await user.click(disabledComposer);
+    await user.keyboard("@");
+    const disabledList = await screen.findByRole("listbox", {
+      name: "Skills and commands",
     });
-    await user.click(
-      within(marketplaceFinal).getByRole("tab", { name: "Installed" }),
-    );
-    const toggleAgain = await within(marketplaceFinal).findByRole("switch", {
-      name: "Toggle Agent Team",
-    });
-    expect(toggleAgain).toHaveAttribute("aria-checked", "false");
-    await user.click(toggleAgain);
+    expect(
+      within(disabledList).queryByRole("group", { name: "Team Agents" }),
+    ).toBeNull();
+    expect(
+      within(disabledList).queryByRole("group", { name: "Playbooks" }),
+    ).toBeNull();
+    expect(
+      within(disabledList).queryByRole("group", { name: "Agent Workers" }),
+    ).toBeNull();
+    expect(
+      within(disabledList).getByRole("group", { name: "Artifacts & Files" }),
+    ).toBeVisible();
+    await user.keyboard("{Escape}");
+    await user.clear(disabledComposer);
+
+    await user.click(disabledComposer);
+    await user.keyboard("@implementer ship it");
+    await user.keyboard("{Escape}");
+    expect(screen.queryByTestId("composer-task-packet")).toBeNull();
+    const submitsBefore = dispatched(client, "message_submit").length;
+    await user.keyboard("{Enter}");
     await waitFor(() =>
-      expect(toggleAgain).toHaveAttribute("aria-checked", "true"),
+      expect(dispatched(client, "message_submit").length).toBeGreaterThan(
+        submitsBefore,
+      ),
     );
+    expect(dispatched(client, "agent_team_worker_spawn")).toHaveLength(0);
+    expect(dispatched(client, "message_submit").at(-1)).toMatchObject({
+      method: "message_submit",
+      message: { text: "@implementer ship it" },
+    });
+
+    // Disabled: generic Artifacts stay readable and Pin remains writable.
+    const disabledContext = screen.getByTestId("session-context-panel");
+    const artifactsSection = within(disabledContext).getByTestId(
+      "session-context-artifacts",
+    );
+    expect(artifactsSection).toBeVisible();
+    const artifactsToggle = within(artifactsSection).getByTestId(
+      "session-context-artifacts-toggle",
+    );
+    if (artifactsToggle.getAttribute("aria-expanded") !== "true") {
+      await user.click(artifactsToggle);
+    }
+    const planPin = artifactsSection.querySelector(
+      '[data-session-context-artifact-pin=".ai-workflow/plans/feature/plan.md"]',
+    ) as HTMLElement | null;
+    expect(planPin).not.toBeNull();
+    expect(planPin).toBeEnabled();
+    expect(planPin).toHaveTextContent("Pinned");
+    await user.click(planPin as HTMLElement);
+    await waitFor(() =>
+      expect(dispatched(client, "thread_artifact_set_pinned")).toHaveLength(1),
+    );
+    expect(dispatched(client, "thread_artifact_set_pinned")[0]).toMatchObject({
+      method: "thread_artifact_set_pinned",
+      thread_id: "thread-1",
+      artifact_id: "artifact-plan",
+      pinned: false,
+    });
+
+    // Disabled: UsagePanel keeps BY AGENT because historical worker data exists.
+    const disabledUsage = await openUsage(user, sidebar);
+    expect(
+      within(disabledUsage).getByRole("heading", { name: "By Agent" }),
+    ).toBeVisible();
+    expect(
+      within(disabledUsage).getByRole("list", { name: "By Agent" }),
+    ).toHaveTextContent("@implementer");
+    await closeUsage(user, disabledUsage);
+
+    // Hot-enable restores every Agent Team surface immediately.
+    await toggleAgentTeam(user, sidebar, false);
     expect(harness.enablePlugin).toHaveBeenCalledWith("braid.agent-team");
-    await user.click(
-      within(marketplaceFinal).getByRole("button", {
-        name: "Back to workspace",
-      }),
-    );
 
     await waitFor(() =>
-      expect(
-        sidebar.querySelector("[data-agent-team-agent-lines]"),
-      ).not.toBeNull(),
+      expect(screen.queryByTestId("worker-readonly-notice")).toBeNull(),
     );
-    const restoredContextPanel = screen.getByTestId("session-context-panel");
-    await user.hover(
-      within(restoredContextPanel).getByTestId("session-context-plugins"),
+    expect(screen.getByLabelText("Follow up with Agent Worker")).toBeEnabled();
+    const restoredScoutRow = await screen.findByTestId(
+      "agent-team-worker-worker-scout",
     );
     expect(
-      within(
-        await screen.findByTestId("session-context-plugins-popover"),
-      ).getByRole("button", {
-        name: "Agent Team settings...",
+      within(restoredScoutRow).getByRole("button", {
+        name: "Dispatch @implementer",
       }),
-    ).toBeInTheDocument();
+    ).toBeEnabled();
 
     const restoredComposer = await screen.findByLabelText("Message");
     await user.click(restoredComposer);
     await user.keyboard("@");
-    const mentionList = await screen.findByRole("listbox", {
+    const restoredList = await screen.findByRole("listbox", {
       name: "Skills and commands",
     });
-    const options = within(mentionList).getAllByRole("option");
-    expect(options[0]).toHaveTextContent("@role:orchestrator");
-    expect(options[0]).toHaveTextContent("Workflow orchestrator");
+    await within(restoredList).findByRole("group", { name: "Team Agents" });
     expect(
-      within(mentionList).getByRole("option", { name: /@role:scout/ }),
-    ).toBeInTheDocument();
+      within(restoredList).getByRole("group", { name: "Playbooks" }),
+    ).toBeVisible();
     expect(
-      within(mentionList).getByRole("option", { name: /@role:implementer/ }),
-    ).toBeInTheDocument();
-    expect(
-      within(mentionList).getByRole("option", { name: /@role:reviewer/ }),
-    ).toBeInTheDocument();
-    expect(
-      within(mentionList).queryByRole("option", { name: /@agent:/ }),
-    ).toBeNull();
-    expect(
-      within(mentionList)
-        .getByRole("option", { name: /@role:scout/ })
-        .querySelector('[data-agent-logo="claude"]'),
-    ).not.toBeNull();
+      within(restoredList).getByRole("group", { name: "Agent Workers" }),
+    ).toBeVisible();
     await user.keyboard("{Escape}");
+    await user.clear(restoredComposer);
+
+    await user.click(restoredComposer);
+    await user.keyboard("@implementer ship it");
+    expect(await screen.findByTestId("task-packet-capsule")).toBeVisible();
 
     const restoredWorkspace = await screen.findByRole("region", {
       name: "Thread workspace",
@@ -710,43 +1117,66 @@ describe("plugin hot-plug workbench wiring", () => {
       await screen.findByRole("menuitem", { name: "Agent Team settings..." }),
     ).toBeInTheDocument();
     await user.keyboard("{Escape}");
+  });
 
-    await user.click(within(sidebar).getByRole("button", { name: "Settings" }));
-    const restoredSettings = await screen.findByRole("dialog", {
-      name: "Settings",
-    });
-    const restoredNav = within(restoredSettings).getByRole("navigation", {
-      name: "Settings categories",
-    });
-    await user.click(
-      within(restoredNav).getByRole("button", { name: "Agent Team" }),
-    );
+  it("shows Usage BY AGENT only when the plugin is enabled or history exists", async () => {
+    const renderUsage = (
+      summary: UsageSummary,
+      agentTeamPluginEnabled: boolean,
+    ) => {
+      const queryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false, staleTime: 0 } },
+      });
+      return render(
+        <QueryClientProvider client={queryClient}>
+          <I18nProvider language="en">
+            <UsagePanel
+              hostId={HOST_ID}
+              projects={[]}
+              http={{ getUsage: vi.fn(async () => summary) }}
+              localOnly={false}
+              agentTeamPluginEnabled={agentTeamPluginEnabled}
+              onBack={vi.fn()}
+            />
+          </I18nProvider>
+        </QueryClientProvider>,
+      );
+    };
+
+    const enabledView = renderUsage(usageSummary(false), true);
+    const enabledUsage = screen.getByRole("region", { name: "Usage" });
+    await within(enabledUsage).findByText("Total tokens");
     expect(
-      await within(restoredSettings).findByRole("heading", {
-        level: 2,
-        name: "Agent Team",
-      }),
+      within(enabledUsage).getByRole("heading", { name: "By Agent" }),
+    ).toBeVisible();
+    expect(
+      within(enabledUsage).getByRole("tablist", { name: "Usage source" }),
     ).toBeInTheDocument();
-    await waitFor(() =>
-      expect(harness.renderPluginPanel).toHaveBeenLastCalledWith(
-        "braid.agent-team",
-        "agent-team-settings",
-        {
-          thread_id: "thread-1",
-          project_id: "proj-1",
-          surface: "settings_section",
-          scope: "global",
-          locale: "en",
-          tab: null,
-        },
-      ),
-    );
+    enabledView.unmount();
+
+    const disabledView = renderUsage(usageSummary(false), false);
+    const disabledUsage = screen.getByRole("region", { name: "Usage" });
+    await within(disabledUsage).findByText("Total tokens");
     expect(
-      await within(restoredSettings).findByText("Agent Team settings panel"),
-    ).toBeInTheDocument();
-    expect(
-      within(restoredSettings).queryByRole("button", { name: "Thread" }),
+      within(disabledUsage).queryByRole("heading", { name: "By Agent" }),
     ).toBeNull();
+    expect(
+      within(disabledUsage).queryByRole("tablist", { name: "Usage source" }),
+    ).toBeNull();
+    expect(
+      within(disabledUsage).getByRole("heading", { name: "Providers" }),
+    ).toBeVisible();
+    disabledView.unmount();
+
+    renderUsage(usageSummary(true), false);
+    const historyUsage = screen.getByRole("region", { name: "Usage" });
+    await within(historyUsage).findByText("Total tokens");
+    expect(
+      within(historyUsage).getByRole("heading", { name: "By Agent" }),
+    ).toBeVisible();
+    expect(
+      within(historyUsage).getByRole("list", { name: "By Agent" }),
+    ).toHaveTextContent("@implementer");
   });
 
   it("forwards pluginRevision bumps to an embedded settings plugin panel", async () => {
@@ -855,47 +1285,44 @@ describe("plugin hot-plug workbench wiring", () => {
     expect(screen.queryByRole("button", { name: "Agent Team" })).toBeNull();
   });
 
-  it("shows child delegation hierarchy and automatic lead-feedback badges", () => {
-    const childRun = agentTeamRun({
-      run_id: "run-child",
+  it("shows parent worker lineage and lead handoff in the v5 worker detail", () => {
+    const child = worker({
+      worker_id: "worker-child",
+      short_id: "rev-child",
+      agent_id: "reviewer",
       title: "Nested review",
-      role_id: "reviewer",
-      parent_run_id: "run-orchestrator",
+      parent_worker_id: "worker-orchestrator",
       depth: 2,
-      summarized_to_lead: true,
+      summarized_to_lead: false,
       auto_feedback: true,
     });
     const rowView = render(
-      <AgentTeamRunRow
-        run={childRun}
-        onCommand={vi.fn()}
-        onOpenTrace={vi.fn()}
-      />,
+      <I18nProvider>
+        <AgentTeamWorkerRow worker={child} onCommand={vi.fn()} />
+      </I18nProvider>,
     );
     expect(
-      rowView.container.querySelector('[data-agent-team-child-delegation="2"]'),
-    ).not.toBeNull();
-    expect(rowView.container).toHaveTextContent("Child delegation");
-    expect(
-      rowView.container.querySelector('[data-agent-team-auto-feedback="true"]'),
-    ).toHaveTextContent("Auto-returned to lead");
+      rowView.getByTestId("agent-team-worker-worker-child"),
+    ).toHaveTextContent("@reviewer");
 
     const panelView = render(
-      <AgentTeamRunPanel
-        threadId="thread-1"
-        runId="run-child"
-        run={childRun}
-        items={[]}
-        approvals={[]}
-        onCommand={vi.fn()}
-      />,
+      <I18nProvider>
+        <AgentTeamWorkerPanel
+          threadId="thread-1"
+          workerId="worker-child"
+          worker={child}
+          turns={[]}
+          approvals={[]}
+          onCommand={vi.fn()}
+        />
+      </I18nProvider>,
     );
-    expect(panelView.getByTestId("agent-team-run-panel")).toHaveTextContent(
-      "parent: run-orchestrator",
+    expect(panelView.getByTestId("agent-team-worker-panel")).toHaveTextContent(
+      "Parent worker: worker-orchestrator",
     );
-    expect(panelView.getByTestId("agent-team-run-panel")).toHaveTextContent(
-      "Auto-returned to lead",
-    );
+    expect(
+      panelView.getByRole("button", { name: "Send summary to lead" }),
+    ).toBeInTheDocument();
   });
 
   it("opens Settings at a plugin's primary section from marketplace Configure with thread context", async () => {

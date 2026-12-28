@@ -43,9 +43,9 @@ use braid_protocol::domain::{ServerEvent, WorkspaceKind, WorkspaceStatus};
 use braid_protocol::error::ErrorCode;
 use braid_protocol::host::ProviderHealthStatus;
 use braid_protocol::rpc::{
-    AgentTeamPolicyUpdateParams, AgentTeamRoleDeleteParams, AgentTeamRoleListParams,
-    AgentTeamRolePreviewPromptParams, AgentTeamRoleResetParams, AgentTeamRoleUpsertParams, Command,
-    CommandEnvelope, CommandStatus,
+    AgentTeamAgentDeleteParams, AgentTeamAgentListParams, AgentTeamAgentPreviewPromptParams,
+    AgentTeamAgentResetParams, AgentTeamAgentUpsertParams, AgentTeamPlaybookListParams,
+    AgentTeamPolicyUpdateParams, Command, CommandEnvelope, CommandStatus,
 };
 use braid_pty::{PtyManager, PtyManagerConfig};
 use serde::de::DeserializeOwned;
@@ -384,36 +384,51 @@ impl AssemblyHostBridge {
         }))
     }
 
-    async fn agent_team_roles_list_value(&self, params: Value) -> Result<Value, HostBridgeError> {
-        let params = deserialize_params::<AgentTeamRoleListParams>(params)?;
-        self.submit_command(Command::AgentTeamRoleList(params))
+    async fn agent_team_agents_list_value(&self, params: Value) -> Result<Value, HostBridgeError> {
+        let params = deserialize_params::<AgentTeamAgentListParams>(params)?;
+        self.submit_command(Command::AgentTeamAgentList(params))
             .await
     }
 
-    async fn agent_team_roles_upsert_value(&self, params: Value) -> Result<Value, HostBridgeError> {
-        let params = deserialize_params::<AgentTeamRoleUpsertParams>(params)?;
-        self.submit_command(Command::AgentTeamRoleUpsert(params))
-            .await
-    }
-
-    async fn agent_team_roles_reset_value(&self, params: Value) -> Result<Value, HostBridgeError> {
-        let params = deserialize_params::<AgentTeamRoleResetParams>(params)?;
-        self.submit_command(Command::AgentTeamRoleReset(params))
-            .await
-    }
-
-    async fn agent_team_roles_delete_value(&self, params: Value) -> Result<Value, HostBridgeError> {
-        let params = deserialize_params::<AgentTeamRoleDeleteParams>(params)?;
-        self.submit_command(Command::AgentTeamRoleDelete(params))
-            .await
-    }
-
-    async fn agent_team_roles_preview_prompt_value(
+    async fn agent_team_agents_upsert_value(
         &self,
         params: Value,
     ) -> Result<Value, HostBridgeError> {
-        let params = deserialize_params::<AgentTeamRolePreviewPromptParams>(params)?;
-        self.submit_command(Command::AgentTeamRolePreviewPrompt(params))
+        let params = deserialize_params::<AgentTeamAgentUpsertParams>(params)?;
+        self.submit_command(Command::AgentTeamAgentUpsert(params))
+            .await
+    }
+
+    async fn agent_team_agents_reset_value(&self, params: Value) -> Result<Value, HostBridgeError> {
+        let params = deserialize_params::<AgentTeamAgentResetParams>(params)?;
+        self.submit_command(Command::AgentTeamAgentReset(params))
+            .await
+    }
+
+    async fn agent_team_agents_delete_value(
+        &self,
+        params: Value,
+    ) -> Result<Value, HostBridgeError> {
+        let params = deserialize_params::<AgentTeamAgentDeleteParams>(params)?;
+        self.submit_command(Command::AgentTeamAgentDelete(params))
+            .await
+    }
+
+    async fn agent_team_agents_preview_prompt_value(
+        &self,
+        params: Value,
+    ) -> Result<Value, HostBridgeError> {
+        let params = deserialize_params::<AgentTeamAgentPreviewPromptParams>(params)?;
+        self.submit_command(Command::AgentTeamAgentPreviewPrompt(params))
+            .await
+    }
+
+    async fn agent_team_playbooks_list_value(
+        &self,
+        params: Value,
+    ) -> Result<Value, HostBridgeError> {
+        let params = deserialize_params::<AgentTeamPlaybookListParams>(params)?;
+        self.submit_command(Command::AgentTeamPlaybookList(params))
             .await
     }
 
@@ -488,7 +503,7 @@ impl HostBridge for AssemblyHostBridge {
         Box::pin(async move { self.workspace_read_info_value(project_id, thread_id).await })
     }
 
-    fn agent_team_roles_list<'life0, 'async_trait>(
+    fn agent_team_agents_list<'life0, 'async_trait>(
         &'life0 self,
         params: Value,
     ) -> BridgeFuture<'async_trait>
@@ -496,10 +511,10 @@ impl HostBridge for AssemblyHostBridge {
         'life0: 'async_trait,
         Self: 'async_trait,
     {
-        Box::pin(async move { self.agent_team_roles_list_value(params).await })
+        Box::pin(async move { self.agent_team_agents_list_value(params).await })
     }
 
-    fn agent_team_roles_upsert<'life0, 'async_trait>(
+    fn agent_team_agents_upsert<'life0, 'async_trait>(
         &'life0 self,
         params: Value,
     ) -> BridgeFuture<'async_trait>
@@ -507,10 +522,10 @@ impl HostBridge for AssemblyHostBridge {
         'life0: 'async_trait,
         Self: 'async_trait,
     {
-        Box::pin(async move { self.agent_team_roles_upsert_value(params).await })
+        Box::pin(async move { self.agent_team_agents_upsert_value(params).await })
     }
 
-    fn agent_team_roles_reset<'life0, 'async_trait>(
+    fn agent_team_agents_reset<'life0, 'async_trait>(
         &'life0 self,
         params: Value,
     ) -> BridgeFuture<'async_trait>
@@ -518,10 +533,10 @@ impl HostBridge for AssemblyHostBridge {
         'life0: 'async_trait,
         Self: 'async_trait,
     {
-        Box::pin(async move { self.agent_team_roles_reset_value(params).await })
+        Box::pin(async move { self.agent_team_agents_reset_value(params).await })
     }
 
-    fn agent_team_roles_delete<'life0, 'async_trait>(
+    fn agent_team_agents_delete<'life0, 'async_trait>(
         &'life0 self,
         params: Value,
     ) -> BridgeFuture<'async_trait>
@@ -529,10 +544,10 @@ impl HostBridge for AssemblyHostBridge {
         'life0: 'async_trait,
         Self: 'async_trait,
     {
-        Box::pin(async move { self.agent_team_roles_delete_value(params).await })
+        Box::pin(async move { self.agent_team_agents_delete_value(params).await })
     }
 
-    fn agent_team_roles_preview_prompt<'life0, 'async_trait>(
+    fn agent_team_agents_preview_prompt<'life0, 'async_trait>(
         &'life0 self,
         params: Value,
     ) -> BridgeFuture<'async_trait>
@@ -540,7 +555,18 @@ impl HostBridge for AssemblyHostBridge {
         'life0: 'async_trait,
         Self: 'async_trait,
     {
-        Box::pin(async move { self.agent_team_roles_preview_prompt_value(params).await })
+        Box::pin(async move { self.agent_team_agents_preview_prompt_value(params).await })
+    }
+
+    fn agent_team_playbooks_list<'life0, 'async_trait>(
+        &'life0 self,
+        params: Value,
+    ) -> BridgeFuture<'async_trait>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move { self.agent_team_playbooks_list_value(params).await })
     }
 
     fn agent_team_policy_get<'life0, 'async_trait>(&'life0 self) -> BridgeFuture<'async_trait>

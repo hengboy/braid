@@ -177,7 +177,7 @@ fn pending_approval(thread_id: &str, approval_id: &str) -> Approval {
         thread_id: thread_id.to_owned(),
         turn_id: format!("turn-{approval_id}"),
         subagent_id: None,
-        agent_team_run_id: None,
+        agent_team_worker_id: None,
         kind: ApprovalKind::ToolApproval,
         status: ApprovalStatus::Pending,
         request: ApprovalRequest::default(),
@@ -1377,7 +1377,7 @@ async fn global_subscription_delivers_only_host_wide_summary_events() {
         (
             "AgentTeamGuardrailBlocked",
             ServerEvent::AgentTeamGuardrailBlocked {
-                run_id: "run-1".into(),
+                worker_id: "worker-1".into(),
                 reason: "policy".into(),
                 detail: "blocked".into(),
             },

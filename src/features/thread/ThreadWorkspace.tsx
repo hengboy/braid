@@ -8,10 +8,13 @@ import {
 import type {
   Activity,
   AgentExtensionList,
+  AgentTeamAgentProfile,
+  AgentTeamPlaybookDefinition,
+  AgentTeamPlaybookRun,
   AgentTeamPolicy,
-  AgentTeamRoleProfile,
-  AgentTeamRunItem,
-  AgentTeamRunSummary,
+  AgentTeamWorkerHotSnapshot,
+  AgentTeamWorkerSummary,
+  AgentTeamWorkerTurn,
   Approval,
   ApprovalDecision,
   AttachmentInfo,
@@ -24,6 +27,7 @@ import type {
   SubagentItem,
   SubagentSummary,
   Thread,
+  ThreadArtifact,
   ToolCallProgress,
   Turn,
   Workspace,
@@ -51,6 +55,7 @@ import {
 } from "@/lib/composer-annotations";
 import {
   mergeComposerAttachments,
+  requestComposerInsert,
   subscribeComposerInsert,
 } from "@/lib/composer-insert";
 import { useT } from "@/lib/i18n";
@@ -59,7 +64,8 @@ import type { AgentSetupSummary } from "../agent-setup";
 import type { HostConnectionStatus } from "../hosts";
 import type { ActivePluginCommand } from "../plugins";
 import type { ProviderQuotaHttp } from "../provider-quota";
-import { AgentTeamRunPanel } from "./AgentTeamRunPanel";
+import { AgentTeamWorkerPanel } from "./AgentTeamWorkerPanel";
+import type { AgentTeamWorkerRelayRequest } from "./AgentTeamWorkerRow";
 import {
   Composer,
   type ComposerDraft,
@@ -72,10 +78,18 @@ import {
 } from "./composer-drafts";
 import { composerUserInputHistory } from "./composer-history";
 import { resolveComposerDefaults } from "./composerDefaults";
+import { PlaybookProgressBar } from "./PlaybookProgressBar";
 import { QueueBar } from "./QueueBar";
 import { SessionContextPanel } from "./SessionContextPanel";
 import { SubagentPanel } from "./SubagentPanel";
-import { latestSessionArtifacts } from "./session-artifacts";
+import {
+  artifactBaseName,
+  classifySessionArtifact,
+  latestSessionArtifacts,
+  mergeSessionArtifacts,
+  type SessionArtifact,
+  sameSessionArtifactPath,
+} from "./session-artifacts";
 import { latestSessionTodos } from "./session-todos";
 import {
   ThreadActionsMenu,
@@ -320,27 +334,41 @@ export type ThreadWorkspaceProps = {
   subagentItemsByRun?: Record<string, SubagentItem[]>;
   /** Runs whose authoritative child history read already completed. */
   subagentHistoryCompleteByRun?: Record<string, true>;
-  /** Agent Team child runs attached to this thread. */
-  agentTeamRuns?: AgentTeamRunSummary[];
-  /** Ordered trace items already read for each Agent Team run. */
-  agentTeamItemsByRun?: Record<string, AgentTeamRunItem[]>;
+  /** Agent Workers attached to this thread. */
+  agentTeamWorkers?: AgentTeamWorkerSummary[];
+  /** Structured worker turns keyed by worker id. */
+  agentTeamWorkerTurns?: Record<string, AgentTeamWorkerTurn[]>;
+  /** Live merged worker hot snapshots keyed by worker id. */
+  agentTeamWorkerHotSnapshots?: Record<string, AgentTeamWorkerHotSnapshot>;
+  /** Persisted thread artifacts of this thread. */
+  threadArtifacts?: ThreadArtifact[];
+  /** Persisted Agent Team playbook runs of this thread. */
+  playbookRuns?: AgentTeamPlaybookRun[];
+  /** Effective Agent Team agent profiles offered by the composer. */
+  agentTeamAgents?: readonly AgentTeamAgentProfile[];
+  /** Agent Team playbooks offered by the composer and progress bar. */
+  agentTeamPlaybooks?: readonly AgentTeamPlaybookDefinition[];
+  /** Loads Agent Team agents when the caller has no ready list. */
+  onLoadAgentTeamAgents?: () => Promise<readonly AgentTeamAgentProfile[]>;
+  /** Loads Agent Team playbooks when the caller has no ready list. */
+  onLoadAgentTeamPlaybooks?: () => Promise<
+    readonly AgentTeamPlaybookDefinition[]
+  >;
   /** Effective Agent Team policy of this thread. */
   agentTeamPolicy?: AgentTeamPolicy | null;
-  /** Effective Agent Team role profiles offered by the composer. */
-  agentTeamRoles?: AgentTeamRoleProfile[];
-  /** Whether the Agent Team plugin is active; false hides agent_team surfaces. */
+  /** Whether the Agent Team plugin is active; false disables new worker actions. */
   agentTeamPluginActive?: boolean;
-  /** Reads one Agent Team run's paginated trace history. */
-  onLoadAgentTeamHistory?: (
+  /** Reads one Agent Worker's structured turns and live hot snapshot. */
+  onLoadAgentTeamWorkerTurns?: (
     threadId: string,
-    runId: string,
+    workerId: string,
   ) => Promise<unknown>;
-  /** Opens one Agent Team run trace tab without replacing the timeline. */
-  onOpenAgentTeamRun?: (runId: string, title?: string) => void;
-  /** Opens one Agent Team run worktree diff tab. */
+  /** Opens one Agent Worker conversation tab without replacing the timeline. */
+  onOpenAgentTeamWorker?: (workerId: string, title?: string) => void;
+  /** Opens one Agent Worker worktree diff tab. */
   onOpenAgentTeamDiff?: (
     threadId: string,
-    runId: string,
+    workerId: string,
     title?: string,
   ) => void;
   /** Plugin summaries installed on the host; non-installed entries are ignored. */
@@ -671,13 +699,19 @@ export function ThreadWorkspace({
   subagentItemsByRun = {},
   subagentHistoryCompleteByRun = {},
   onLoadSubagentHistory,
-  agentTeamRuns = [],
-  agentTeamItemsByRun = {},
+  agentTeamWorkers = [],
+  agentTeamWorkerTurns = {},
+  agentTeamWorkerHotSnapshots = {},
+  threadArtifacts = [],
+  playbookRuns = [],
+  agentTeamAgents = [],
+  agentTeamPlaybooks = [],
+  onLoadAgentTeamAgents,
+  onLoadAgentTeamPlaybooks,
   agentTeamPolicy = null,
-  agentTeamRoles,
   agentTeamPluginActive = true,
-  onLoadAgentTeamHistory,
-  onOpenAgentTeamRun,
+  onLoadAgentTeamWorkerTurns,
+  onOpenAgentTeamWorker,
   onOpenAgentTeamDiff,
   plugins = [],
   pluginThreadActionCommands,
@@ -767,12 +801,10 @@ export function ThreadWorkspace({
 }: ThreadWorkspaceProps) {
   const t = useT();
   const agentTeamEnabled = agentTeamPluginActive !== false;
-  const visibleAgentTeamRuns = agentTeamEnabled ? agentTeamRuns : [];
-  const visibleAgentTeamItemsByRun = agentTeamEnabled
-    ? agentTeamItemsByRun
-    : {};
-  const visibleAgentTeamRoles = agentTeamEnabled ? agentTeamRoles : [];
-  const visibleAgentTeamPolicy = agentTeamEnabled ? agentTeamPolicy : null;
+  const visibleAgentTeamWorkers = agentTeamWorkers;
+  const visibleAgentTeamAgents = agentTeamEnabled ? agentTeamAgents : [];
+  const visibleAgentTeamPlaybooks = agentTeamEnabled ? agentTeamPlaybooks : [];
+  const visibleAgentTeamPolicy = agentTeamPolicy;
   const hasHot = (hotTurnId ?? null) !== null;
   const hotToolsSnapshot = useMemo(
     () => (hotActiveTools ? { active_tools: hotActiveTools } : undefined),
@@ -800,8 +832,10 @@ export function ThreadWorkspace({
   const [copyError, setCopyError] = useState<string | null>(null);
   /** Child run whose pane replaces the parent timeline. */
   const [openSubagentId, setOpenSubagentId] = useState<string | null>(null);
-  /** Agent Team run whose pane replaces the parent timeline in standalone mode. */
-  const [openAgentTeamId, setOpenAgentTeamId] = useState<string | null>(null);
+  /** Agent Worker whose pane replaces the parent timeline in standalone mode. */
+  const [openAgentTeamWorkerId, setOpenAgentTeamWorkerId] = useState<
+    string | null
+  >(null);
   /**
    * Resolutions already seen for this thread. A later snapshot that carries
    * only pending approvals must not erase an outcome the reader already saw.
@@ -1015,6 +1049,7 @@ export function ThreadWorkspace({
     setConfirmingDelete(false);
     setCopyError(null);
     setOpenSubagentId(null);
+    setOpenAgentTeamWorkerId(null);
     setResolvedApprovals([]);
     setContextOpen(false);
   }, [threadId]);
@@ -1093,16 +1128,39 @@ export function ThreadWorkspace({
     const root = workspace?.worktree_path?.trim() || projectRootPath?.trim();
     return root || null;
   }, [workspace?.worktree_path, projectRootPath]);
-  const sessionArtifacts = useMemo(
+  const derivedSessionArtifacts = useMemo(
     () =>
       latestSessionArtifacts(
         turns,
         hotToolsSnapshot,
         sessionWorkingRoot,
         subagents,
+        agentTeamWorkers,
       ),
-    [turns, hotToolsSnapshot, sessionWorkingRoot, subagents],
+    [turns, hotToolsSnapshot, sessionWorkingRoot, subagents, agentTeamWorkers],
   );
+  const sessionArtifacts = useMemo(
+    () => mergeSessionArtifacts(derivedSessionArtifacts, threadArtifacts),
+    [derivedSessionArtifacts, threadArtifacts],
+  );
+  const workerArtifacts = useMemo(() => {
+    const byWorker: Record<string, SessionArtifact | undefined> = {};
+    for (const worker of agentTeamWorkers) {
+      const match = sessionArtifacts.find(
+        (artifact) =>
+          artifact.sourceWorkerId === worker.worker_id ||
+          (worker.changed_files ?? []).some(
+            (file) =>
+              file.is_new === true &&
+              sameSessionArtifactPath(file.path, artifact.path),
+          ),
+      );
+      if (match) {
+        byWorker[worker.worker_id] = match;
+      }
+    }
+    return byWorker;
+  }, [agentTeamWorkers, sessionArtifacts]);
 
   /** Pending questions answer from the panel above the composer only. */
   const pendingQuestions = parentApprovals.filter(
@@ -1468,10 +1526,12 @@ export function ThreadWorkspace({
                   quotaHostId={hostId}
                   onOpenUsage={onOpenUsage}
                   onLoadAgentExtensions={onLoadAgentExtensions}
-                  agentTeamRoles={
-                    agentTeamEnabled ? visibleAgentTeamRoles : undefined
-                  }
-                  agentTeamRuns={visibleAgentTeamRuns}
+                  agentTeamAgents={visibleAgentTeamAgents}
+                  agentTeamPlaybooks={visibleAgentTeamPlaybooks}
+                  agentTeamWorkers={visibleAgentTeamWorkers}
+                  threadArtifacts={threadArtifacts}
+                  onLoadAgentTeamAgents={onLoadAgentTeamAgents}
+                  onLoadAgentTeamPlaybooks={onLoadAgentTeamPlaybooks}
                   onSearchFiles={onSearchFiles}
                   pluginMentions={pluginComposerMentions}
                   agentTeamMenuEnabled={agentTeamEnabled}
@@ -1518,8 +1578,10 @@ export function ThreadWorkspace({
   const selectedItems = openSubagentId
     ? (subagentItemsByRun[openSubagentId] ?? [])
     : [];
-  const selectedAgentTeamRun = openAgentTeamId
-    ? agentTeamRuns.find((run) => run.run_id === openAgentTeamId)
+  const selectedAgentTeamWorker = openAgentTeamWorkerId
+    ? agentTeamWorkers.find(
+        (worker) => worker.worker_id === openAgentTeamWorkerId,
+      )
     : undefined;
   // The timeline's 32px user-message rail renders only alongside committed
   // turns, so the composer reserves that same gutter only then and stays flush
@@ -1654,15 +1716,40 @@ export function ThreadWorkspace({
         setContextOpen(false);
         setOpenSubagentId(subagentId);
       };
-  const openAgentTeamFromPanel = onOpenAgentTeamRun
-    ? (runId: string, title?: string) => {
+  const openAgentTeamWorkerFromPanel = onOpenAgentTeamWorker
+    ? (workerId: string, title?: string) => {
         setContextOpen(false);
-        onOpenAgentTeamRun(runId, title);
+        onOpenAgentTeamWorker(workerId, title);
       }
-    : (runId: string) => {
+    : (workerId: string) => {
         setContextOpen(false);
-        setOpenAgentTeamId(runId);
+        setOpenAgentTeamWorkerId(workerId);
       };
+  const prefillComposerFromRelay = (request: AgentTeamWorkerRelayRequest) => {
+    setContextOpen(false);
+    requestComposerInsert(thread.thread_id, request.text);
+  };
+  const setArtifactPinned = (artifact: SessionArtifact, pinned: boolean) => {
+    if (artifact.artifact?.artifact_id) {
+      return onCommand({
+        method: "thread_artifact_set_pinned",
+        thread_id: thread.thread_id,
+        artifact_id: artifact.artifact.artifact_id,
+        pinned,
+      });
+    }
+    return onCommand({
+      method: "thread_artifact_upsert",
+      thread_id: thread.thread_id,
+      artifact_id: null,
+      path: artifact.path,
+      title: artifact.title ?? artifactBaseName(artifact.path),
+      kind: artifact.kind ?? classifySessionArtifact(artifact.path),
+      source: artifact.source ?? "main_session",
+      source_worker_id: artifact.sourceWorkerId ?? null,
+      pinned,
+    });
+  };
   const openBackgroundTaskFromPanel = (taskId: string) => {
     setContextOpen(false);
     onOpenBackgroundTask?.(taskId);
@@ -1713,15 +1800,18 @@ export function ThreadWorkspace({
     activities,
     subagents,
     subagentItemsByRun,
-    agentTeamRuns: visibleAgentTeamRuns,
+    agentTeamWorkers: visibleAgentTeamWorkers,
+    agentTeamPluginActive: agentTeamEnabled,
     projectRootPath,
     onOpenSubagent: openSubagentFromPanel,
-    onOpenAgentTeamRun: agentTeamEnabled ? openAgentTeamFromPanel : undefined,
-    onOpenAgentTeamDiff: agentTeamEnabled
-      ? onOpenAgentTeamDiff
-        ? (runId, title) => onOpenAgentTeamDiff(thread.thread_id, runId, title)
-        : undefined
+    onOpenAgentTeamWorker: openAgentTeamWorkerFromPanel,
+    onOpenAgentTeamDiff: onOpenAgentTeamDiff
+      ? (workerId, title) =>
+          onOpenAgentTeamDiff(thread.thread_id, workerId, title)
       : undefined,
+    onPrefillComposer: prefillComposerFromRelay,
+    onSetWorkerArtifactPinned: setArtifactPinned,
+    workerArtifacts,
     onFocusPendingQuestion: focusPendingQuestionPanel,
     onOpenDiff,
     onOpenFile,
@@ -1879,6 +1969,16 @@ export function ThreadWorkspace({
           <div className="flex min-h-0 min-w-0 flex-1 flex-col @min-[720px]:flex-row">
             <div className="flex min-h-0 min-w-0 flex-1 flex-col">
               {offlineReadOnly ? <OfflineReadOnlyBanner /> : null}
+              {playbookRuns.length > 0 ? (
+                <div className="shrink-0 px-3 pt-2 sm:px-4">
+                  <PlaybookProgressBar
+                    runs={playbookRuns}
+                    playbooks={visibleAgentTeamPlaybooks}
+                    pluginEnabled={agentTeamEnabled}
+                    onCommand={onCommand}
+                  />
+                </div>
+              ) : null}
               {agentSetupBanners}
               {thread.status === "interrupted" ? (
                 <Card className="mx-4 mt-2 border-warning/60 bg-warning-surface">
@@ -1944,25 +2044,39 @@ export function ThreadWorkspace({
                 />
               ) : null}
 
-              {agentTeamEnabled && !onOpenAgentTeamRun && openAgentTeamId ? (
-                <AgentTeamRunPanel
+              {!onOpenAgentTeamWorker && openAgentTeamWorkerId ? (
+                <AgentTeamWorkerPanel
                   threadId={thread.thread_id}
-                  runId={openAgentTeamId}
-                  run={selectedAgentTeamRun}
-                  items={visibleAgentTeamItemsByRun[openAgentTeamId] ?? []}
+                  workerId={openAgentTeamWorkerId}
+                  worker={selectedAgentTeamWorker}
+                  turns={agentTeamWorkerTurns[openAgentTeamWorkerId] ?? []}
+                  hot={
+                    agentTeamWorkerHotSnapshots[openAgentTeamWorkerId] ?? null
+                  }
                   approvals={timelineApprovals}
-                  roles={visibleAgentTeamRoles}
-                  policy={visibleAgentTeamPolicy}
+                  pluginEnabled={agentTeamEnabled}
                   embedded={false}
-                  onClose={() => setOpenAgentTeamId(null)}
+                  onClose={() => setOpenAgentTeamWorkerId(null)}
                   onCommand={onCommand}
-                  onLoadHistory={onLoadAgentTeamHistory}
-                  onOpenDiff={
+                  onLoadTurns={onLoadAgentTeamWorkerTurns}
+                  onOpenWorkerDiff={
                     onOpenAgentTeamDiff
-                      ? (runId, title) =>
-                          onOpenAgentTeamDiff(thread.thread_id, runId, title)
+                      ? (threadId, workerId, title) =>
+                          onOpenAgentTeamDiff(threadId, workerId, title)
                       : undefined
                   }
+                  getBlob={onGetBlob}
+                  workspaceFileFetcher={
+                    onGetWorkspaceFile && workspace?.workspace_id
+                      ? (path) =>
+                          onGetWorkspaceFile(workspace.workspace_id, path)
+                      : undefined
+                  }
+                  workspaceRoot={workspace?.worktree_path ?? projectRootPath}
+                  onOpenFile={onOpenFile}
+                  onOpenDiff={onOpenDiff}
+                  onOpenToolCall={onOpenToolCall}
+                  onOpenBlob={onOpenBlob}
                 />
               ) : !onOpenSubagent && openSubagentId ? (
                 <SubagentPanel
@@ -1989,7 +2103,7 @@ export function ThreadWorkspace({
                 !hasHot &&
                 approvals.length === 0 &&
                 (activities ?? []).length === 0 &&
-                visibleAgentTeamRuns.length === 0 ? (
+                visibleAgentTeamWorkers.length === 0 ? (
                 <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-4 px-6 text-center">
                   <img
                     src="/favicon.svg"
@@ -2062,14 +2176,14 @@ export function ThreadWorkspace({
                   setContextOpen(false);
                   onOpenFile?.(path);
                 }}
+                onSetArtifactPinned={setArtifactPinned}
                 subagents={subagents}
                 onOpenSubagent={openSubagentFromPanel}
-                agentTeamRuns={visibleAgentTeamRuns}
+                agentTeamWorkers={visibleAgentTeamWorkers}
+                turns={turns}
                 agentTeamPolicy={visibleAgentTeamPolicy}
                 agentTeamEnabled={agentTeamEnabled}
-                onOpenAgentTeamRun={
-                  agentTeamEnabled ? openAgentTeamFromPanel : undefined
-                }
+                onOpenAgentTeamWorker={openAgentTeamWorkerFromPanel}
                 plugins={plugins}
                 pluginCommands={pluginSessionContextCommands}
                 onPluginCommand={
@@ -2129,7 +2243,7 @@ export function ThreadWorkspace({
         </div>
 
         {(!onOpenSubagent && openSubagentId) ||
-        (agentTeamEnabled && !onOpenAgentTeamRun && openAgentTeamId) ? null : (
+        (!onOpenAgentTeamWorker && openAgentTeamWorkerId) ? null : (
           <div
             className={cn(
               "isolate shrink-0 px-3 pt-2 pb-3 sm:px-4",
@@ -2229,10 +2343,12 @@ export function ThreadWorkspace({
                 quotaHostId={hostId}
                 onOpenUsage={onOpenUsage}
                 onLoadAgentExtensions={onLoadAgentExtensions}
-                agentTeamRoles={
-                  agentTeamEnabled ? visibleAgentTeamRoles : undefined
-                }
-                agentTeamRuns={visibleAgentTeamRuns}
+                agentTeamAgents={visibleAgentTeamAgents}
+                agentTeamPlaybooks={visibleAgentTeamPlaybooks}
+                agentTeamWorkers={visibleAgentTeamWorkers}
+                threadArtifacts={threadArtifacts}
+                onLoadAgentTeamAgents={onLoadAgentTeamAgents}
+                onLoadAgentTeamPlaybooks={onLoadAgentTeamPlaybooks}
                 onSearchFiles={onSearchFiles}
                 pluginMentions={pluginComposerMentions}
                 agentTeamMenuEnabled={agentTeamEnabled}

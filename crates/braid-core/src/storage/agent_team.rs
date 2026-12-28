@@ -1,45 +1,91 @@
-//! Persistence for Agent Team role profiles, child runs, trace items and thread policies.
+//! Persistence for Agent Team agent profiles, workers, structured worker turns, legacy trace
+//! items, playbook runs and the global team policy.
 //!
 //! All reads execute on the read-only pool with progress-handler deadlines and all mutations execute
 //! on the single serial write pool.
 
 use braid_protocol::agent_team::{
-    AgentTeamIsolationMode, AgentTeamItemKind, AgentTeamPermissionPolicy, AgentTeamPolicy,
-    AgentTeamRoleUpsertInput, AgentTeamRunItem, AgentTeamRunStatus, AgentTeamRunSummary,
-    AgentTeamTaskPacket, AgentTeamTriggerSource, AgentTeamVerdict, AgentTeamWorktreeMergeState,
+    AgentTeamAgentUpsertInput, AgentTeamIsolationMode, AgentTeamPermissionPolicy,
+    AgentTeamPlaybookRun, AgentTeamPlaybookRunStatus, AgentTeamPlaybookStageState, AgentTeamPolicy,
+    AgentTeamTriggerSource, AgentTeamVerdict, AgentTeamVerificationResult, AgentTeamWorkerItem,
+    AgentTeamWorkerItemKind, AgentTeamWorkerStatus, AgentTeamWorkerSummary, AgentTeamWorkerTurn,
+    AgentTeamWorktreeMergeState,
 };
-use braid_protocol::domain::{MergeConflict, ToolFileChange, TurnUsage};
+use braid_protocol::domain::{
+    MergeConflict, ToolCallProgress, ToolFileChange, TurnItem, TurnStatus, TurnUsage, UserMessage,
+};
 use sqlx::sqlite::SqliteRow;
 use sqlx::{AssertSqlSafe, Row, SqliteConnection};
 
 use super::{Storage, decode_wire_enum};
 use crate::error::CoreError;
 
-/// Selected columns of `agent_team_role_profiles`, matching [`agent_team_role_profile_from_row`].
-pub(crate) const AGENT_TEAM_ROLE_PROFILE_COLUMNS: &str = "role_id, display_name, provider, \
-     model, reasoning_effort, permission_policy, prefer_heterogeneous, system_prompt, updated_at";
+/// Selected columns of `agent_team_agent_profiles`, matching
+/// [`agent_team_agent_profile_from_row`].
+pub(crate) const AGENT_TEAM_AGENT_PROFILE_COLUMNS: &str = "agent_id, display_name, provider, \
+     model, reasoning_effort, permission_policy, prefer_heterogeneous, system_prompt, \
+     can_delegate, max_child_depth, updated_at";
 
 /// Selected columns of `agent_team_policy`, matching [`agent_team_policy_from_row`].
 pub(crate) const AGENT_TEAM_POLICY_COLUMNS: &str =
     "max_concurrency, auto_merge_if_clean, review_rounds_limit, auto_feedback_to_lead, updated_at";
 
-const BUILTIN_ROLE_IDS: [&str; 4] = ["scout", "implementer", "reviewer", "orchestrator"];
+const BUILTIN_AGENT_IDS: [&str; 4] = ["scout", "implementer", "reviewer", "orchestrator"];
 
-/// Selected columns of `proj_agent_team_runs`, matching [`agent_team_run_from_row`].
-pub(crate) const AGENT_TEAM_RUN_COLUMNS: &str = "run_id, parent_thread_id, parent_turn_id, \
-     trigger_source, role_id, title, provider, provider_session_id, model, reasoning_effort, \
-     permission_policy, isolation_mode, workspace_id, worktree_branch, worktree_merge_state, \
-     merge_conflict_json, task_packet_json, status, verdict, result_summary, error_code, \
-     error_message, usage_json, changed_files_json, review_round, summarized_to_lead, item_count, \
-     last_sequence, created_at, started_at, finished_at, parent_run_id, depth, auto_feedback";
+/// Derives the 8-character short id from the random suffix of a worker id.
+///
+/// UUIDv7 begins with a millisecond timestamp prefix, so two workers created at
+/// the same instant share their leading characters. Stripping hyphens and
+/// keeping the final eight lowercase hex characters keeps short ids distinct.
+pub fn short_id_from_worker_id(worker_id: &str) -> String {
+    let compact: Vec<char> = worker_id.chars().filter(|ch| *ch != '-').collect();
+    let start = compact.len().saturating_sub(8);
+    compact[start..]
+        .iter()
+        .collect::<String>()
+        .to_ascii_lowercase()
+}
 
-/// Selected columns of `proj_agent_team_items`, matching [`agent_team_item_from_row`].
-const AGENT_TEAM_ITEM_COLUMNS: &str = "run_id, sequence, kind, text, tool_name, created_at";
+pub(crate) fn resolved_worker_short_id(worker: &AgentTeamWorkerSummary) -> String {
+    let short_id = worker.short_id.trim();
+    if short_id.is_empty() {
+        short_id_from_worker_id(&worker.worker_id)
+    } else {
+        short_id.to_owned()
+    }
+}
 
-/// Sparse persisted override row for one global Agent Team role.
+/// Selected columns of `proj_agent_team_workers`, matching [`agent_team_worker_from_row`].
+pub(crate) const AGENT_TEAM_WORKER_COLUMNS: &str = "worker_id, short_id, parent_thread_id, \
+     parent_turn_id, trigger_source, agent_id, title, provider, provider_session_id, model, \
+     reasoning_effort, permission_policy, isolation_mode, workspace_id, worktree_branch, \
+     worktree_merge_state, merge_conflict_json, task_packet_json, status, verdict, result_summary, \
+     error_code, error_message, usage_json, total_usage_json, changed_files_json, \
+     verification_results_json, routing_note, review_round, summarized_to_lead, consumed_by_wait, \
+     item_count, turn_count, last_sequence, created_at, started_at, finished_at, \
+     parent_worker_id, depth, auto_feedback, playbook_run_id";
+
+/// Selected columns of `proj_agent_team_items`, matching [`agent_team_worker_item_from_row`].
+const AGENT_TEAM_WORKER_ITEM_COLUMNS: &str =
+    "worker_id, sequence, kind, text, tool_name, created_at";
+
+/// Selected columns of `proj_agent_team_worker_turns`, matching
+/// [`agent_team_worker_turn_from_row`].
+pub(crate) const AGENT_TEAM_WORKER_TURN_COLUMNS: &str = "turn_id, worker_id, ordinal, status, \
+     user_message_json, items_json, tool_calls_json, usage_json, assistant_message, \
+     reasoning_summary, error_code, error_message, auth_required, created_at, started_at, \
+     finished_at, first_token_at";
+
+/// Selected columns of `proj_agent_team_playbook_runs`, matching
+/// [`agent_team_playbook_run_from_row`].
+pub(crate) const AGENT_TEAM_PLAYBOOK_RUN_COLUMNS: &str = "playbook_run_id, thread_id, \
+     playbook_id, status, current_stage_index, stages_json, review_round, review_rounds_limit, \
+     started_at, updated_at, completed_at";
+
+/// Sparse persisted override row for one global Agent Team agent.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AgentTeamRoleProfileRecord {
-    pub role_id: String,
+pub struct AgentTeamAgentProfileRecord {
+    pub agent_id: String,
     pub display_name: Option<String>,
     pub provider: Option<String>,
     pub model: Option<String>,
@@ -47,12 +93,14 @@ pub struct AgentTeamRoleProfileRecord {
     pub permission_policy: Option<AgentTeamPermissionPolicy>,
     pub prefer_heterogeneous: Option<bool>,
     pub system_prompt: Option<String>,
+    pub can_delegate: Option<bool>,
+    pub max_child_depth: Option<u32>,
     pub updated_at: i64,
 }
 
-/// Individual sparse override column that may be reset on one Agent Team role row.
+/// Individual sparse override column that may be reset on one Agent Team agent row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AgentTeamRoleProfileField {
+pub enum AgentTeamAgentProfileField {
     DisplayName,
     Provider,
     Model,
@@ -60,14 +108,17 @@ pub enum AgentTeamRoleProfileField {
     PermissionPolicy,
     PreferHeterogeneous,
     SystemPrompt,
+    CanDelegate,
+    MaxChildDepth,
 }
 
-/// Partial update payload applied atomically to one persisted Agent Team child run.
+/// Partial update payload applied atomically to one persisted Agent Team worker.
 ///
 /// Outer `None` leaves the stored column unchanged; inner `None` on a nullable field clears it to
 /// SQL `NULL`.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct AgentTeamRunPatch {
+pub struct AgentTeamWorkerPatch {
+    pub agent_id: Option<Option<String>>,
     pub title: Option<String>,
     pub provider: Option<String>,
     pub provider_session_id: Option<Option<String>>,
@@ -79,48 +130,54 @@ pub struct AgentTeamRunPatch {
     pub worktree_branch: Option<Option<String>>,
     pub worktree_merge_state: Option<AgentTeamWorktreeMergeState>,
     pub merge_conflict: Option<Option<MergeConflict>>,
-    pub status: Option<AgentTeamRunStatus>,
+    pub status: Option<AgentTeamWorkerStatus>,
     pub verdict: Option<Option<AgentTeamVerdict>>,
     pub result_summary: Option<Option<String>>,
     pub error_code: Option<Option<String>>,
     pub error_message: Option<Option<String>>,
     pub usage: Option<Option<TurnUsage>>,
+    pub total_usage: Option<Option<TurnUsage>>,
     pub changed_files: Option<Vec<ToolFileChange>>,
+    pub verification_results: Option<Vec<AgentTeamVerificationResult>>,
+    pub routing_note: Option<Option<String>>,
     pub review_round: Option<u32>,
     pub summarized_to_lead: Option<bool>,
+    pub consumed_by_wait: Option<bool>,
     pub started_at: Option<Option<i64>>,
     pub finished_at: Option<Option<i64>>,
+    pub playbook_run_id: Option<Option<String>>,
 }
 
 impl Storage {
-    /// List sparse global Agent Team role profile overrides ordered by role identifier.
-    pub async fn list_agent_team_role_profiles(
+    /// List sparse global Agent Team agent profile overrides ordered by agent identifier.
+    pub async fn list_agent_team_agent_profiles(
         &self,
-    ) -> Result<Vec<AgentTeamRoleProfileRecord>, CoreError> {
+    ) -> Result<Vec<AgentTeamAgentProfileRecord>, CoreError> {
         let sql = format!(
-            "SELECT {AGENT_TEAM_ROLE_PROFILE_COLUMNS} FROM agent_team_role_profiles \
-             ORDER BY role_id"
+            "SELECT {AGENT_TEAM_AGENT_PROFILE_COLUMNS} FROM agent_team_agent_profiles \
+             ORDER BY agent_id"
         );
         let rows = self.fetch_all_read(sqlx::query(AssertSqlSafe(sql))).await?;
-        rows.iter().map(agent_team_role_profile_from_row).collect()
+        rows.iter().map(agent_team_agent_profile_from_row).collect()
     }
 
-    /// Insert or sparsely update one global Agent Team role profile.
+    /// Insert or sparsely update one global Agent Team agent profile.
     ///
     /// Unspecified (`None`) override fields preserve previously stored values for an existing row;
-    /// use [`Storage::reset_agent_team_role_field_or_row`] to clear individual fields back to `NULL`.
-    pub async fn upsert_agent_team_role_profile(
+    /// use [`Storage::reset_agent_team_agent_field_or_row`] to clear individual fields back to
+    /// `NULL`.
+    pub async fn upsert_agent_team_agent_profile(
         &self,
-        input: &AgentTeamRoleUpsertInput,
+        input: &AgentTeamAgentUpsertInput,
         updated_at: i64,
-    ) -> Result<AgentTeamRoleProfileRecord, CoreError> {
-        let role_id = input.role_id.trim();
-        if role_id.is_empty() {
+    ) -> Result<AgentTeamAgentProfileRecord, CoreError> {
+        let agent_id = input.agent_id.trim();
+        if agent_id.is_empty() {
             return Err(CoreError::InvalidInput(
-                "agent_team role_id must not be empty".to_owned(),
+                "agent_team agent_id must not be empty".to_owned(),
             ));
         }
-        let builtin = BUILTIN_ROLE_IDS.contains(&role_id);
+        let builtin = BUILTIN_AGENT_IDS.contains(&agent_id);
         let display_name = if builtin {
             None
         } else {
@@ -140,21 +197,21 @@ impl Storage {
 
         let mut transaction = self.begin_write().await?;
         sqlx::query(
-            "INSERT INTO agent_team_role_profiles \
-             (role_id, display_name, provider, model, reasoning_effort, \
+            "INSERT INTO agent_team_agent_profiles \
+             (agent_id, display_name, provider, model, reasoning_effort, \
               permission_policy, prefer_heterogeneous, system_prompt, updated_at) \
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) \
-             ON CONFLICT(role_id) DO UPDATE SET \
-             display_name = COALESCE(excluded.display_name, agent_team_role_profiles.display_name), \
-             provider = COALESCE(excluded.provider, agent_team_role_profiles.provider), \
-             model = COALESCE(excluded.model, agent_team_role_profiles.model), \
-             reasoning_effort = COALESCE(excluded.reasoning_effort, agent_team_role_profiles.reasoning_effort), \
-             permission_policy = COALESCE(excluded.permission_policy, agent_team_role_profiles.permission_policy), \
-             prefer_heterogeneous = COALESCE(excluded.prefer_heterogeneous, agent_team_role_profiles.prefer_heterogeneous), \
-             system_prompt = COALESCE(excluded.system_prompt, agent_team_role_profiles.system_prompt), \
+             ON CONFLICT(agent_id) DO UPDATE SET \
+             display_name = COALESCE(excluded.display_name, agent_team_agent_profiles.display_name), \
+             provider = COALESCE(excluded.provider, agent_team_agent_profiles.provider), \
+             model = COALESCE(excluded.model, agent_team_agent_profiles.model), \
+             reasoning_effort = COALESCE(excluded.reasoning_effort, agent_team_agent_profiles.reasoning_effort), \
+             permission_policy = COALESCE(excluded.permission_policy, agent_team_agent_profiles.permission_policy), \
+             prefer_heterogeneous = COALESCE(excluded.prefer_heterogeneous, agent_team_agent_profiles.prefer_heterogeneous), \
+             system_prompt = COALESCE(excluded.system_prompt, agent_team_agent_profiles.system_prompt), \
              updated_at = excluded.updated_at",
         )
-        .bind(role_id)
+        .bind(agent_id)
         .bind(display_name)
         .bind(input.provider.as_deref())
         .bind(input.model.as_deref())
@@ -167,113 +224,126 @@ impl Storage {
         .await?;
 
         let select_sql = format!(
-            "SELECT {AGENT_TEAM_ROLE_PROFILE_COLUMNS} FROM agent_team_role_profiles \
-             WHERE role_id = ?"
+            "SELECT {AGENT_TEAM_AGENT_PROFILE_COLUMNS} FROM agent_team_agent_profiles \
+             WHERE agent_id = ?"
         );
         let row = sqlx::query(AssertSqlSafe(select_sql))
-            .bind(role_id)
+            .bind(agent_id)
             .fetch_one(&mut *transaction)
             .await?;
-        let record = agent_team_role_profile_from_row(&row)?;
+        let record = agent_team_agent_profile_from_row(&row)?;
         transaction.commit().await?;
         Ok(record)
     }
 
-    /// Delete one global Agent Team role profile row, returning whether a row was removed.
-    pub async fn delete_agent_team_role_profile(&self, role_id: &str) -> Result<bool, CoreError> {
+    /// Delete one global Agent Team agent profile row, returning whether a row was removed.
+    pub async fn delete_agent_team_agent_profile(&self, agent_id: &str) -> Result<bool, CoreError> {
         crate::metrics::global().record_persist_tx();
-        let affected = sqlx::query("DELETE FROM agent_team_role_profiles WHERE role_id = ?")
-            .bind(role_id.trim())
+        let affected = sqlx::query("DELETE FROM agent_team_agent_profiles WHERE agent_id = ?")
+            .bind(agent_id.trim())
             .execute(&self.write_pool)
             .await?
             .rows_affected();
         Ok(affected > 0)
     }
 
-    /// Reset either one sparse field of a role row, one complete role row, or every built-in role
-    /// row.
+    /// Reset either one sparse field of an agent row, one complete agent row, or every built-in
+    /// agent row.
     ///
     /// When resetting an individual field leaves every sparse override column `NULL`, the empty
     /// row is automatically deleted.
-    pub async fn reset_agent_team_role_field_or_row(
+    pub async fn reset_agent_team_agent_field_or_row(
         &self,
-        role_id: Option<&str>,
-        field: Option<AgentTeamRoleProfileField>,
+        agent_id: Option<&str>,
+        field: Option<AgentTeamAgentProfileField>,
         updated_at: i64,
     ) -> Result<u64, CoreError> {
         let mut transaction = self.begin_write().await?;
 
-        let affected = match (role_id, field) {
+        let affected = match (agent_id, field) {
             (None, _) => sqlx::query(
-                "DELETE FROM agent_team_role_profiles \
-                 WHERE role_id IN (?, ?, ?, ?)",
+                "DELETE FROM agent_team_agent_profiles \
+                 WHERE agent_id IN (?, ?, ?, ?)",
             )
-            .bind(BUILTIN_ROLE_IDS[0])
-            .bind(BUILTIN_ROLE_IDS[1])
-            .bind(BUILTIN_ROLE_IDS[2])
-            .bind(BUILTIN_ROLE_IDS[3])
+            .bind(BUILTIN_AGENT_IDS[0])
+            .bind(BUILTIN_AGENT_IDS[1])
+            .bind(BUILTIN_AGENT_IDS[2])
+            .bind(BUILTIN_AGENT_IDS[3])
             .execute(&mut *transaction)
             .await?
             .rows_affected(),
-            (Some(role_id), None) => {
-                sqlx::query("DELETE FROM agent_team_role_profiles WHERE role_id = ?")
-                    .bind(role_id.trim())
+            (Some(agent_id), None) => {
+                sqlx::query("DELETE FROM agent_team_agent_profiles WHERE agent_id = ?")
+                    .bind(agent_id.trim())
                     .execute(&mut *transaction)
                     .await?
                     .rows_affected()
             }
-            (Some(role_id), Some(field)) => {
-                let role_id = role_id.trim();
+            (Some(agent_id), Some(field)) => {
+                let agent_id = agent_id.trim();
                 let update_sql = match field {
-                    AgentTeamRoleProfileField::DisplayName => {
-                        "UPDATE agent_team_role_profiles SET display_name = NULL, updated_at = ? \
-                         WHERE role_id = ?"
+                    AgentTeamAgentProfileField::DisplayName => {
+                        "UPDATE agent_team_agent_profiles SET display_name = NULL, updated_at = ? \
+                         WHERE agent_id = ?"
                     }
-                    AgentTeamRoleProfileField::Provider => {
-                        "UPDATE agent_team_role_profiles SET provider = NULL, updated_at = ? \
-                         WHERE role_id = ?"
+                    AgentTeamAgentProfileField::Provider => {
+                        "UPDATE agent_team_agent_profiles SET provider = NULL, updated_at = ? \
+                         WHERE agent_id = ?"
                     }
-                    AgentTeamRoleProfileField::Model => {
-                        "UPDATE agent_team_role_profiles SET model = NULL, updated_at = ? \
-                         WHERE role_id = ?"
+                    AgentTeamAgentProfileField::Model => {
+                        "UPDATE agent_team_agent_profiles SET model = NULL, updated_at = ? \
+                         WHERE agent_id = ?"
                     }
-                    AgentTeamRoleProfileField::ReasoningEffort => {
-                        "UPDATE agent_team_role_profiles SET reasoning_effort = NULL, updated_at = ? \
-                         WHERE role_id = ?"
+                    AgentTeamAgentProfileField::ReasoningEffort => {
+                        "UPDATE agent_team_agent_profiles \
+                         SET reasoning_effort = NULL, updated_at = ? \
+                         WHERE agent_id = ?"
                     }
-                    AgentTeamRoleProfileField::PermissionPolicy => {
-                        "UPDATE agent_team_role_profiles SET permission_policy = NULL, updated_at = ? \
-                         WHERE role_id = ?"
+                    AgentTeamAgentProfileField::PermissionPolicy => {
+                        "UPDATE agent_team_agent_profiles \
+                         SET permission_policy = NULL, updated_at = ? \
+                         WHERE agent_id = ?"
                     }
-                    AgentTeamRoleProfileField::PreferHeterogeneous => {
-                        "UPDATE agent_team_role_profiles \
+                    AgentTeamAgentProfileField::PreferHeterogeneous => {
+                        "UPDATE agent_team_agent_profiles \
                          SET prefer_heterogeneous = NULL, updated_at = ? \
-                         WHERE role_id = ?"
+                         WHERE agent_id = ?"
                     }
-                    AgentTeamRoleProfileField::SystemPrompt => {
-                        "UPDATE agent_team_role_profiles SET system_prompt = NULL, updated_at = ? \
-                         WHERE role_id = ?"
+                    AgentTeamAgentProfileField::SystemPrompt => {
+                        "UPDATE agent_team_agent_profiles SET system_prompt = NULL, updated_at = ? \
+                         WHERE agent_id = ?"
+                    }
+                    AgentTeamAgentProfileField::CanDelegate => {
+                        "UPDATE agent_team_agent_profiles SET can_delegate = NULL, updated_at = ? \
+                         WHERE agent_id = ?"
+                    }
+                    AgentTeamAgentProfileField::MaxChildDepth => {
+                        "UPDATE agent_team_agent_profiles \
+                         SET max_child_depth = NULL, updated_at = ? \
+                         WHERE agent_id = ?"
                     }
                 };
                 let updated = sqlx::query(update_sql)
                     .bind(updated_at)
-                    .bind(role_id)
+                    .bind(agent_id)
                     .execute(&mut *transaction)
                     .await?
                     .rows_affected();
                 if updated > 0 {
                     sqlx::query(
-                        "DELETE FROM agent_team_role_profiles \
-                         WHERE role_id = ? \
+                        "DELETE FROM agent_team_agent_profiles \
+                         WHERE agent_id = ? \
                            AND display_name IS NULL \
                            AND provider IS NULL \
                            AND model IS NULL \
                            AND reasoning_effort IS NULL \
                            AND permission_policy IS NULL \
                            AND prefer_heterogeneous IS NULL \
-                           AND system_prompt IS NULL",
+                           AND system_prompt IS NULL \
+                           AND can_delegate IS NULL \
+                           AND max_child_depth IS NULL",
                     )
-                    .bind(role_id)
+                    .bind(agent_id)
                     .execute(&mut *transaction)
                     .await?;
                 }
@@ -285,201 +355,241 @@ impl Storage {
         Ok(affected)
     }
 
-    /// Persist a new Agent Team child run attached to a parent thread.
-    pub async fn insert_agent_team_run(&self, run: &AgentTeamRunSummary) -> Result<(), CoreError> {
+    /// Persist a new Agent Team worker attached to a parent thread.
+    pub async fn insert_agent_team_worker(
+        &self,
+        worker: &AgentTeamWorkerSummary,
+    ) -> Result<(), CoreError> {
         crate::metrics::global().record_persist_tx();
         let mut connection = self.write_pool.acquire().await?;
-        insert_agent_team_run_on(&mut connection, run).await
+        insert_agent_team_worker_on(&mut connection, worker).await
     }
 
-    /// Look up one Agent Team child run by identifier.
-    pub async fn get_agent_team_run(
+    /// Look up one Agent Team worker by identifier.
+    pub async fn get_agent_team_worker(
         &self,
-        run_id: &str,
-    ) -> Result<Option<AgentTeamRunSummary>, CoreError> {
-        let sql =
-            format!("SELECT {AGENT_TEAM_RUN_COLUMNS} FROM proj_agent_team_runs WHERE run_id = ?");
+        worker_id: &str,
+    ) -> Result<Option<AgentTeamWorkerSummary>, CoreError> {
+        let sql = format!(
+            "SELECT {AGENT_TEAM_WORKER_COLUMNS} FROM proj_agent_team_workers WHERE worker_id = ?"
+        );
         let rows = self
-            .fetch_all_read(sqlx::query(AssertSqlSafe(sql)).bind(run_id))
+            .fetch_all_read(sqlx::query(AssertSqlSafe(sql)).bind(worker_id))
             .await?;
-        rows.first().map(agent_team_run_from_row).transpose()
+        rows.first().map(agent_team_worker_from_row).transpose()
     }
 
-    /// List every Agent Team child run of one parent thread, oldest first.
-    pub async fn list_agent_team_runs(
+    /// List every Agent Team worker of one parent thread, oldest first.
+    pub async fn list_agent_team_workers(
         &self,
         parent_thread_id: &str,
-    ) -> Result<Vec<AgentTeamRunSummary>, CoreError> {
+    ) -> Result<Vec<AgentTeamWorkerSummary>, CoreError> {
         let sql = format!(
-            "SELECT {AGENT_TEAM_RUN_COLUMNS} FROM proj_agent_team_runs \
-             WHERE parent_thread_id = ? ORDER BY created_at ASC, run_id ASC"
+            "SELECT {AGENT_TEAM_WORKER_COLUMNS} FROM proj_agent_team_workers \
+             WHERE parent_thread_id = ? ORDER BY created_at ASC, worker_id ASC"
         );
         let rows = self
             .fetch_all_read(sqlx::query(AssertSqlSafe(sql)).bind(parent_thread_id))
             .await?;
-        rows.iter().map(agent_team_run_from_row).collect()
+        rows.iter().map(agent_team_worker_from_row).collect()
     }
 
-    /// List every direct child Agent Team run spawned by one delegating run, oldest first.
-    pub async fn list_agent_team_child_runs(
+    /// List every direct child Agent Team worker spawned by one delegating worker, oldest first.
+    pub async fn list_agent_team_child_workers(
         &self,
         parent_thread_id: &str,
-        parent_run_id: &str,
-    ) -> Result<Vec<AgentTeamRunSummary>, CoreError> {
+        parent_worker_id: &str,
+    ) -> Result<Vec<AgentTeamWorkerSummary>, CoreError> {
         let sql = format!(
-            "SELECT {AGENT_TEAM_RUN_COLUMNS} FROM proj_agent_team_runs \
-             WHERE parent_thread_id = ? AND parent_run_id = ? \
-             ORDER BY created_at ASC, run_id ASC"
+            "SELECT {AGENT_TEAM_WORKER_COLUMNS} FROM proj_agent_team_workers \
+             WHERE parent_thread_id = ? AND parent_worker_id = ? \
+             ORDER BY created_at ASC, worker_id ASC"
         );
         let rows = self
             .fetch_all_read(
                 sqlx::query(AssertSqlSafe(sql))
                     .bind(parent_thread_id)
-                    .bind(parent_run_id),
+                    .bind(parent_worker_id),
             )
             .await?;
-        rows.iter().map(agent_team_run_from_row).collect()
+        rows.iter().map(agent_team_worker_from_row).collect()
     }
 
-    /// List currently active Agent Team child runs of one parent thread, oldest first.
-    pub async fn list_active_agent_team_runs(
+    /// List currently active Agent Team workers of one parent thread, oldest first.
+    pub async fn list_active_agent_team_workers(
         &self,
         parent_thread_id: &str,
-    ) -> Result<Vec<AgentTeamRunSummary>, CoreError> {
+    ) -> Result<Vec<AgentTeamWorkerSummary>, CoreError> {
         let sql = format!(
-            "SELECT {AGENT_TEAM_RUN_COLUMNS} FROM proj_agent_team_runs \
+            "SELECT {AGENT_TEAM_WORKER_COLUMNS} FROM proj_agent_team_workers \
              WHERE parent_thread_id = ? \
                AND status IN ('preparing', 'running', 'waiting_approval') \
-             ORDER BY created_at ASC, run_id ASC"
+             ORDER BY created_at ASC, worker_id ASC"
         );
         let rows = self
             .fetch_all_read(sqlx::query(AssertSqlSafe(sql)).bind(parent_thread_id))
             .await?;
-        rows.iter().map(agent_team_run_from_row).collect()
+        rows.iter().map(agent_team_worker_from_row).collect()
     }
 
-    /// List queued Agent Team child runs of one parent thread in FIFO order.
-    pub async fn list_queued_agent_team_runs(
+    /// List queued Agent Team workers of one parent thread in FIFO order.
+    pub async fn list_queued_agent_team_workers(
         &self,
         parent_thread_id: &str,
-    ) -> Result<Vec<AgentTeamRunSummary>, CoreError> {
+    ) -> Result<Vec<AgentTeamWorkerSummary>, CoreError> {
         let sql = format!(
-            "SELECT {AGENT_TEAM_RUN_COLUMNS} FROM proj_agent_team_runs \
+            "SELECT {AGENT_TEAM_WORKER_COLUMNS} FROM proj_agent_team_workers \
              WHERE parent_thread_id = ? AND status = 'queued' \
-             ORDER BY created_at ASC, run_id ASC"
+             ORDER BY created_at ASC, worker_id ASC"
         );
         let rows = self
             .fetch_all_read(sqlx::query(AssertSqlSafe(sql)).bind(parent_thread_id))
             .await?;
-        rows.iter().map(agent_team_run_from_row).collect()
+        rows.iter().map(agent_team_worker_from_row).collect()
     }
 
-    /// Atomically apply a partial patch to one Agent Team child run and return the updated row.
-    pub async fn update_agent_team_run(
+    /// Atomically apply a partial patch to one Agent Team worker and return the updated row.
+    pub async fn update_agent_team_worker(
         &self,
-        run_id: &str,
-        patch: &AgentTeamRunPatch,
-    ) -> Result<Option<AgentTeamRunSummary>, CoreError> {
+        worker_id: &str,
+        patch: &AgentTeamWorkerPatch,
+    ) -> Result<Option<AgentTeamWorkerSummary>, CoreError> {
         let mut transaction = self.begin_write().await?;
-        let select_sql =
-            format!("SELECT {AGENT_TEAM_RUN_COLUMNS} FROM proj_agent_team_runs WHERE run_id = ?");
+        let select_sql = format!(
+            "SELECT {AGENT_TEAM_WORKER_COLUMNS} FROM proj_agent_team_workers \
+             WHERE worker_id = ?"
+        );
         let Some(row) = sqlx::query(AssertSqlSafe(select_sql))
-            .bind(run_id)
+            .bind(worker_id)
             .fetch_optional(&mut *transaction)
             .await?
         else {
             transaction.commit().await?;
             return Ok(None);
         };
-        let mut run = agent_team_run_from_row(&row)?;
-        apply_agent_team_run_patch(&mut run, patch);
+        let mut worker = agent_team_worker_from_row(&row)?;
+        apply_agent_team_worker_patch(&mut worker, patch);
 
-        let merge_conflict_json = match &run.merge_conflict {
+        let merge_conflict_json = match &worker.merge_conflict {
             Some(conflict) => Some(serde_json::to_string(conflict)?),
             None => None,
         };
-        let usage_json = match &run.usage {
+        let usage_json = match &worker.usage {
             Some(usage) => Some(serde_json::to_string(usage)?),
             None => None,
         };
-        let changed_files_json = serde_json::to_string(&run.changed_files)?;
+        let total_usage_json = match &worker.total_usage {
+            Some(usage) => Some(serde_json::to_string(usage)?),
+            None => None,
+        };
+        let changed_files_json = serde_json::to_string(&worker.changed_files)?;
+        let verification_results_json = serde_json::to_string(&worker.verification_results)?;
 
         sqlx::query(
-            "UPDATE proj_agent_team_runs SET \
-             title = ?, provider = ?, provider_session_id = ?, model = ?, reasoning_effort = ?, \
-             permission_policy = ?, isolation_mode = ?, workspace_id = ?, worktree_branch = ?, \
-             worktree_merge_state = ?, merge_conflict_json = ?, status = ?, verdict = ?, \
-             result_summary = ?, error_code = ?, error_message = ?, usage_json = ?, \
-             changed_files_json = ?, review_round = ?, summarized_to_lead = ?, started_at = ?, \
-             finished_at = ? \
-             WHERE run_id = ?",
+            "UPDATE proj_agent_team_workers SET \
+             agent_id = ?, title = ?, provider = ?, provider_session_id = ?, model = ?, \
+             reasoning_effort = ?, permission_policy = ?, isolation_mode = ?, workspace_id = ?, \
+             worktree_branch = ?, worktree_merge_state = ?, merge_conflict_json = ?, status = ?, \
+             verdict = ?, result_summary = ?, error_code = ?, error_message = ?, usage_json = ?, \
+             total_usage_json = ?, changed_files_json = ?, verification_results_json = ?, \
+             routing_note = ?, review_round = ?, summarized_to_lead = ?, consumed_by_wait = ?, \
+             started_at = ?, finished_at = ?, playbook_run_id = ? \
+             WHERE worker_id = ?",
         )
-        .bind(&run.title)
-        .bind(&run.provider)
-        .bind(run.provider_session_id.as_deref())
-        .bind(&run.model)
-        .bind(run.reasoning_effort.as_deref())
-        .bind(run.permission_policy.as_str())
-        .bind(run.isolation_mode.as_str())
-        .bind(&run.workspace_id)
-        .bind(run.worktree_branch.as_deref())
-        .bind(run.worktree_merge_state.as_str())
+        .bind(worker.agent_id.as_deref())
+        .bind(&worker.title)
+        .bind(&worker.provider)
+        .bind(worker.provider_session_id.as_deref())
+        .bind(&worker.model)
+        .bind(worker.reasoning_effort.as_deref())
+        .bind(worker.permission_policy.as_str())
+        .bind(worker.isolation_mode.as_str())
+        .bind(&worker.workspace_id)
+        .bind(worker.worktree_branch.as_deref())
+        .bind(worker.worktree_merge_state.as_str())
         .bind(merge_conflict_json.as_deref())
-        .bind(run.status.as_str())
-        .bind(run.verdict.map(|verdict| verdict.as_str()))
-        .bind(run.result_summary.as_deref())
-        .bind(run.error_code.as_deref())
-        .bind(run.error_message.as_deref())
+        .bind(worker.status.as_str())
+        .bind(worker.verdict.map(|verdict| verdict.as_str()))
+        .bind(worker.result_summary.as_deref())
+        .bind(worker.error_code.as_deref())
+        .bind(worker.error_message.as_deref())
         .bind(usage_json.as_deref())
+        .bind(total_usage_json.as_deref())
         .bind(&changed_files_json)
-        .bind(i64::from(run.review_round))
-        .bind(i64::from(run.summarized_to_lead))
-        .bind(run.started_at)
-        .bind(run.finished_at)
-        .bind(run_id)
+        .bind(&verification_results_json)
+        .bind(worker.routing_note.as_deref())
+        .bind(i64::from(worker.review_round))
+        .bind(i64::from(worker.summarized_to_lead))
+        .bind(i64::from(worker.consumed_by_wait))
+        .bind(worker.started_at)
+        .bind(worker.finished_at)
+        .bind(worker.playbook_run_id.as_deref())
+        .bind(worker_id)
         .execute(&mut *transaction)
         .await?;
 
         transaction.commit().await?;
-        Ok(Some(run))
+        Ok(Some(worker))
     }
 
-    /// Append one ordered trace item to an Agent Team child run and atomically advance its
-    /// `item_count` and `last_sequence` counters in the same transaction.
-    pub async fn append_agent_team_item(
+    /// Mark one worker result as consumed by an `agent_team_wait` caller.
+    pub async fn mark_agent_team_worker_consumed_by_wait(
         &self,
-        run_id: &str,
-        kind: AgentTeamItemKind,
+        worker_id: &str,
+    ) -> Result<Option<AgentTeamWorkerSummary>, CoreError> {
+        self.update_agent_team_worker(
+            worker_id,
+            &AgentTeamWorkerPatch {
+                consumed_by_wait: Some(true),
+                ..AgentTeamWorkerPatch::default()
+            },
+        )
+        .await
+    }
+
+    /// Append one ordered legacy trace item to an Agent Team worker and atomically advance its
+    /// `item_count` and `last_sequence` counters in the same transaction.
+    pub async fn append_agent_team_worker_item(
+        &self,
+        worker_id: &str,
+        kind: AgentTeamWorkerItemKind,
         text: &str,
         tool_name: Option<&str>,
         created_at: i64,
-    ) -> Result<AgentTeamRunItem, CoreError> {
+    ) -> Result<AgentTeamWorkerItem, CoreError> {
         let mut transaction = self.begin_write().await?;
-        let item =
-            insert_agent_team_item_on(&mut transaction, run_id, kind, text, tool_name, created_at)
-                .await?;
+        let item = insert_agent_team_worker_item_on(
+            &mut transaction,
+            worker_id,
+            kind,
+            text,
+            tool_name,
+            created_at,
+        )
+        .await?;
         transaction.commit().await?;
         Ok(item)
     }
 
-    /// Read one page of trace items for an Agent Team child run strictly after `after_sequence`.
+    /// Read one page of legacy trace items for an Agent Team worker strictly after
+    /// `after_sequence`.
     ///
     /// Returns `(items, has_more)` ordered by ascending `sequence`.
-    pub async fn list_agent_team_items(
+    pub async fn list_agent_team_worker_items(
         &self,
-        run_id: &str,
+        worker_id: &str,
         after_sequence: i64,
         limit: u32,
-    ) -> Result<(Vec<AgentTeamRunItem>, bool), CoreError> {
+    ) -> Result<(Vec<AgentTeamWorkerItem>, bool), CoreError> {
         let fetch_limit = i64::from(limit).saturating_add(1);
         let sql = format!(
-            "SELECT {AGENT_TEAM_ITEM_COLUMNS} FROM proj_agent_team_items \
-             WHERE run_id = ? AND sequence > ? ORDER BY sequence ASC LIMIT ?"
+            "SELECT {AGENT_TEAM_WORKER_ITEM_COLUMNS} FROM proj_agent_team_items \
+             WHERE worker_id = ? AND sequence > ? ORDER BY sequence ASC LIMIT ?"
         );
         let rows = self
             .fetch_all_read(
                 sqlx::query(AssertSqlSafe(sql))
-                    .bind(run_id)
+                    .bind(worker_id)
                     .bind(after_sequence)
                     .bind(fetch_limit),
             )
@@ -489,9 +599,150 @@ impl Storage {
         let items = rows
             .iter()
             .take(page_size)
-            .map(agent_team_item_from_row)
+            .map(agent_team_worker_item_from_row)
             .collect::<Result<Vec<_>, _>>()?;
         Ok((items, has_more))
+    }
+
+    /// Insert a new structured worker turn, rejecting a duplicate turn identifier.
+    ///
+    /// Follow-up turns use distinct turn identifiers so earlier turns stay untouched.
+    pub async fn insert_agent_team_worker_turn(
+        &self,
+        turn: &AgentTeamWorkerTurn,
+    ) -> Result<AgentTeamWorkerTurn, CoreError> {
+        let mut transaction = self.begin_write().await?;
+        let persisted = write_agent_team_worker_turn_on(&mut transaction, turn, false).await?;
+        transaction.commit().await?;
+        Ok(persisted)
+    }
+
+    /// Insert a new structured worker turn or update an existing row with the same turn_id.
+    pub async fn upsert_agent_team_worker_turn(
+        &self,
+        turn: &AgentTeamWorkerTurn,
+    ) -> Result<AgentTeamWorkerTurn, CoreError> {
+        let mut transaction = self.begin_write().await?;
+        let persisted = write_agent_team_worker_turn_on(&mut transaction, turn, true).await?;
+        transaction.commit().await?;
+        Ok(persisted)
+    }
+
+    /// Update an existing structured worker turn, returning `None` when it does not exist.
+    pub async fn update_agent_team_worker_turn(
+        &self,
+        turn: &AgentTeamWorkerTurn,
+    ) -> Result<Option<AgentTeamWorkerTurn>, CoreError> {
+        let mut transaction = self.begin_write().await?;
+        let existing: Option<String> = sqlx::query_scalar(
+            "SELECT worker_id FROM proj_agent_team_worker_turns WHERE turn_id = ?",
+        )
+        .bind(&turn.turn_id)
+        .fetch_optional(&mut *transaction)
+        .await?;
+        let Some(existing_worker_id) = existing else {
+            transaction.commit().await?;
+            return Ok(None);
+        };
+        if existing_worker_id != turn.worker_id {
+            return Err(CoreError::InvalidInput(format!(
+                "worker turn `{}` belongs to worker `{existing_worker_id}`",
+                turn.turn_id
+            )));
+        }
+        let persisted = write_agent_team_worker_turn_on(&mut transaction, turn, true).await?;
+        transaction.commit().await?;
+        Ok(Some(persisted))
+    }
+
+    /// Look up one structured worker turn by worker and turn identifier.
+    pub async fn get_agent_team_worker_turn(
+        &self,
+        worker_id: &str,
+        turn_id: &str,
+    ) -> Result<Option<AgentTeamWorkerTurn>, CoreError> {
+        let sql = format!(
+            "SELECT {AGENT_TEAM_WORKER_TURN_COLUMNS} FROM proj_agent_team_worker_turns \
+             WHERE worker_id = ? AND turn_id = ?"
+        );
+        let rows = self
+            .fetch_all_read(
+                sqlx::query(AssertSqlSafe(sql))
+                    .bind(worker_id)
+                    .bind(turn_id),
+            )
+            .await?;
+        rows.first()
+            .map(agent_team_worker_turn_from_row)
+            .transpose()
+    }
+
+    /// List every structured turn of one Agent Team worker in ordinal order.
+    pub async fn list_agent_team_worker_turns(
+        &self,
+        worker_id: &str,
+    ) -> Result<Vec<AgentTeamWorkerTurn>, CoreError> {
+        let sql = format!(
+            "SELECT {AGENT_TEAM_WORKER_TURN_COLUMNS} FROM proj_agent_team_worker_turns \
+             WHERE worker_id = ? ORDER BY ordinal ASC, created_at ASC, turn_id ASC"
+        );
+        let rows = self
+            .fetch_all_read(sqlx::query(AssertSqlSafe(sql)).bind(worker_id))
+            .await?;
+        rows.iter().map(agent_team_worker_turn_from_row).collect()
+    }
+
+    /// Persist a new Agent Team playbook run attached to a thread.
+    pub async fn insert_agent_team_playbook_run(
+        &self,
+        run: &AgentTeamPlaybookRun,
+    ) -> Result<(), CoreError> {
+        crate::metrics::global().record_persist_tx();
+        let mut connection = self.write_pool.acquire().await?;
+        insert_agent_team_playbook_run_on(&mut connection, run).await
+    }
+
+    /// Look up one Agent Team playbook run by identifier.
+    pub async fn get_agent_team_playbook_run(
+        &self,
+        playbook_run_id: &str,
+    ) -> Result<Option<AgentTeamPlaybookRun>, CoreError> {
+        let sql = format!(
+            "SELECT {AGENT_TEAM_PLAYBOOK_RUN_COLUMNS} FROM proj_agent_team_playbook_runs \
+             WHERE playbook_run_id = ?"
+        );
+        let rows = self
+            .fetch_all_read(sqlx::query(AssertSqlSafe(sql)).bind(playbook_run_id))
+            .await?;
+        rows.first()
+            .map(agent_team_playbook_run_from_row)
+            .transpose()
+    }
+
+    /// List every Agent Team playbook run attached to one thread, oldest first.
+    pub async fn list_agent_team_playbook_runs(
+        &self,
+        thread_id: &str,
+    ) -> Result<Vec<AgentTeamPlaybookRun>, CoreError> {
+        let sql = format!(
+            "SELECT {AGENT_TEAM_PLAYBOOK_RUN_COLUMNS} FROM proj_agent_team_playbook_runs \
+             WHERE thread_id = ? ORDER BY started_at ASC, playbook_run_id ASC"
+        );
+        let rows = self
+            .fetch_all_read(sqlx::query(AssertSqlSafe(sql)).bind(thread_id))
+            .await?;
+        rows.iter().map(agent_team_playbook_run_from_row).collect()
+    }
+
+    /// Replace the mutable state of one persisted Agent Team playbook run.
+    pub async fn update_agent_team_playbook_run(
+        &self,
+        run: &AgentTeamPlaybookRun,
+    ) -> Result<Option<AgentTeamPlaybookRun>, CoreError> {
+        let mut transaction = self.begin_write().await?;
+        let updated = update_agent_team_playbook_run_on(&mut transaction, run).await?;
+        transaction.commit().await?;
+        Ok(updated)
     }
 
     /// Read the persisted global Agent Team policy, defaulting when the row is missing.
@@ -591,42 +842,55 @@ pub(crate) fn agent_team_policy_from_row(row: &SqliteRow) -> Result<AgentTeamPol
     })
 }
 
-/// Decode one row of `proj_agent_team_runs` selected with [`AGENT_TEAM_RUN_COLUMNS`].
-pub(crate) fn agent_team_run_from_row(row: &SqliteRow) -> Result<AgentTeamRunSummary, CoreError> {
-    let merge_conflict = match row.try_get::<Option<String>, _>("merge_conflict_json")? {
-        Some(raw) if !raw.trim().is_empty() => Some(serde_json::from_str::<MergeConflict>(&raw)?),
-        _ => None,
-    };
-    let task_packet = serde_json::from_str::<AgentTeamTaskPacket>(
+fn parse_optional_json<T: serde::de::DeserializeOwned>(
+    raw: Option<String>,
+) -> Result<Option<T>, CoreError> {
+    match raw {
+        Some(raw) if !raw.trim().is_empty() => Ok(Some(serde_json::from_str::<T>(&raw)?)),
+        _ => Ok(None),
+    }
+}
+
+fn parse_json_vec<T: serde::de::DeserializeOwned>(
+    raw: Option<String>,
+) -> Result<Vec<T>, CoreError> {
+    match raw {
+        Some(raw) if !raw.trim().is_empty() => Ok(serde_json::from_str::<Vec<T>>(&raw)?),
+        _ => Ok(Vec::new()),
+    }
+}
+
+/// Decode one row of `proj_agent_team_workers` selected with [`AGENT_TEAM_WORKER_COLUMNS`].
+pub(crate) fn agent_team_worker_from_row(
+    row: &SqliteRow,
+) -> Result<AgentTeamWorkerSummary, CoreError> {
+    let merge_conflict = parse_optional_json::<MergeConflict>(row.try_get("merge_conflict_json")?)?;
+    let task_packet = serde_json::from_str::<braid_protocol::agent_team::AgentTeamTaskPacket>(
         &row.try_get::<String, _>("task_packet_json")?,
     )?;
     let verdict = match row.try_get::<Option<String>, _>("verdict")? {
         Some(raw) if !raw.trim().is_empty() => Some(decode_wire_enum::<AgentTeamVerdict>(&raw)?),
         _ => None,
     };
-    let usage = match row.try_get::<Option<String>, _>("usage_json")? {
-        Some(raw) if !raw.trim().is_empty() => Some(serde_json::from_str::<TurnUsage>(&raw)?),
-        _ => None,
-    };
-    let changed_files_raw: String = row.try_get("changed_files_json")?;
-    let changed_files = if changed_files_raw.trim().is_empty() {
-        Vec::new()
-    } else {
-        serde_json::from_str::<Vec<ToolFileChange>>(&changed_files_raw)?
-    };
+    let usage = parse_optional_json::<TurnUsage>(row.try_get("usage_json")?)?;
+    let total_usage = parse_optional_json::<TurnUsage>(row.try_get("total_usage_json")?)?;
+    let changed_files = parse_json_vec::<ToolFileChange>(row.try_get("changed_files_json")?)?;
+    let verification_results =
+        parse_json_vec::<AgentTeamVerificationResult>(row.try_get("verification_results_json")?)?;
     let review_round = u32::try_from(row.try_get::<i64, _>("review_round")?)
         .map_err(|_| CoreError::Internal("stored review_round must not be negative".to_owned()))?;
     let depth = u32::try_from(row.try_get::<i64, _>("depth")?)
         .map_err(|_| CoreError::Internal("stored depth must not be negative".to_owned()))?;
 
-    Ok(AgentTeamRunSummary {
-        run_id: row.try_get("run_id")?,
+    Ok(AgentTeamWorkerSummary {
+        worker_id: row.try_get("worker_id")?,
+        short_id: row.try_get("short_id")?,
         parent_thread_id: row.try_get("parent_thread_id")?,
         parent_turn_id: row.try_get("parent_turn_id")?,
         trigger_source: decode_wire_enum::<AgentTeamTriggerSource>(
             &row.try_get::<String, _>("trigger_source")?,
         )?,
-        role_id: row.try_get("role_id")?,
+        agent_id: row.try_get("agent_id")?,
         title: row.try_get("title")?,
         provider: row.try_get("provider")?,
         provider_session_id: row.try_get("provider_session_id")?,
@@ -645,29 +909,37 @@ pub(crate) fn agent_team_run_from_row(row: &SqliteRow) -> Result<AgentTeamRunSum
         )?,
         merge_conflict,
         task_packet,
-        status: decode_wire_enum::<AgentTeamRunStatus>(&row.try_get::<String, _>("status")?)?,
+        status: decode_wire_enum::<AgentTeamWorkerStatus>(&row.try_get::<String, _>("status")?)?,
         verdict,
         result_summary: row.try_get("result_summary")?,
         error_code: row.try_get("error_code")?,
         error_message: row.try_get("error_message")?,
         usage,
+        total_usage,
         changed_files,
+        verification_results,
+        routing_note: row.try_get("routing_note")?,
         review_round,
         summarized_to_lead: row.try_get::<i64, _>("summarized_to_lead")? != 0,
+        consumed_by_wait: row.try_get::<i64, _>("consumed_by_wait")? != 0,
         item_count: row.try_get("item_count")?,
+        turn_count: row.try_get("turn_count")?,
         last_sequence: row.try_get("last_sequence")?,
         created_at: row.try_get("created_at")?,
         started_at: row.try_get("started_at")?,
         finished_at: row.try_get("finished_at")?,
-        parent_run_id: row.try_get("parent_run_id")?,
+        parent_worker_id: row.try_get("parent_worker_id")?,
         depth,
         auto_feedback: row.try_get::<i64, _>("auto_feedback")? != 0,
+        playbook_run_id: row.try_get("playbook_run_id")?,
     })
 }
 
-pub(crate) fn agent_team_role_profile_from_row(
+/// Decode one row of `agent_team_agent_profiles` selected with
+/// [`AGENT_TEAM_AGENT_PROFILE_COLUMNS`].
+pub(crate) fn agent_team_agent_profile_from_row(
     row: &SqliteRow,
-) -> Result<AgentTeamRoleProfileRecord, CoreError> {
+) -> Result<AgentTeamAgentProfileRecord, CoreError> {
     let permission_policy = match row.try_get::<Option<String>, _>("permission_policy")? {
         Some(raw) if !raw.trim().is_empty() => {
             Some(decode_wire_enum::<AgentTeamPermissionPolicy>(&raw)?)
@@ -677,9 +949,20 @@ pub(crate) fn agent_team_role_profile_from_row(
     let prefer_heterogeneous = row
         .try_get::<Option<i64>, _>("prefer_heterogeneous")?
         .map(|flag| flag != 0);
+    let can_delegate = row
+        .try_get::<Option<i64>, _>("can_delegate")?
+        .map(|flag| flag != 0);
+    let max_child_depth = row
+        .try_get::<Option<i64>, _>("max_child_depth")?
+        .map(|value| {
+            u32::try_from(value).map_err(|_| {
+                CoreError::Internal("stored max_child_depth must not be negative".to_owned())
+            })
+        })
+        .transpose()?;
 
-    Ok(AgentTeamRoleProfileRecord {
-        role_id: row.try_get("role_id")?,
+    Ok(AgentTeamAgentProfileRecord {
+        agent_id: row.try_get("agent_id")?,
         display_name: row.try_get("display_name")?,
         provider: row.try_get("provider")?,
         model: row.try_get("model")?,
@@ -687,167 +970,269 @@ pub(crate) fn agent_team_role_profile_from_row(
         permission_policy,
         prefer_heterogeneous,
         system_prompt: row.try_get("system_prompt")?,
+        can_delegate,
+        max_child_depth,
         updated_at: row.try_get("updated_at")?,
     })
 }
 
-fn agent_team_item_from_row(row: &SqliteRow) -> Result<AgentTeamRunItem, CoreError> {
-    Ok(AgentTeamRunItem {
-        run_id: row.try_get("run_id")?,
+fn agent_team_worker_item_from_row(row: &SqliteRow) -> Result<AgentTeamWorkerItem, CoreError> {
+    Ok(AgentTeamWorkerItem {
+        worker_id: row.try_get("worker_id")?,
         sequence: row.try_get("sequence")?,
-        kind: decode_wire_enum::<AgentTeamItemKind>(&row.try_get::<String, _>("kind")?)?,
+        kind: decode_wire_enum::<AgentTeamWorkerItemKind>(&row.try_get::<String, _>("kind")?)?,
         text: row.try_get("text")?,
         tool_name: row.try_get("tool_name")?,
         created_at: row.try_get("created_at")?,
     })
 }
 
-fn apply_agent_team_run_patch(run: &mut AgentTeamRunSummary, patch: &AgentTeamRunPatch) {
+/// Decode one row of `proj_agent_team_worker_turns` selected with
+/// [`AGENT_TEAM_WORKER_TURN_COLUMNS`].
+pub(crate) fn agent_team_worker_turn_from_row(
+    row: &SqliteRow,
+) -> Result<AgentTeamWorkerTurn, CoreError> {
+    let user_message =
+        serde_json::from_str::<UserMessage>(&row.try_get::<String, _>("user_message_json")?)?;
+    let items = parse_json_vec::<TurnItem>(row.try_get("items_json")?)?;
+    let tool_calls = parse_json_vec::<ToolCallProgress>(row.try_get("tool_calls_json")?)?;
+    let usage = parse_optional_json::<TurnUsage>(row.try_get("usage_json")?)?;
+    Ok(AgentTeamWorkerTurn {
+        turn_id: row.try_get("turn_id")?,
+        worker_id: row.try_get("worker_id")?,
+        ordinal: row.try_get("ordinal")?,
+        status: decode_wire_enum::<TurnStatus>(&row.try_get::<String, _>("status")?)?,
+        user_message,
+        items,
+        tool_calls,
+        usage,
+        assistant_message: row.try_get("assistant_message")?,
+        reasoning_summary: row.try_get("reasoning_summary")?,
+        error_code: row.try_get("error_code")?,
+        error_message: row.try_get("error_message")?,
+        auth_required: row.try_get::<i64, _>("auth_required")? != 0,
+        created_at: row.try_get("created_at")?,
+        started_at: row.try_get("started_at")?,
+        finished_at: row.try_get("finished_at")?,
+        first_token_at: row.try_get("first_token_at")?,
+    })
+}
+
+/// Decode one row of `proj_agent_team_playbook_runs` selected with
+/// [`AGENT_TEAM_PLAYBOOK_RUN_COLUMNS`].
+pub(crate) fn agent_team_playbook_run_from_row(
+    row: &SqliteRow,
+) -> Result<AgentTeamPlaybookRun, CoreError> {
+    let current_stage_index = u32::try_from(row.try_get::<i64, _>("current_stage_index")?)
+        .map_err(|_| {
+            CoreError::Internal("stored current_stage_index must not be negative".to_owned())
+        })?;
+    let review_round = u32::try_from(row.try_get::<i64, _>("review_round")?)
+        .map_err(|_| CoreError::Internal("stored review_round must not be negative".to_owned()))?;
+    let review_rounds_limit = u32::try_from(row.try_get::<i64, _>("review_rounds_limit")?)
+        .map_err(|_| {
+            CoreError::Internal("stored review_rounds_limit must not be negative".to_owned())
+        })?;
+    let stages = parse_json_vec::<AgentTeamPlaybookStageState>(row.try_get("stages_json")?)?;
+    Ok(AgentTeamPlaybookRun {
+        playbook_run_id: row.try_get("playbook_run_id")?,
+        thread_id: row.try_get("thread_id")?,
+        playbook_id: row.try_get("playbook_id")?,
+        status: decode_wire_enum::<AgentTeamPlaybookRunStatus>(
+            &row.try_get::<String, _>("status")?,
+        )?,
+        current_stage_index,
+        stages,
+        review_round,
+        review_rounds_limit,
+        started_at: row.try_get("started_at")?,
+        updated_at: row.try_get("updated_at")?,
+        completed_at: row.try_get("completed_at")?,
+    })
+}
+
+fn apply_agent_team_worker_patch(
+    worker: &mut AgentTeamWorkerSummary,
+    patch: &AgentTeamWorkerPatch,
+) {
+    if let Some(agent_id) = &patch.agent_id {
+        worker.agent_id = agent_id.clone();
+    }
     if let Some(title) = &patch.title {
-        run.title = title.clone();
+        worker.title = title.clone();
     }
     if let Some(provider) = &patch.provider {
-        run.provider = provider.clone();
+        worker.provider = provider.clone();
     }
     if let Some(provider_session_id) = &patch.provider_session_id {
-        run.provider_session_id = provider_session_id.clone();
+        worker.provider_session_id = provider_session_id.clone();
     }
     if let Some(model) = &patch.model {
-        run.model = model.clone();
+        worker.model = model.clone();
     }
     if let Some(reasoning_effort) = &patch.reasoning_effort {
-        run.reasoning_effort = reasoning_effort.clone();
+        worker.reasoning_effort = reasoning_effort.clone();
     }
     if let Some(permission_policy) = patch.permission_policy {
-        run.permission_policy = permission_policy;
+        worker.permission_policy = permission_policy;
     }
     if let Some(isolation_mode) = patch.isolation_mode {
-        run.isolation_mode = isolation_mode;
+        worker.isolation_mode = isolation_mode;
     }
     if let Some(workspace_id) = &patch.workspace_id {
-        run.workspace_id = workspace_id.clone();
+        worker.workspace_id = workspace_id.clone();
     }
     if let Some(worktree_branch) = &patch.worktree_branch {
-        run.worktree_branch = worktree_branch.clone();
+        worker.worktree_branch = worktree_branch.clone();
     }
     if let Some(worktree_merge_state) = patch.worktree_merge_state {
-        run.worktree_merge_state = worktree_merge_state;
+        worker.worktree_merge_state = worktree_merge_state;
     }
     if let Some(merge_conflict) = &patch.merge_conflict {
-        run.merge_conflict = merge_conflict.clone();
+        worker.merge_conflict = merge_conflict.clone();
     }
     if let Some(status) = patch.status {
-        run.status = status;
+        worker.status = status;
     }
     if let Some(verdict) = patch.verdict {
-        run.verdict = verdict;
+        worker.verdict = verdict;
     }
     if let Some(result_summary) = &patch.result_summary {
-        run.result_summary = result_summary.clone();
+        worker.result_summary = result_summary.clone();
     }
     if let Some(error_code) = &patch.error_code {
-        run.error_code = error_code.clone();
+        worker.error_code = error_code.clone();
     }
     if let Some(error_message) = &patch.error_message {
-        run.error_message = error_message.clone();
+        worker.error_message = error_message.clone();
     }
     if let Some(usage) = &patch.usage {
-        run.usage = usage.clone();
+        worker.usage = usage.clone();
+    }
+    if let Some(total_usage) = &patch.total_usage {
+        worker.total_usage = total_usage.clone();
     }
     if let Some(changed_files) = &patch.changed_files {
-        run.changed_files = changed_files.clone();
+        worker.changed_files = changed_files.clone();
+    }
+    if let Some(verification_results) = &patch.verification_results {
+        worker.verification_results = verification_results.clone();
+    }
+    if let Some(routing_note) = &patch.routing_note {
+        worker.routing_note = routing_note.clone();
     }
     if let Some(review_round) = patch.review_round {
-        run.review_round = review_round;
+        worker.review_round = review_round;
     }
     if let Some(summarized_to_lead) = patch.summarized_to_lead {
-        run.summarized_to_lead = summarized_to_lead;
+        worker.summarized_to_lead = summarized_to_lead;
+    }
+    if let Some(consumed_by_wait) = patch.consumed_by_wait {
+        worker.consumed_by_wait = consumed_by_wait;
     }
     if let Some(started_at) = patch.started_at {
-        run.started_at = started_at;
+        worker.started_at = started_at;
     }
     if let Some(finished_at) = patch.finished_at {
-        run.finished_at = finished_at;
+        worker.finished_at = finished_at;
+    }
+    if let Some(playbook_run_id) = &patch.playbook_run_id {
+        worker.playbook_run_id = playbook_run_id.clone();
     }
 }
 
-/// Persist a new Agent Team child run on a caller-provided connection.
-pub(crate) async fn insert_agent_team_run_on(
+/// Persist a new Agent Team worker on a caller-provided connection.
+pub(crate) async fn insert_agent_team_worker_on(
     connection: &mut SqliteConnection,
-    run: &AgentTeamRunSummary,
+    worker: &AgentTeamWorkerSummary,
 ) -> Result<(), CoreError> {
-    let merge_conflict_json = match &run.merge_conflict {
+    let merge_conflict_json = match &worker.merge_conflict {
         Some(conflict) => Some(serde_json::to_string(conflict)?),
         None => None,
     };
-    let task_packet_json = serde_json::to_string(&run.task_packet)?;
-    let usage_json = match &run.usage {
+    let task_packet_json = serde_json::to_string(&worker.task_packet)?;
+    let usage_json = match &worker.usage {
         Some(usage) => Some(serde_json::to_string(usage)?),
         None => None,
     };
-    let changed_files_json = serde_json::to_string(&run.changed_files)?;
+    let total_usage_json = match &worker.total_usage {
+        Some(usage) => Some(serde_json::to_string(usage)?),
+        None => None,
+    };
+    let changed_files_json = serde_json::to_string(&worker.changed_files)?;
+    let verification_results_json = serde_json::to_string(&worker.verification_results)?;
+    let short_id = resolved_worker_short_id(worker);
 
     sqlx::query(
-        "INSERT INTO proj_agent_team_runs \
-         (run_id, parent_thread_id, parent_turn_id, trigger_source, role_id, title, provider, \
-          provider_session_id, model, reasoning_effort, permission_policy, isolation_mode, \
-          workspace_id, worktree_branch, worktree_merge_state, merge_conflict_json, \
-          task_packet_json, status, verdict, result_summary, error_code, error_message, \
-          usage_json, changed_files_json, review_round, summarized_to_lead, item_count, \
-          last_sequence, created_at, started_at, finished_at, parent_run_id, depth, auto_feedback) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO proj_agent_team_workers \
+         (worker_id, short_id, parent_thread_id, parent_turn_id, trigger_source, agent_id, title, \
+          provider, provider_session_id, model, reasoning_effort, permission_policy, \
+          isolation_mode, workspace_id, worktree_branch, worktree_merge_state, \
+          merge_conflict_json, task_packet_json, status, verdict, result_summary, error_code, \
+          error_message, usage_json, total_usage_json, changed_files_json, \
+          verification_results_json, routing_note, review_round, summarized_to_lead, \
+          consumed_by_wait, item_count, turn_count, last_sequence, created_at, started_at, \
+          finished_at, parent_worker_id, depth, auto_feedback, playbook_run_id) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
-    .bind(&run.run_id)
-    .bind(&run.parent_thread_id)
-    .bind(run.parent_turn_id.as_deref())
-    .bind(run.trigger_source.as_str())
-    .bind(run.role_id.as_deref())
-    .bind(&run.title)
-    .bind(&run.provider)
-    .bind(run.provider_session_id.as_deref())
-    .bind(&run.model)
-    .bind(run.reasoning_effort.as_deref())
-    .bind(run.permission_policy.as_str())
-    .bind(run.isolation_mode.as_str())
-    .bind(&run.workspace_id)
-    .bind(run.worktree_branch.as_deref())
-    .bind(run.worktree_merge_state.as_str())
+    .bind(&worker.worker_id)
+    .bind(&short_id)
+    .bind(&worker.parent_thread_id)
+    .bind(worker.parent_turn_id.as_deref())
+    .bind(worker.trigger_source.as_str())
+    .bind(worker.agent_id.as_deref())
+    .bind(&worker.title)
+    .bind(&worker.provider)
+    .bind(worker.provider_session_id.as_deref())
+    .bind(&worker.model)
+    .bind(worker.reasoning_effort.as_deref())
+    .bind(worker.permission_policy.as_str())
+    .bind(worker.isolation_mode.as_str())
+    .bind(&worker.workspace_id)
+    .bind(worker.worktree_branch.as_deref())
+    .bind(worker.worktree_merge_state.as_str())
     .bind(merge_conflict_json.as_deref())
     .bind(&task_packet_json)
-    .bind(run.status.as_str())
-    .bind(run.verdict.map(|verdict| verdict.as_str()))
-    .bind(run.result_summary.as_deref())
-    .bind(run.error_code.as_deref())
-    .bind(run.error_message.as_deref())
+    .bind(worker.status.as_str())
+    .bind(worker.verdict.map(|verdict| verdict.as_str()))
+    .bind(worker.result_summary.as_deref())
+    .bind(worker.error_code.as_deref())
+    .bind(worker.error_message.as_deref())
     .bind(usage_json.as_deref())
+    .bind(total_usage_json.as_deref())
     .bind(&changed_files_json)
-    .bind(i64::from(run.review_round))
-    .bind(i64::from(run.summarized_to_lead))
-    .bind(run.item_count)
-    .bind(run.last_sequence)
-    .bind(run.created_at)
-    .bind(run.started_at)
-    .bind(run.finished_at)
-    .bind(run.parent_run_id.as_deref())
-    .bind(i64::from(run.depth))
-    .bind(i64::from(run.auto_feedback))
+    .bind(&verification_results_json)
+    .bind(worker.routing_note.as_deref())
+    .bind(i64::from(worker.review_round))
+    .bind(i64::from(worker.summarized_to_lead))
+    .bind(i64::from(worker.consumed_by_wait))
+    .bind(worker.item_count)
+    .bind(worker.turn_count)
+    .bind(worker.last_sequence)
+    .bind(worker.created_at)
+    .bind(worker.started_at)
+    .bind(worker.finished_at)
+    .bind(worker.parent_worker_id.as_deref())
+    .bind(i64::from(worker.depth))
+    .bind(i64::from(worker.auto_feedback))
+    .bind(worker.playbook_run_id.as_deref())
     .execute(&mut *connection)
     .await?;
     Ok(())
 }
 
 /// Append one ordered trace item on a caller-provided connection without committing.
-pub(crate) async fn insert_agent_team_item_on(
+pub(crate) async fn insert_agent_team_worker_item_on(
     connection: &mut SqliteConnection,
-    run_id: &str,
-    kind: AgentTeamItemKind,
+    worker_id: &str,
+    kind: AgentTeamWorkerItemKind,
     text: &str,
     tool_name: Option<&str>,
     created_at: i64,
-) -> Result<AgentTeamRunItem, CoreError> {
+) -> Result<AgentTeamWorkerItem, CoreError> {
     let last_sequence: Option<i64> =
-        sqlx::query_scalar("SELECT last_sequence FROM proj_agent_team_runs WHERE run_id = ?")
-            .bind(run_id)
+        sqlx::query_scalar("SELECT last_sequence FROM proj_agent_team_workers WHERE worker_id = ?")
+            .bind(worker_id)
             .fetch_optional(&mut *connection)
             .await?;
     let Some(last_sequence) = last_sequence else {
@@ -856,10 +1241,10 @@ pub(crate) async fn insert_agent_team_item_on(
     let next_sequence = last_sequence.saturating_add(1);
     sqlx::query(
         "INSERT INTO proj_agent_team_items \
-         (run_id, sequence, kind, text, tool_name, created_at) \
+         (worker_id, sequence, kind, text, tool_name, created_at) \
          VALUES (?, ?, ?, ?, ?, ?)",
     )
-    .bind(run_id)
+    .bind(worker_id)
     .bind(next_sequence)
     .bind(kind.as_str())
     .bind(text)
@@ -868,19 +1253,206 @@ pub(crate) async fn insert_agent_team_item_on(
     .execute(&mut *connection)
     .await?;
     sqlx::query(
-        "UPDATE proj_agent_team_runs SET item_count = item_count + 1, last_sequence = ? \
-         WHERE run_id = ?",
+        "UPDATE proj_agent_team_workers SET item_count = item_count + 1, last_sequence = ? \
+         WHERE worker_id = ?",
     )
     .bind(next_sequence)
-    .bind(run_id)
+    .bind(worker_id)
     .execute(&mut *connection)
     .await?;
-    Ok(AgentTeamRunItem {
-        run_id: run_id.to_owned(),
+    Ok(AgentTeamWorkerItem {
+        worker_id: worker_id.to_owned(),
         sequence: next_sequence,
         kind,
         text: text.to_owned(),
         tool_name: tool_name.map(str::to_owned),
         created_at,
     })
+}
+
+/// Insert or update one structured worker turn on a caller-provided connection.
+///
+/// A newly inserted turn advances the owning worker's `turn_count`; updating a row with the same
+/// `turn_id` leaves earlier turns and the count untouched.
+pub(crate) async fn write_agent_team_worker_turn_on(
+    connection: &mut SqliteConnection,
+    turn: &AgentTeamWorkerTurn,
+    overwrite: bool,
+) -> Result<AgentTeamWorkerTurn, CoreError> {
+    let worker_exists: Option<i64> =
+        sqlx::query_scalar("SELECT 1 FROM proj_agent_team_workers WHERE worker_id = ?")
+            .bind(&turn.worker_id)
+            .fetch_optional(&mut *connection)
+            .await?;
+    if worker_exists.is_none() {
+        return Err(CoreError::NotFound);
+    }
+
+    let existing_worker: Option<String> =
+        sqlx::query_scalar("SELECT worker_id FROM proj_agent_team_worker_turns WHERE turn_id = ?")
+            .bind(&turn.turn_id)
+            .fetch_optional(&mut *connection)
+            .await?;
+
+    let user_message_json = serde_json::to_string(&turn.user_message)?;
+    let items_json = serde_json::to_string(&turn.items)?;
+    let tool_calls_json = serde_json::to_string(&turn.tool_calls)?;
+    let usage_json = match &turn.usage {
+        Some(usage) => Some(serde_json::to_string(usage)?),
+        None => None,
+    };
+
+    if let Some(existing_worker_id) = existing_worker {
+        if existing_worker_id != turn.worker_id {
+            return Err(CoreError::InvalidInput(format!(
+                "worker turn `{}` belongs to worker `{existing_worker_id}`",
+                turn.turn_id
+            )));
+        }
+        if !overwrite {
+            return Err(CoreError::InvalidState(format!(
+                "worker turn `{}` already exists",
+                turn.turn_id
+            )));
+        }
+        sqlx::query(
+            "UPDATE proj_agent_team_worker_turns SET \
+             ordinal = ?, status = ?, user_message_json = ?, items_json = ?, \
+             tool_calls_json = ?, usage_json = ?, assistant_message = ?, \
+             reasoning_summary = ?, error_code = ?, error_message = ?, auth_required = ?, \
+             created_at = ?, started_at = ?, finished_at = ?, first_token_at = ? \
+             WHERE turn_id = ? AND worker_id = ?",
+        )
+        .bind(turn.ordinal)
+        .bind(turn.status.as_str())
+        .bind(&user_message_json)
+        .bind(&items_json)
+        .bind(&tool_calls_json)
+        .bind(usage_json.as_deref())
+        .bind(turn.assistant_message.as_deref())
+        .bind(turn.reasoning_summary.as_deref())
+        .bind(turn.error_code.as_deref())
+        .bind(turn.error_message.as_deref())
+        .bind(i64::from(turn.auth_required))
+        .bind(turn.created_at)
+        .bind(turn.started_at)
+        .bind(turn.finished_at)
+        .bind(turn.first_token_at)
+        .bind(&turn.turn_id)
+        .bind(&turn.worker_id)
+        .execute(&mut *connection)
+        .await?;
+    } else {
+        sqlx::query(
+            "INSERT INTO proj_agent_team_worker_turns \
+             (turn_id, worker_id, ordinal, status, user_message_json, items_json, \
+              tool_calls_json, usage_json, assistant_message, reasoning_summary, error_code, \
+              error_message, auth_required, created_at, started_at, finished_at, first_token_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&turn.turn_id)
+        .bind(&turn.worker_id)
+        .bind(turn.ordinal)
+        .bind(turn.status.as_str())
+        .bind(&user_message_json)
+        .bind(&items_json)
+        .bind(&tool_calls_json)
+        .bind(usage_json.as_deref())
+        .bind(turn.assistant_message.as_deref())
+        .bind(turn.reasoning_summary.as_deref())
+        .bind(turn.error_code.as_deref())
+        .bind(turn.error_message.as_deref())
+        .bind(i64::from(turn.auth_required))
+        .bind(turn.created_at)
+        .bind(turn.started_at)
+        .bind(turn.finished_at)
+        .bind(turn.first_token_at)
+        .execute(&mut *connection)
+        .await?;
+        sqlx::query(
+            "UPDATE proj_agent_team_workers SET turn_count = turn_count + 1 WHERE worker_id = ?",
+        )
+        .bind(&turn.worker_id)
+        .execute(&mut *connection)
+        .await?;
+    }
+
+    let sql = format!(
+        "SELECT {AGENT_TEAM_WORKER_TURN_COLUMNS} FROM proj_agent_team_worker_turns \
+         WHERE turn_id = ?"
+    );
+    let row = sqlx::query(AssertSqlSafe(sql))
+        .bind(&turn.turn_id)
+        .fetch_one(&mut *connection)
+        .await?;
+    agent_team_worker_turn_from_row(&row)
+}
+
+/// Persist a new playbook run on a caller-provided connection.
+pub(crate) async fn insert_agent_team_playbook_run_on(
+    connection: &mut SqliteConnection,
+    run: &AgentTeamPlaybookRun,
+) -> Result<(), CoreError> {
+    let stages_json = serde_json::to_string(&run.stages)?;
+    sqlx::query(
+        "INSERT INTO proj_agent_team_playbook_runs \
+         (playbook_run_id, thread_id, playbook_id, status, current_stage_index, stages_json, \
+          review_round, review_rounds_limit, started_at, updated_at, completed_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&run.playbook_run_id)
+    .bind(&run.thread_id)
+    .bind(&run.playbook_id)
+    .bind(run.status.as_str())
+    .bind(i64::from(run.current_stage_index))
+    .bind(&stages_json)
+    .bind(i64::from(run.review_round))
+    .bind(i64::from(run.review_rounds_limit))
+    .bind(run.started_at)
+    .bind(run.updated_at)
+    .bind(run.completed_at)
+    .execute(&mut *connection)
+    .await?;
+    Ok(())
+}
+
+/// Replace one playbook run's mutable state on a caller-provided connection and read it back.
+pub(crate) async fn update_agent_team_playbook_run_on(
+    connection: &mut SqliteConnection,
+    run: &AgentTeamPlaybookRun,
+) -> Result<Option<AgentTeamPlaybookRun>, CoreError> {
+    let stages_json = serde_json::to_string(&run.stages)?;
+    let affected = sqlx::query(
+        "UPDATE proj_agent_team_playbook_runs SET \
+         playbook_id = ?, status = ?, current_stage_index = ?, stages_json = ?, \
+         review_round = ?, review_rounds_limit = ?, updated_at = ?, completed_at = ? \
+         WHERE playbook_run_id = ? AND thread_id = ?",
+    )
+    .bind(&run.playbook_id)
+    .bind(run.status.as_str())
+    .bind(i64::from(run.current_stage_index))
+    .bind(&stages_json)
+    .bind(i64::from(run.review_round))
+    .bind(i64::from(run.review_rounds_limit))
+    .bind(run.updated_at)
+    .bind(run.completed_at)
+    .bind(&run.playbook_run_id)
+    .bind(&run.thread_id)
+    .execute(&mut *connection)
+    .await?
+    .rows_affected();
+    if affected == 0 {
+        return Ok(None);
+    }
+    let sql = format!(
+        "SELECT {AGENT_TEAM_PLAYBOOK_RUN_COLUMNS} FROM proj_agent_team_playbook_runs \
+         WHERE playbook_run_id = ?"
+    );
+    let row = sqlx::query(AssertSqlSafe(sql))
+        .bind(&run.playbook_run_id)
+        .fetch_optional(&mut *connection)
+        .await?;
+    row.as_ref()
+        .map(agent_team_playbook_run_from_row)
+        .transpose()
 }

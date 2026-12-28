@@ -5,8 +5,11 @@ use serde_json::Value;
 use ts_rs::TS;
 
 use crate::agent_team::{
-    AgentTeamPermissionPolicy, AgentTeamPolicy, AgentTeamRoleProfile, AgentTeamRoleUpsertInput,
-    AgentTeamRunItem, AgentTeamRunSummary, AgentTeamTaskPacket, AgentTeamTriggerSource,
+    AgentTeamAgentProfile, AgentTeamAgentUpsertInput, AgentTeamIsolationMode,
+    AgentTeamPermissionPolicy, AgentTeamPlaybookDefinition, AgentTeamPlaybookRun, AgentTeamPolicy,
+    AgentTeamTaskPacket, AgentTeamTriggerSource, AgentTeamWorkerHotSnapshot, AgentTeamWorkerItem,
+    AgentTeamWorkerSummary, AgentTeamWorkerTurn, ThreadArtifact, ThreadArtifactKind,
+    ThreadArtifactSource,
 };
 use crate::browser::BrowserApproval;
 use crate::domain::{
@@ -372,36 +375,56 @@ pub enum Command {
         project_id: String,
         workspace_id: String,
     },
-    /// List effective global Agent Team role profiles.
-    AgentTeamRoleList(AgentTeamRoleListParams),
-    /// Create or update one global Agent Team role profile override.
-    AgentTeamRoleUpsert(AgentTeamRoleUpsertParams),
-    /// Reset global Agent Team role profile overrides.
-    AgentTeamRoleReset(AgentTeamRoleResetParams),
-    /// Delete one custom global Agent Team role profile.
-    AgentTeamRoleDelete(AgentTeamRoleDeleteParams),
-    /// Preview the composed system prompt and immutable host guardrails for a role.
-    AgentTeamRolePreviewPrompt(AgentTeamRolePreviewPromptParams),
-    /// Spawn one or more Agent Team child runs attached to a parent thread.
-    AgentTeamRunSpawn(AgentTeamRunSpawnParams),
-    /// Read paginated trace items of one Agent Team child run.
-    AgentTeamRunHistory(AgentTeamRunHistoryParams),
-    /// Send a steering instruction to an active Agent Team child run.
-    AgentTeamRunSteer(AgentTeamRunSteerParams),
-    /// Send a follow-up message to a completed Agent Team child run.
-    AgentTeamRunFollowup(AgentTeamRunFollowupParams),
-    /// Cancel an active or queued Agent Team child run.
-    AgentTeamRunCancel(AgentTeamRunCancelParams),
-    /// Retry a finished Agent Team child run, optionally overriding provider/model.
-    AgentTeamRunRetry(AgentTeamRunRetryParams),
-    /// Hand off the findings of an Agent Team child run back to the lead thread.
-    AgentTeamRunHandoff(AgentTeamRunHandoffParams),
-    /// Merge an isolated Agent Team child run worktree back into the thread checkout.
+    /// List effective global Agent Team agent profiles.
+    AgentTeamAgentList(AgentTeamAgentListParams),
+    /// Create or update one global Agent Team agent profile override.
+    AgentTeamAgentUpsert(AgentTeamAgentUpsertParams),
+    /// Reset global Agent Team agent profile overrides.
+    AgentTeamAgentReset(AgentTeamAgentResetParams),
+    /// Delete one custom global Agent Team agent profile.
+    AgentTeamAgentDelete(AgentTeamAgentDeleteParams),
+    /// Preview the composed system prompt and immutable host guardrails for an agent.
+    AgentTeamAgentPreviewPrompt(AgentTeamAgentPreviewPromptParams),
+    /// Spawn one or more Agent Workers attached to a parent thread.
+    AgentTeamWorkerSpawn(AgentTeamWorkerSpawnParams),
+    /// Read paginated legacy trace items of one Agent Worker.
+    AgentTeamWorkerHistory(AgentTeamWorkerHistoryParams),
+    /// Read structured conversation turns and the live hot snapshot of one Agent Worker.
+    AgentTeamWorkerTurns(AgentTeamWorkerTurnsParams),
+    /// Send a steering instruction to an active Agent Worker.
+    AgentTeamWorkerSteer(AgentTeamWorkerSteerParams),
+    /// Send a follow-up message to a completed Agent Worker.
+    AgentTeamWorkerFollowup(AgentTeamWorkerFollowupParams),
+    /// Cancel an active or queued Agent Worker.
+    AgentTeamWorkerCancel(AgentTeamWorkerCancelParams),
+    /// Retry a finished Agent Worker, optionally overriding provider/model.
+    AgentTeamWorkerRetry(AgentTeamWorkerRetryParams),
+    /// Hand off the findings of an Agent Worker back to the Main Session.
+    AgentTeamWorkerHandoff(AgentTeamWorkerHandoffParams),
+    /// Merge an isolated Agent Worker worktree back into the thread checkout.
     AgentTeamWorktreeMerge(AgentTeamWorktreeMergeParams),
-    /// Discard an isolated Agent Team child run worktree without merging.
+    /// Discard an isolated Agent Worker worktree without merging.
     AgentTeamWorktreeDiscard(AgentTeamWorktreeDiscardParams),
     /// Update global agent-team concurrency, merge and review policies.
     AgentTeamPolicyUpdate(AgentTeamPolicyUpdateParams),
+    /// List persisted artifacts of a generic thread.
+    ThreadArtifactList(ThreadArtifactListParams),
+    /// Create or update one persisted thread artifact.
+    ThreadArtifactUpsert(ThreadArtifactUpsertParams),
+    /// Change the pinned flag of one persisted thread artifact.
+    ThreadArtifactSetPinned(ThreadArtifactSetPinnedParams),
+    /// Delete one persisted thread artifact.
+    ThreadArtifactDelete(ThreadArtifactDeleteParams),
+    /// List built-in and custom Agent Team playbooks.
+    AgentTeamPlaybookList(AgentTeamPlaybookListParams),
+    /// List playbook runs attached to a thread.
+    AgentTeamPlaybookRunList(AgentTeamPlaybookRunListParams),
+    /// Start one Agent Team playbook run on a thread.
+    AgentTeamPlaybookRunStart(AgentTeamPlaybookRunStartParams),
+    /// Advance or confirm the current gate of one Agent Team playbook run.
+    AgentTeamPlaybookRunAdvance(AgentTeamPlaybookRunAdvanceParams),
+    /// Cancel one Agent Team playbook run.
+    AgentTeamPlaybookRunCancel(AgentTeamPlaybookRunCancelParams),
     /// Forward-compatibility fallback for methods introduced by a newer client.
     #[default]
     Unknown,
@@ -451,21 +474,31 @@ const KNOWN_COMMAND_METHODS: &[&str] = &[
     "subagent_steer",
     "subagent_cancel",
     "background_task_cancel",
-    "agent_team_role_list",
-    "agent_team_role_upsert",
-    "agent_team_role_reset",
-    "agent_team_role_delete",
-    "agent_team_role_preview_prompt",
-    "agent_team_run_spawn",
-    "agent_team_run_history",
-    "agent_team_run_steer",
-    "agent_team_run_followup",
-    "agent_team_run_cancel",
-    "agent_team_run_retry",
-    "agent_team_run_handoff",
+    "agent_team_agent_list",
+    "agent_team_agent_upsert",
+    "agent_team_agent_reset",
+    "agent_team_agent_delete",
+    "agent_team_agent_preview_prompt",
+    "agent_team_worker_spawn",
+    "agent_team_worker_history",
+    "agent_team_worker_turns",
+    "agent_team_worker_steer",
+    "agent_team_worker_followup",
+    "agent_team_worker_cancel",
+    "agent_team_worker_retry",
+    "agent_team_worker_handoff",
     "agent_team_worktree_merge",
     "agent_team_worktree_discard",
     "agent_team_policy_update",
+    "thread_artifact_list",
+    "thread_artifact_upsert",
+    "thread_artifact_set_pinned",
+    "thread_artifact_delete",
+    "agent_team_playbook_list",
+    "agent_team_playbook_run_list",
+    "agent_team_playbook_run_start",
+    "agent_team_playbook_run_advance",
+    "agent_team_playbook_run_cancel",
 ];
 
 /// Decodable mirror of the known [`Command`] variants.
@@ -650,21 +683,31 @@ enum KnownCommand {
         thread_id: String,
         task_id: String,
     },
-    AgentTeamRoleList(AgentTeamRoleListParams),
-    AgentTeamRoleUpsert(AgentTeamRoleUpsertParams),
-    AgentTeamRoleReset(AgentTeamRoleResetParams),
-    AgentTeamRoleDelete(AgentTeamRoleDeleteParams),
-    AgentTeamRolePreviewPrompt(AgentTeamRolePreviewPromptParams),
-    AgentTeamRunSpawn(AgentTeamRunSpawnParams),
-    AgentTeamRunHistory(AgentTeamRunHistoryParams),
-    AgentTeamRunSteer(AgentTeamRunSteerParams),
-    AgentTeamRunFollowup(AgentTeamRunFollowupParams),
-    AgentTeamRunCancel(AgentTeamRunCancelParams),
-    AgentTeamRunRetry(AgentTeamRunRetryParams),
-    AgentTeamRunHandoff(AgentTeamRunHandoffParams),
+    AgentTeamAgentList(AgentTeamAgentListParams),
+    AgentTeamAgentUpsert(AgentTeamAgentUpsertParams),
+    AgentTeamAgentReset(AgentTeamAgentResetParams),
+    AgentTeamAgentDelete(AgentTeamAgentDeleteParams),
+    AgentTeamAgentPreviewPrompt(AgentTeamAgentPreviewPromptParams),
+    AgentTeamWorkerSpawn(AgentTeamWorkerSpawnParams),
+    AgentTeamWorkerHistory(AgentTeamWorkerHistoryParams),
+    AgentTeamWorkerTurns(AgentTeamWorkerTurnsParams),
+    AgentTeamWorkerSteer(AgentTeamWorkerSteerParams),
+    AgentTeamWorkerFollowup(AgentTeamWorkerFollowupParams),
+    AgentTeamWorkerCancel(AgentTeamWorkerCancelParams),
+    AgentTeamWorkerRetry(AgentTeamWorkerRetryParams),
+    AgentTeamWorkerHandoff(AgentTeamWorkerHandoffParams),
     AgentTeamWorktreeMerge(AgentTeamWorktreeMergeParams),
     AgentTeamWorktreeDiscard(AgentTeamWorktreeDiscardParams),
     AgentTeamPolicyUpdate(AgentTeamPolicyUpdateParams),
+    ThreadArtifactList(ThreadArtifactListParams),
+    ThreadArtifactUpsert(ThreadArtifactUpsertParams),
+    ThreadArtifactSetPinned(ThreadArtifactSetPinnedParams),
+    ThreadArtifactDelete(ThreadArtifactDeleteParams),
+    AgentTeamPlaybookList(AgentTeamPlaybookListParams),
+    AgentTeamPlaybookRunList(AgentTeamPlaybookRunListParams),
+    AgentTeamPlaybookRunStart(AgentTeamPlaybookRunStartParams),
+    AgentTeamPlaybookRunAdvance(AgentTeamPlaybookRunAdvanceParams),
+    AgentTeamPlaybookRunCancel(AgentTeamPlaybookRunCancelParams),
 }
 
 impl From<KnownCommand> for Command {
@@ -901,25 +944,43 @@ impl From<KnownCommand> for Command {
             KnownCommand::BackgroundTaskCancel { thread_id, task_id } => {
                 Self::BackgroundTaskCancel { thread_id, task_id }
             }
-            KnownCommand::AgentTeamRoleList(params) => Self::AgentTeamRoleList(params),
-            KnownCommand::AgentTeamRoleUpsert(params) => Self::AgentTeamRoleUpsert(params),
-            KnownCommand::AgentTeamRoleReset(params) => Self::AgentTeamRoleReset(params),
-            KnownCommand::AgentTeamRoleDelete(params) => Self::AgentTeamRoleDelete(params),
-            KnownCommand::AgentTeamRolePreviewPrompt(params) => {
-                Self::AgentTeamRolePreviewPrompt(params)
+            KnownCommand::AgentTeamAgentList(params) => Self::AgentTeamAgentList(params),
+            KnownCommand::AgentTeamAgentUpsert(params) => Self::AgentTeamAgentUpsert(params),
+            KnownCommand::AgentTeamAgentReset(params) => Self::AgentTeamAgentReset(params),
+            KnownCommand::AgentTeamAgentDelete(params) => Self::AgentTeamAgentDelete(params),
+            KnownCommand::AgentTeamAgentPreviewPrompt(params) => {
+                Self::AgentTeamAgentPreviewPrompt(params)
             }
-            KnownCommand::AgentTeamRunSpawn(params) => Self::AgentTeamRunSpawn(params),
-            KnownCommand::AgentTeamRunHistory(params) => Self::AgentTeamRunHistory(params),
-            KnownCommand::AgentTeamRunSteer(params) => Self::AgentTeamRunSteer(params),
-            KnownCommand::AgentTeamRunFollowup(params) => Self::AgentTeamRunFollowup(params),
-            KnownCommand::AgentTeamRunCancel(params) => Self::AgentTeamRunCancel(params),
-            KnownCommand::AgentTeamRunRetry(params) => Self::AgentTeamRunRetry(params),
-            KnownCommand::AgentTeamRunHandoff(params) => Self::AgentTeamRunHandoff(params),
+            KnownCommand::AgentTeamWorkerSpawn(params) => Self::AgentTeamWorkerSpawn(params),
+            KnownCommand::AgentTeamWorkerHistory(params) => Self::AgentTeamWorkerHistory(params),
+            KnownCommand::AgentTeamWorkerTurns(params) => Self::AgentTeamWorkerTurns(params),
+            KnownCommand::AgentTeamWorkerSteer(params) => Self::AgentTeamWorkerSteer(params),
+            KnownCommand::AgentTeamWorkerFollowup(params) => Self::AgentTeamWorkerFollowup(params),
+            KnownCommand::AgentTeamWorkerCancel(params) => Self::AgentTeamWorkerCancel(params),
+            KnownCommand::AgentTeamWorkerRetry(params) => Self::AgentTeamWorkerRetry(params),
+            KnownCommand::AgentTeamWorkerHandoff(params) => Self::AgentTeamWorkerHandoff(params),
             KnownCommand::AgentTeamWorktreeMerge(params) => Self::AgentTeamWorktreeMerge(params),
             KnownCommand::AgentTeamWorktreeDiscard(params) => {
                 Self::AgentTeamWorktreeDiscard(params)
             }
             KnownCommand::AgentTeamPolicyUpdate(params) => Self::AgentTeamPolicyUpdate(params),
+            KnownCommand::ThreadArtifactList(params) => Self::ThreadArtifactList(params),
+            KnownCommand::ThreadArtifactUpsert(params) => Self::ThreadArtifactUpsert(params),
+            KnownCommand::ThreadArtifactSetPinned(params) => Self::ThreadArtifactSetPinned(params),
+            KnownCommand::ThreadArtifactDelete(params) => Self::ThreadArtifactDelete(params),
+            KnownCommand::AgentTeamPlaybookList(params) => Self::AgentTeamPlaybookList(params),
+            KnownCommand::AgentTeamPlaybookRunList(params) => {
+                Self::AgentTeamPlaybookRunList(params)
+            }
+            KnownCommand::AgentTeamPlaybookRunStart(params) => {
+                Self::AgentTeamPlaybookRunStart(params)
+            }
+            KnownCommand::AgentTeamPlaybookRunAdvance(params) => {
+                Self::AgentTeamPlaybookRunAdvance(params)
+            }
+            KnownCommand::AgentTeamPlaybookRunCancel(params) => {
+                Self::AgentTeamPlaybookRunCancel(params)
+            }
         }
     }
 }
@@ -1079,13 +1140,19 @@ pub struct ThreadSubscribeResult {
     #[serde(default)]
     #[ts(optional = nullable)]
     pub oldest_turn_ordinal: Option<i64>,
-    /// Agent Team child runs attached to the thread.
+    /// Agent Workers attached to the thread.
     #[serde(default)]
-    pub agent_team_runs: Vec<AgentTeamRunSummary>,
+    pub agent_team_workers: Vec<AgentTeamWorkerSummary>,
     /// Persisted global Agent Team policy.
     #[serde(default)]
     #[ts(optional = nullable)]
     pub agent_team_policy: Option<AgentTeamPolicy>,
+    /// Playbook runs attached to the thread.
+    #[serde(default)]
+    pub agent_team_playbook_runs: Vec<AgentTeamPlaybookRun>,
+    /// Persisted thread artifacts for the generic thread surface.
+    #[serde(default)]
+    pub thread_artifacts: Vec<ThreadArtifact>,
 }
 
 /// The authoritative run and the ordered items of one subagent.
@@ -1374,70 +1441,81 @@ pub struct PongResult {
     pub server_time: i64,
 }
 
-/// Parameters for listing effective global Agent Team role profiles.
+/// Parameters for listing effective global Agent Team agent profiles.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
 #[serde(default)]
 #[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
-pub struct AgentTeamRoleListParams {}
+pub struct AgentTeamAgentListParams {}
 
-/// Effective Agent Team role profiles resolved for the requested scope.
+/// Effective Agent Team agent profiles resolved for the global layer.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
 #[serde(default)]
 #[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
-pub struct AgentTeamRoleListResult {
+pub struct AgentTeamAgentListResult {
     #[serde(default)]
-    pub roles: Vec<AgentTeamRoleProfile>,
+    pub agents: Vec<AgentTeamAgentProfile>,
 }
 
-/// Parameters for creating or updating one Agent Team role profile override.
+/// Parameters for creating or updating one Agent Team agent profile override.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
 #[serde(default)]
 #[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
-pub struct AgentTeamRoleUpsertParams {
-    pub input: AgentTeamRoleUpsertInput,
+pub struct AgentTeamAgentUpsertParams {
+    pub input: AgentTeamAgentUpsertInput,
 }
 
-/// Effective Agent Team role profile returned after an upsert.
+/// Effective Agent Team agent profile returned after an upsert.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
 #[serde(default)]
 #[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
-pub struct AgentTeamRoleUpsertResult {
-    pub role: AgentTeamRoleProfile,
+pub struct AgentTeamAgentUpsertResult {
+    pub agent: AgentTeamAgentProfile,
 }
 
-/// Parameters for resetting global Agent Team role overrides.
+/// Parameters for resetting global Agent Team agent overrides.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
 #[serde(default)]
 #[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
-pub struct AgentTeamRoleResetParams {
+pub struct AgentTeamAgentResetParams {
     #[serde(default)]
     #[ts(optional = nullable)]
-    pub role_id: Option<String>,
+    pub agent_id: Option<String>,
 }
 
-/// Effective Agent Team role profiles remaining after a reset.
+/// Effective Agent Team agent profiles remaining after a reset.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
 #[serde(default)]
 #[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
-pub struct AgentTeamRoleResetResult {
+pub struct AgentTeamAgentResetResult {
     #[serde(default)]
-    pub roles: Vec<AgentTeamRoleProfile>,
+    pub agents: Vec<AgentTeamAgentProfile>,
 }
 
-/// Parameters for deleting one custom global Agent Team role profile.
+/// Parameters for deleting one custom global Agent Team agent profile.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
 #[serde(default)]
 #[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
-pub struct AgentTeamRoleDeleteParams {
-    pub role_id: String,
+pub struct AgentTeamAgentDeleteParams {
+    pub agent_id: String,
 }
 
-/// Parameters for previewing the composed prompt and host guardrails of a role.
+/// Outcome of deleting one custom global Agent Team agent profile.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
 #[serde(default)]
 #[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
-pub struct AgentTeamRolePreviewPromptParams {
-    pub role_id: String,
+pub struct AgentTeamAgentDeleteResult {
+    pub agent_id: String,
+    pub deleted: bool,
+    #[serde(default)]
+    pub deleted_count: u32,
+}
+
+/// Parameters for previewing the composed prompt and host guardrails of an agent.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
+pub struct AgentTeamAgentPreviewPromptParams {
+    pub agent_id: String,
     #[serde(default)]
     #[ts(optional = nullable)]
     pub system_prompt_override: Option<String>,
@@ -1446,25 +1524,25 @@ pub struct AgentTeamRolePreviewPromptParams {
     pub permission_policy_override: Option<AgentTeamPermissionPolicy>,
 }
 
-/// Composed prompt preview separating editable role text from immutable host guardrails.
+/// Composed prompt preview separating editable agent text from immutable host guardrails.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
 #[serde(default)]
 #[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
-pub struct AgentTeamRolePreviewPromptResult {
-    pub role_id: String,
-    pub effective_role_prompt: String,
+pub struct AgentTeamAgentPreviewPromptResult {
+    pub agent_id: String,
+    pub effective_agent_prompt: String,
     pub host_guardrails: String,
     pub composed_prompt: String,
 }
 
-/// One target specification inside an Agent Team run spawn request.
+/// One target specification inside an Agent Worker spawn request.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
 #[serde(default)]
 #[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
-pub struct AgentTeamRunSpawnTarget {
+pub struct AgentTeamWorkerSpawnTarget {
     #[serde(default)]
     #[ts(optional = nullable)]
-    pub role_id: Option<String>,
+    pub agent_id: Option<String>,
     #[serde(default)]
     #[ts(optional = nullable)]
     pub provider: Option<String>,
@@ -1479,6 +1557,9 @@ pub struct AgentTeamRunSpawnTarget {
     pub permission_policy: Option<AgentTeamPermissionPolicy>,
     #[serde(default)]
     #[ts(optional = nullable)]
+    pub isolation_mode: Option<AgentTeamIsolationMode>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
     pub title: Option<String>,
     #[serde(default)]
     #[ts(optional = nullable)]
@@ -1486,95 +1567,115 @@ pub struct AgentTeamRunSpawnTarget {
     pub task_packet: AgentTeamTaskPacket,
 }
 
-/// Parameters for spawning one or more Agent Team child runs on a thread.
+/// Parameters for spawning one or more Agent Workers on a thread.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
 #[serde(default)]
 #[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
-pub struct AgentTeamRunSpawnParams {
+pub struct AgentTeamWorkerSpawnParams {
     pub thread_id: String,
     #[serde(default)]
     #[ts(optional = nullable)]
     pub parent_turn_id: Option<String>,
     pub trigger_source: AgentTeamTriggerSource,
-    // Session permission mode selected by the caller; persisted on the thread and used as the
-    // fallback ceiling for targets without an explicit permission policy.
     #[serde(default)]
     #[ts(optional = nullable)]
     pub permission_mode: Option<PermissionMode>,
     #[serde(default)]
-    pub targets: Vec<AgentTeamRunSpawnTarget>,
+    pub targets: Vec<AgentTeamWorkerSpawnTarget>,
 }
 
-/// Agent Team child run projections created by `agent_team_run_spawn`.
+/// Agent Worker projections created by `agent_team_worker_spawn`.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
 #[serde(default)]
 #[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
-pub struct AgentTeamRunSpawnResult {
+pub struct AgentTeamWorkerSpawnResult {
     #[serde(default)]
-    pub runs: Vec<AgentTeamRunSummary>,
+    pub workers: Vec<AgentTeamWorkerSummary>,
 }
 
-/// Parameters for reading paginated trace items of one Agent Team child run.
+/// Parameters for reading paginated legacy trace items of one Agent Worker.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
 #[serde(default)]
 #[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
-pub struct AgentTeamRunHistoryParams {
+pub struct AgentTeamWorkerHistoryParams {
     pub thread_id: String,
-    pub run_id: String,
+    pub worker_id: String,
     pub after_sequence: i64,
     #[serde(default)]
     #[ts(optional = nullable)]
     pub limit: Option<u32>,
 }
 
-/// One page of trace items for an Agent Team child run.
+/// One page of legacy trace items for an Agent Worker.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
 #[serde(default)]
 #[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
-pub struct AgentTeamRunHistoryResult {
-    pub run_id: String,
+pub struct AgentTeamWorkerHistoryResult {
+    pub worker_id: String,
     #[serde(default)]
-    pub items: Vec<AgentTeamRunItem>,
+    pub items: Vec<AgentTeamWorkerItem>,
     pub has_more: bool,
     pub next_after_sequence: i64,
 }
 
-/// Parameters for steering an active Agent Team child run.
+/// Parameters for reading structured turns and the live hot snapshot of one Agent Worker.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
 #[serde(default)]
 #[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
-pub struct AgentTeamRunSteerParams {
+pub struct AgentTeamWorkerTurnsParams {
     pub thread_id: String,
-    pub run_id: String,
+    pub worker_id: String,
+}
+
+/// Structured conversation turns of one Agent Worker plus its current hot snapshot.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
+pub struct AgentTeamWorkerTurnsResult {
+    pub worker_id: String,
+    #[serde(default)]
+    pub turns: Vec<AgentTeamWorkerTurn>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub hot: Option<AgentTeamWorkerHotSnapshot>,
+}
+
+/// Parameters for steering an active Agent Worker.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
+pub struct AgentTeamWorkerSteerParams {
+    pub thread_id: String,
+    pub worker_id: String,
     pub text: String,
 }
 
-/// Parameters for sending a follow-up prompt to an Agent Team child run.
+/// Parameters for sending a follow-up prompt to an Agent Worker.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
 #[serde(default)]
 #[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
-pub struct AgentTeamRunFollowupParams {
+pub struct AgentTeamWorkerFollowupParams {
     pub thread_id: String,
-    pub run_id: String,
+    pub worker_id: String,
     pub text: String,
 }
 
-/// Parameters for cancelling an Agent Team child run.
+/// Parameters for cancelling an Agent Worker.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
 #[serde(default)]
 #[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
-pub struct AgentTeamRunCancelParams {
+pub struct AgentTeamWorkerCancelParams {
     pub thread_id: String,
-    pub run_id: String,
+    pub worker_id: String,
 }
 
-/// Parameters for retrying an Agent Team child run with optional provider overrides.
+/// Parameters for retrying an Agent Worker with optional engine overrides.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
 #[serde(default)]
 #[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
-pub struct AgentTeamRunRetryParams {
+pub struct AgentTeamWorkerRetryParams {
     pub thread_id: String,
-    pub run_id: String,
+    pub worker_id: String,
     #[serde(default)]
     #[ts(optional = nullable)]
     pub provider: Option<String>,
@@ -1586,33 +1687,33 @@ pub struct AgentTeamRunRetryParams {
     pub reasoning_effort: Option<String>,
 }
 
-/// Parameters for handing an Agent Team child run's result back to the lead thread.
+/// Parameters for handing an Agent Worker's result back to the Main Session.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
 #[serde(default)]
 #[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
-pub struct AgentTeamRunHandoffParams {
+pub struct AgentTeamWorkerHandoffParams {
     pub thread_id: String,
-    pub run_id: String,
+    pub worker_id: String,
     #[serde(default)]
     #[ts(optional = nullable)]
     pub note: Option<String>,
 }
 
-/// Parameters for merging an isolated Agent Team child run worktree.
+/// Parameters for merging an isolated Agent Worker worktree.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
 #[serde(default)]
 #[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
 pub struct AgentTeamWorktreeMergeParams {
     pub thread_id: String,
-    pub run_id: String,
+    pub worker_id: String,
 }
 
-/// Outcome of merging an isolated Agent Team child run worktree.
+/// Outcome of merging an isolated Agent Worker worktree.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
 #[serde(default)]
 #[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
 pub struct AgentTeamWorktreeMergeResult {
-    pub run: AgentTeamRunSummary,
+    pub worker: AgentTeamWorkerSummary,
     #[serde(default)]
     #[ts(optional = nullable)]
     pub checkpoint_id: Option<String>,
@@ -1622,13 +1723,13 @@ pub struct AgentTeamWorktreeMergeResult {
     pub conflict: Option<MergeConflict>,
 }
 
-/// Parameters for discarding an isolated Agent Team child run worktree.
+/// Parameters for discarding an isolated Agent Worker worktree.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
 #[serde(default)]
 #[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
 pub struct AgentTeamWorktreeDiscardParams {
     pub thread_id: String,
-    pub run_id: String,
+    pub worker_id: String,
 }
 
 /// Parameters for updating global Agent Team policy fields.
@@ -1648,4 +1749,175 @@ pub struct AgentTeamPolicyUpdateParams {
     #[serde(default)]
     #[ts(optional = nullable)]
     pub auto_feedback_to_lead: Option<bool>,
+}
+
+/// Parameters for listing persisted artifacts of a generic thread.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
+pub struct ThreadArtifactListParams {
+    pub thread_id: String,
+}
+
+/// Persisted artifacts of one generic thread.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
+pub struct ThreadArtifactListResult {
+    #[serde(default)]
+    pub artifacts: Vec<ThreadArtifact>,
+}
+
+/// Parameters for creating or updating one persisted thread artifact.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
+pub struct ThreadArtifactUpsertParams {
+    pub thread_id: String,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub artifact_id: Option<String>,
+    pub path: String,
+    pub title: String,
+    pub kind: ThreadArtifactKind,
+    pub source: ThreadArtifactSource,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub source_worker_id: Option<String>,
+    pub pinned: bool,
+}
+
+/// Persisted thread artifact returned after an upsert.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
+pub struct ThreadArtifactUpsertResult {
+    pub artifact: ThreadArtifact,
+}
+
+/// Parameters for changing the pinned flag of one persisted thread artifact.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
+pub struct ThreadArtifactSetPinnedParams {
+    pub thread_id: String,
+    pub artifact_id: String,
+    pub pinned: bool,
+}
+
+/// Persisted thread artifact returned after changing its pinned flag.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
+pub struct ThreadArtifactSetPinnedResult {
+    pub artifact: ThreadArtifact,
+}
+
+/// Parameters for deleting one persisted thread artifact.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
+pub struct ThreadArtifactDeleteParams {
+    pub thread_id: String,
+    pub artifact_id: String,
+}
+
+/// Outcome of deleting one persisted thread artifact.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
+pub struct ThreadArtifactDeleteResult {
+    pub deleted: bool,
+}
+
+/// Parameters for listing built-in and custom Agent Team playbooks.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
+pub struct AgentTeamPlaybookListParams {}
+
+/// Agent Team playbooks available on the host.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
+pub struct AgentTeamPlaybookListResult {
+    #[serde(default)]
+    pub playbooks: Vec<AgentTeamPlaybookDefinition>,
+}
+
+/// Parameters for listing playbook runs attached to a thread.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
+pub struct AgentTeamPlaybookRunListParams {
+    pub thread_id: String,
+}
+
+/// Playbook runs attached to one thread.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
+pub struct AgentTeamPlaybookRunListResult {
+    #[serde(default)]
+    pub runs: Vec<AgentTeamPlaybookRun>,
+}
+
+/// Parameters for starting one Agent Team playbook run on a thread.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
+pub struct AgentTeamPlaybookRunStartParams {
+    pub thread_id: String,
+    pub playbook_id: String,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub parent_turn_id: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub goal: Option<String>,
+}
+
+/// Playbook run created by a start command.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
+pub struct AgentTeamPlaybookRunStartResult {
+    pub run: AgentTeamPlaybookRun,
+}
+
+/// Parameters for advancing or confirming one playbook gate.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
+pub struct AgentTeamPlaybookRunAdvanceParams {
+    pub thread_id: String,
+    pub playbook_run_id: String,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub note: Option<String>,
+}
+
+/// Playbook run returned after advancing a stage or gate.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
+pub struct AgentTeamPlaybookRunAdvanceResult {
+    pub run: AgentTeamPlaybookRun,
+}
+
+/// Parameters for cancelling one playbook run.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
+pub struct AgentTeamPlaybookRunCancelParams {
+    pub thread_id: String,
+    pub playbook_run_id: String,
+}
+
+/// Playbook run returned after cancellation.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
+pub struct AgentTeamPlaybookRunCancelResult {
+    pub run: AgentTeamPlaybookRun,
 }

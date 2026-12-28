@@ -1,17 +1,23 @@
 #!/usr/bin/env node
 
 const ACKNOWLEDGED_CAPABILITIES = [
-  "role:orchestrate",
+  "agent:orchestrate",
   "settings:own",
   "providers:read",
 ];
 
-const BUILTIN_ROLE_IDS = new Set([
-  "orchestrator",
+const BUILTIN_AGENT_IDS = new Set([
   "scout",
   "implementer",
   "reviewer",
+  "orchestrator",
 ]);
+const BUILTIN_PLAYBOOK_IDS = new Set([
+  "feature-flow",
+  "review-gate",
+  "parallel-implement",
+]);
+const RESERVED_AGENT_ID_PREFIXES = ["worker", "skill", "command"];
 const EFFORT_OPTIONS = ["low", "medium", "high", "xhigh"];
 const DEFAULT_POLICY = {
   max_concurrency: 4,
@@ -21,8 +27,9 @@ const DEFAULT_POLICY = {
 };
 const HOST_CALL_TIMEOUT_MS = 8000;
 const UI_NODE_BUDGET = 496;
+const AGENT_DETAIL_PREFIX = "agent-team-agent-";
 const CREATE_FIELD_IDS = [
-  "agent-team-create-role-id",
+  "agent-team-create-agent-id",
   "agent-team-create-display-name",
   "agent-team-create-provider",
   "agent-team-create-model",
@@ -35,7 +42,7 @@ const POLICY_FIELD_IDS = [
   "agent-team-policy-auto-merge",
   "agent-team-policy-auto-feedback",
 ];
-const ROLE_DETAIL_FIELD_SUFFIXES = [
+const AGENT_DETAIL_FIELD_SUFFIXES = [
   "provider",
   "model",
   "reasoning",
@@ -44,34 +51,64 @@ const ROLE_DETAIL_FIELD_SUFFIXES = [
   "prompt",
 ];
 const GUARDED_ACTIONS = new Set([
-  "agent_team.role.create_open",
-  "agent_team.role.create_submit",
-  "agent_team.create.provider_changed",
-  "agent_team.create.model_changed",
-  "agent_team.create.draft_changed",
-  "agent_team.role.provider_changed",
-  "agent_team.role.model_changed",
-  "agent_team.role.draft_changed",
-  "agent_team.role.reset_default",
-  "agent_team.role.undo",
-  "agent_team.role.save",
-  "agent_team.role.preview",
-  "agent_team.role.delete_open",
-  "agent_team.role.delete_confirm",
+  "agent_team.agent.create_open",
+  "agent_team.agent.create_submit",
+  "agent_team.agent.create_provider_changed",
+  "agent_team.agent.create_model_changed",
+  "agent_team.agent.create_draft_changed",
+  "agent_team.agent.provider_changed",
+  "agent_team.agent.model_changed",
+  "agent_team.agent.draft_changed",
+  "agent_team.agent.heterogeneous_changed",
+  "agent_team.agent.reset_default",
+  "agent_team.agent.undo",
+  "agent_team.agent.save",
+  "agent_team.agent.preview",
+  "agent_team.agent.preview_back",
+  "agent_team.agent.delete_open",
+  "agent_team.agent.delete_confirm",
+  "agent_team.agent.delete_cancel",
   "agent_team.policy.changed",
   "agent_team.policy.save",
-  "agent-team.refresh_roles",
+  "agent-team.refresh_agents",
   "agent-team.edit_policy",
 ]);
+
+const PLAYBOOK_ZH = {
+  "feature-flow": {
+    name: "标准需求研发闭环",
+    description:
+      "@scout 调研 → 人工确认 Spec/Plan → @implementer 实施与 Verification Gate → 异构 @reviewer 评审 → 人工确认合并。",
+  },
+  "review-gate": {
+    name: "异构质量把关",
+    description:
+      "自动识别最近未合并的 Implementer Worktree 或当前工作区变更，派发异构 @reviewer 输出分级发现与 verdict，再进入人工合并门禁。",
+  },
+  "parallel-implement": {
+    name: "多切片并行隔离实施",
+    description:
+      "按互不重叠的 write_scope 并行派发多个 @implementer 至独立 Worktree，汇总验收后进入评审与合并门禁。",
+  },
+};
+
+const STAGE_TITLES_ZH = {
+  scout: "调研",
+  plan: "确认方案",
+  implement: "实施",
+  review: "评审",
+  merge: "合并",
+};
 
 let nextCallbackId = 1;
 const pendingCalls = new Map();
 
 let providersCache = [];
-let rolesCache = [];
+let agentsCache = [];
+let playbooksCache = [];
 let savedPolicy = { ...DEFAULT_POLICY };
 let policyDraft = null;
-let roleSession = null;
+let agentSession = null;
 let createSession = null;
 let activeTab = "agents";
 let successBanner = false;
@@ -300,6 +337,13 @@ function isGuardedAction(actionId) {
   return GUARDED_ACTIONS.has(actionId);
 }
 
+function normalizeTab(raw) {
+  if (raw === "policy" || raw === "playbooks" || raw === "agents") {
+    return raw;
+  }
+  return "agents";
+}
+
 // ---------------------------------------------------------------------------
 // Value helpers
 // ---------------------------------------------------------------------------
@@ -354,17 +398,29 @@ function formBool(values, key, fallback = false) {
   return fallback;
 }
 
-function roleIdFromFieldId(fieldId, suffix) {
+function parseBoolValue(raw, fallback = false) {
+  if (typeof raw === "boolean") {
+    return raw;
+  }
+  if (raw === "true") {
+    return true;
+  }
+  if (raw === "false") {
+    return false;
+  }
+  return fallback;
+}
+
+function agentIdFromFieldId(fieldId, suffix) {
   if (typeof fieldId !== "string") {
     return null;
   }
-  const prefix = "agent-team-role-";
   const tail = `-${suffix}`;
-  if (!fieldId.startsWith(prefix) || !fieldId.endsWith(tail)) {
+  if (!fieldId.startsWith(AGENT_DETAIL_PREFIX) || !fieldId.endsWith(tail)) {
     return null;
   }
-  const roleId = fieldId.slice(prefix.length, fieldId.length - tail.length);
-  return roleId.length > 0 ? roleId : null;
+  const agentId = fieldId.slice(AGENT_DETAIL_PREFIX.length, fieldId.length - tail.length);
+  return agentId.length > 0 ? agentId : null;
 }
 
 function onOff(locale, value) {
@@ -375,12 +431,22 @@ function onOff(locale, value) {
 // Provider helpers
 // ---------------------------------------------------------------------------
 
-function extractRoles(result) {
+function extractAgents(result) {
   if (Array.isArray(result)) {
     return result;
   }
-  if (result && typeof result === "object" && Array.isArray(result.roles)) {
-    return result.roles;
+  if (result && typeof result === "object" && Array.isArray(result.agents)) {
+    return result.agents;
+  }
+  return [];
+}
+
+function extractPlaybooks(result) {
+  if (Array.isArray(result)) {
+    return result;
+  }
+  if (result && typeof result === "object" && Array.isArray(result.playbooks)) {
+    return result.playbooks;
   }
   return [];
 }
@@ -530,7 +596,7 @@ function modelOptionsFor(providerId) {
     .filter((option) => option.value !== "");
 }
 
-function defaultRoleModelSelection() {
+function defaultAgentModelSelection() {
   const withModels = providersCache.filter(
     (provider) => providerModels(provider).length > 0,
   );
@@ -650,14 +716,14 @@ function mergePolicyFormInto(base, form) {
 }
 
 // ---------------------------------------------------------------------------
-// Role helpers
+// Agent helpers
 // ---------------------------------------------------------------------------
 
-function roleIdOf(role) {
-  if (!role || typeof role !== "object") {
+function agentIdOf(agent) {
+  if (!agent || typeof agent !== "object") {
     return "";
   }
-  const raw = role.role_id ?? role.roleId;
+  const raw = agent.agent_id ?? agent.agentId;
   return typeof raw === "string"
     ? raw
     : raw === undefined || raw === null
@@ -665,27 +731,27 @@ function roleIdOf(role) {
       : String(raw);
 }
 
-function roleDisplayNameOf(role) {
-  const raw = role?.display_name ?? role?.displayName;
+function agentDisplayNameOf(agent) {
+  const raw = agent?.display_name ?? agent?.displayName;
   if (typeof raw === "string" && raw.trim() !== "") {
     return raw;
   }
-  return roleIdOf(role);
+  return agentIdOf(agent);
 }
 
-function roleIsBuiltin(role, roleId) {
-  if (role && typeof role === "object" && typeof role.builtin === "boolean") {
-    return role.builtin;
+function agentIsBuiltin(agent, agentId) {
+  if (agent && typeof agent === "object" && typeof agent.builtin === "boolean") {
+    return agent.builtin;
   }
-  return BUILTIN_ROLE_IDS.has(String(roleId ?? roleIdOf(role)));
+  return BUILTIN_AGENT_IDS.has(String(agentId ?? agentIdOf(agent)));
 }
 
-function rolePromptOf(role, builtin) {
+function agentPromptOf(agent, builtin) {
   if (builtin) {
     return "";
   }
-  return role && typeof role.system_prompt === "string"
-    ? role.system_prompt
+  return agent && typeof agent.system_prompt === "string"
+    ? agent.system_prompt
     : "";
 }
 
@@ -694,66 +760,92 @@ function initialOf(name) {
   return trimmed.length > 0 ? trimmed.slice(0, 1).toUpperCase() : "?";
 }
 
-function maxDepthOf(role) {
-  return asNumber(role?.max_child_depth ?? role?.maxChildDepth, 0);
+function maxDepthOf(agent) {
+  return asNumber(agent?.max_child_depth ?? agent?.maxChildDepth, 0);
 }
 
-function canDelegateOf(role) {
-  return role?.can_delegate === true || role?.canDelegate === true;
+function canDelegateOf(agent) {
+  return agent?.can_delegate === true || agent?.canDelegate === true;
 }
 
-function permissionLabelOf(role, locale) {
+function permissionPolicyOf(agent) {
   const raw =
-    typeof role?.permission_policy === "string" ? role.permission_policy : "";
+    typeof agent?.permission_policy === "string" ? agent.permission_policy : "";
+  return raw === "" ? "read_only" : raw;
+}
+
+function permissionLabelOf(agent, locale) {
+  const raw = permissionPolicyOf(agent);
   if (raw === "auto_write") {
     return tr(locale, "Writable", "可写");
   }
-  if (raw === "read_only" || raw === "") {
+  if (raw === "isolated_write") {
+    return tr(
+      locale,
+      "Supervised → isolated_worktree",
+      "Supervised → 隔离工作树 (isolated_worktree)",
+    );
+  }
+  if (raw === "full_access") {
+    return tr(locale, "Full access", "完全访问");
+  }
+  if (raw === "read_only") {
     return tr(locale, "Read-only", "只读");
   }
   return raw;
 }
 
-async function fetchRolesList() {
-  const result = await hostCall("host.agent_team.roles.list", {});
-  const roles = extractRoles(result).filter(
-    (role) => role && typeof role === "object",
-  );
-  rolesCache = roles;
-  return roles;
+function permissionToneOf(agent) {
+  const raw = permissionPolicyOf(agent);
+  if (raw === "auto_write" || raw === "full_access") {
+    return "success";
+  }
+  if (raw === "isolated_write") {
+    return "warning";
+  }
+  return "neutral";
 }
 
-async function lookupRole(roleId) {
-  let role = rolesCache.find((candidate) => roleIdOf(candidate) === roleId) ?? null;
-  if (role) {
-    return role;
+async function fetchAgentsList() {
+  const result = await hostCall("host.agent_team.agents.list", {});
+  const agents = extractAgents(result).filter(
+    (agent) => agent && typeof agent === "object",
+  );
+  agentsCache = agents;
+  return agents;
+}
+
+async function lookupAgent(agentId) {
+  let agent = agentsCache.find((candidate) => agentIdOf(candidate) === agentId) ?? null;
+  if (agent) {
+    return agent;
   }
   try {
-    const list = await fetchRolesList();
-    role = list.find((candidate) => roleIdOf(candidate) === roleId) ?? null;
+    const list = await fetchAgentsList();
+    agent = list.find((candidate) => agentIdOf(candidate) === agentId) ?? null;
   } catch (error) {
-    logStderr(`host.agent_team.roles.list failed: ${errorMessage(error)}`);
+    logStderr(`host.agent_team.agents.list failed: ${errorMessage(error)}`);
   }
-  return role;
+  return agent;
 }
 
-function createRoleSession(role) {
-  const roleId = roleIdOf(role);
-  const builtin = roleIsBuiltin(role, roleId);
-  const displayName = roleDisplayNameOf(role);
+function createAgentSession(agent) {
+  const agentId = agentIdOf(agent);
+  const builtin = agentIsBuiltin(agent, agentId);
+  const displayName = agentDisplayNameOf(agent);
   const savedDraft = {
-    provider: typeof role.provider === "string" ? role.provider : "",
-    model: typeof role.model === "string" ? role.model : "",
+    provider: typeof agent.provider === "string" ? agent.provider : "",
+    model: typeof agent.model === "string" ? agent.model : "",
     reasoning_effort:
-      typeof role.reasoning_effort === "string" ? role.reasoning_effort : "",
-    prefer_heterogeneous: role.prefer_heterogeneous === true,
+      typeof agent.reasoning_effort === "string" ? agent.reasoning_effort : "",
+    prefer_heterogeneous: agent.prefer_heterogeneous === true,
     display_name: displayName,
-    system_prompt: rolePromptOf(role, builtin),
+    system_prompt: agentPromptOf(agent, builtin),
   };
   return {
-    roleId,
+    agentId,
     builtin,
-    role,
+    agent,
     displayName,
     savedDisplayName: displayName,
     saved: { ...savedDraft },
@@ -761,27 +853,27 @@ function createRoleSession(role) {
   };
 }
 
-async function ensureRoleSession(roleId) {
-  if (!roleId) {
+async function ensureAgentSession(agentId) {
+  if (!agentId) {
     return null;
   }
-  if (roleSession && roleSession.roleId === roleId) {
-    return roleSession;
+  if (agentSession && agentSession.agentId === agentId) {
+    return agentSession;
   }
-  const role = await lookupRole(roleId);
-  if (!role) {
+  const agent = await lookupAgent(agentId);
+  if (!agent) {
     return null;
   }
-  roleSession = createRoleSession(role);
-  return roleSession;
+  agentSession = createAgentSession(agent);
+  return agentSession;
 }
 
 function sessionCurrentDisplayName(session) {
   if (session.builtin) {
-    return session.displayName || session.roleId;
+    return session.displayName || session.agentId;
   }
   const draft = String(session.draft.display_name ?? "").trim();
-  return draft !== "" ? draft : session.roleId;
+  return draft !== "" ? draft : session.agentId;
 }
 
 function sessionComparable(session, draft) {
@@ -801,31 +893,31 @@ function sessionComparable(session, draft) {
   return result;
 }
 
-function roleSessionDirty(session) {
+function agentSessionDirty(session) {
   return (
     JSON.stringify(sessionComparable(session, session.draft)) !==
     JSON.stringify(sessionComparable(session, session.saved))
   );
 }
 
-function applyRoleFormValues(draft, roleId, form) {
+function applyAgentFormValues(draft, agentId, form) {
   if (!form || typeof form !== "object") {
     return;
   }
   const readString = (key) => (typeof form[key] === "string" ? form[key] : null);
-  const provider = readString(`agent-team-role-${roleId}-provider`);
+  const provider = readString(`${AGENT_DETAIL_PREFIX}${agentId}-provider`);
   if (provider !== null) {
     draft.provider = provider;
   }
-  const model = readString(`agent-team-role-${roleId}-model`);
+  const model = readString(`${AGENT_DETAIL_PREFIX}${agentId}-model`);
   if (model !== null) {
     draft.model = model;
   }
-  const reasoning = readString(`agent-team-role-${roleId}-reasoning`);
+  const reasoning = readString(`${AGENT_DETAIL_PREFIX}${agentId}-reasoning`);
   if (reasoning !== null) {
     draft.reasoning_effort = reasoning;
   }
-  const heterogeneousKey = `agent-team-role-${roleId}-heterogeneous`;
+  const heterogeneousKey = `${AGENT_DETAIL_PREFIX}${agentId}-heterogeneous`;
   if (typeof form[heterogeneousKey] === "boolean") {
     draft.prefer_heterogeneous = form[heterogeneousKey];
   } else if (form[heterogeneousKey] === "true") {
@@ -833,72 +925,123 @@ function applyRoleFormValues(draft, roleId, form) {
   } else if (form[heterogeneousKey] === "false") {
     draft.prefer_heterogeneous = false;
   }
-  const displayName = readString(`agent-team-role-${roleId}-display-name`);
+  const displayName = readString(`${AGENT_DETAIL_PREFIX}${agentId}-display-name`);
   if (displayName !== null) {
     draft.display_name = displayName;
   }
-  const prompt = readString(`agent-team-role-${roleId}-prompt`);
+  const prompt = readString(`${AGENT_DETAIL_PREFIX}${agentId}-prompt`);
   if (prompt !== null) {
     draft.system_prompt = prompt;
   }
 }
 
-function applyRoleFieldPayload(draft, roleId, payload) {
+function applyAgentFieldPayload(draft, agentId, payload) {
   const fieldId = typeof payload.field_id === "string" ? payload.field_id : "";
   const value = payload.value;
   if (!fieldId) {
     return;
   }
   if (
-    fieldId === `agent-team-role-${roleId}-provider` &&
+    fieldId === `${AGENT_DETAIL_PREFIX}${agentId}-provider` &&
     typeof value === "string"
   ) {
     draft.provider = value;
   } else if (
-    fieldId === `agent-team-role-${roleId}-model` &&
+    fieldId === `${AGENT_DETAIL_PREFIX}${agentId}-model` &&
     typeof value === "string"
   ) {
     draft.model = value;
   } else if (
-    fieldId === `agent-team-role-${roleId}-reasoning` &&
+    fieldId === `${AGENT_DETAIL_PREFIX}${agentId}-reasoning` &&
     typeof value === "string"
   ) {
     draft.reasoning_effort = value;
   } else if (
-    fieldId === `agent-team-role-${roleId}-display-name` &&
+    fieldId === `${AGENT_DETAIL_PREFIX}${agentId}-display-name` &&
     typeof value === "string"
   ) {
     draft.display_name = value;
   } else if (
-    fieldId === `agent-team-role-${roleId}-prompt` &&
+    fieldId === `${AGENT_DETAIL_PREFIX}${agentId}-prompt` &&
     typeof value === "string"
   ) {
     draft.system_prompt = value;
-  } else if (fieldId === `agent-team-role-${roleId}-heterogeneous`) {
-    if (typeof value === "boolean") {
-      draft.prefer_heterogeneous = value;
-    } else if (value === "true") {
-      draft.prefer_heterogeneous = true;
-    } else if (value === "false") {
-      draft.prefer_heterogeneous = false;
-    }
+  } else if (fieldId === `${AGENT_DETAIL_PREFIX}${agentId}-heterogeneous`) {
+    draft.prefer_heterogeneous = parseBoolValue(value, draft.prefer_heterogeneous);
   }
 }
 
-function resolveDraftFieldRoleId(payload) {
+function resolveDraftFieldAgentId(payload) {
   const fieldId = typeof payload.field_id === "string" ? payload.field_id : "";
   if (fieldId) {
-    for (const suffix of ROLE_DETAIL_FIELD_SUFFIXES) {
-      const roleId = roleIdFromFieldId(fieldId, suffix);
-      if (roleId) {
-        return roleId;
+    for (const suffix of AGENT_DETAIL_FIELD_SUFFIXES) {
+      const agentId = agentIdFromFieldId(fieldId, suffix);
+      if (agentId) {
+        return agentId;
       }
     }
   }
-  if (roleSession) {
-    return roleSession.roleId;
+  if (agentSession) {
+    return agentSession.agentId;
   }
   return null;
+}
+
+// ---------------------------------------------------------------------------
+// Playbook helpers
+// ---------------------------------------------------------------------------
+
+async function fetchPlaybooksList() {
+  const result = await hostCall("host.agent_team.playbooks.list", {});
+  const playbooks = extractPlaybooks(result).filter(
+    (playbook) => playbook && typeof playbook === "object",
+  );
+  playbooksCache = playbooks;
+  return playbooks;
+}
+
+function playbookName(playbook, locale) {
+  const id = String(playbook?.playbook_id ?? "");
+  if (locale === "zh" && PLAYBOOK_ZH[id]) {
+    return PLAYBOOK_ZH[id].name;
+  }
+  const display = playbook?.display_name;
+  return typeof display === "string" && display.trim() !== "" ? display : id;
+}
+
+function playbookDescription(playbook, locale) {
+  const id = String(playbook?.playbook_id ?? "");
+  if (locale === "zh" && PLAYBOOK_ZH[id]) {
+    return PLAYBOOK_ZH[id].description;
+  }
+  const description = playbook?.description;
+  return typeof description === "string" ? description : "";
+}
+
+function playbookStageTitle(stage, locale) {
+  const stageId = String(stage?.stage_id ?? "");
+  if (locale === "zh" && STAGE_TITLES_ZH[stageId]) {
+    return STAGE_TITLES_ZH[stageId];
+  }
+  const title = stage?.title;
+  return typeof title === "string" && title.trim() !== "" ? title : stageId;
+}
+
+function playbookGateLabel(gate, locale) {
+  if (gate === "human_confirm") {
+    return tr(locale, "Human confirm gate", "人工确认门禁");
+  }
+  if (gate === "human_merge") {
+    return tr(locale, "Human merge gate", "人工合并门禁");
+  }
+  return tr(locale, "Automatic", "自动");
+}
+
+function playbookGateTone(gate) {
+  if (gate === "human_confirm" || gate === "human_merge") {
+    return "warning";
+  }
+  return "info";
 }
 
 // ---------------------------------------------------------------------------
@@ -978,17 +1121,17 @@ function buildAgentsEmptyState(locale, writable, idPrefix) {
   return child("empty_state", {
     id: `${idPrefix}-empty`,
     icon: "users",
-    label: tr(locale, "No Agents yet", "还没有 Agent"),
+    label: tr(locale, "No Team Agents yet", "还没有团队 Agent"),
     text: tr(
       locale,
-      "Create a custom Agent and it will show up here alongside the built-in Agents.",
-      "创建自定义 Agent 后，会和内置 Agent 一起显示在这里。",
+      "Create a custom Agent and it will show up here alongside the built-in Team Agents.",
+      "创建自定义 Agent 后，会和内置团队 Agent 一起显示在这里。",
     ),
     children: [
       child("button", {
         id: `${idPrefix}-empty-create`,
         label: tr(locale, "+ New custom Agent", "+ 新建自定义 Agent"),
-        action_id: "agent_team.role.create_open",
+        action_id: "agent_team.agent.create_open",
         tone: "info",
         disabled: !writable,
       }),
@@ -1016,16 +1159,16 @@ function buildSettingsHeaderNodes(locale, writable) {
               id: "agent-team-settings-description",
               text: tr(
                 locale,
-                "Manage all Agents, models and collaboration policies.",
-                "管理所有 Agent 的模型配置，以及协作策略。",
+                "Manage Team Agents, model overrides, collaboration policies and Playbooks.",
+                "管理团队 Agent、模型覆盖、协作策略与 Playbooks。",
               ),
             }),
           ],
         }),
         child("button", {
-          id: "agent-team-role-create-open",
+          id: "agent-team-agent-create-open",
           label: tr(locale, "+ New custom Agent", "+ 新建自定义 Agent"),
-          action_id: "agent_team.role.create_open",
+          action_id: "agent_team.agent.create_open",
           tone: "info",
           disabled: !writable,
         }),
@@ -1034,63 +1177,57 @@ function buildSettingsHeaderNodes(locale, writable) {
   ];
 }
 
-function buildRoleCard(role, locale) {
-  const roleId = roleIdOf(role);
-  const displayName = roleDisplayNameOf(role);
-  const builtin = roleIsBuiltin(role, roleId);
+function agentCardSummary(agent, locale) {
   const provider =
-    typeof role.provider === "string" && role.provider !== ""
-      ? role.provider
+    typeof agent.provider === "string" && agent.provider !== ""
+      ? agent.provider
       : "—";
   const model =
-    typeof role.model === "string" && role.model !== "" ? role.model : "—";
+    typeof agent.model === "string" && agent.model !== "" ? agent.model : "—";
   const effort =
-    typeof role.reasoning_effort === "string" && role.reasoning_effort !== ""
-      ? role.reasoning_effort
+    typeof agent.reasoning_effort === "string" && agent.reasoning_effort !== ""
+      ? agent.reasoning_effort
       : tr(locale, "Model default", "模型默认");
+  return `${provider} · ${model} · ${effort}`;
+}
 
-  const badges = [];
-  if (builtin) {
+function buildAgentCard(agent, locale, writable) {
+  const agentId = agentIdOf(agent);
+  const displayName = agentDisplayNameOf(agent);
+  const builtin = agentIsBuiltin(agent, agentId);
+  const badges = [
+    child("badge", {
+      id: `${AGENT_DETAIL_PREFIX}type-${agentId}`,
+      label: builtin
+        ? tr(locale, "Built-in", "内置")
+        : tr(locale, "Custom", "自定义"),
+      tone: builtin ? "info" : "accent",
+    }),
+    child("badge", {
+      id: `${AGENT_DETAIL_PREFIX}permission-${agentId}`,
+      label: permissionLabelOf(agent, locale),
+      tone: permissionToneOf(agent),
+    }),
+  ];
+  if (canDelegateOf(agent)) {
     badges.push(
       child("badge", {
-        id: `agent-team-role-type-${roleId}`,
-        label: tr(locale, "Built-in", "内置"),
-        tone: "info",
-      }),
-    );
-    badges.push(
-      child("badge", {
-        id: `agent-team-role-permission-${roleId}`,
-        label: permissionLabelOf(role, locale),
-        tone: role.permission_policy === "auto_write" ? "success" : "neutral",
-      }),
-    );
-    if (canDelegateOf(role)) {
-      badges.push(
-        child("badge", {
-          id: `agent-team-role-delegate-${roleId}`,
-          label: tr(
-            locale,
-            `Delegable · depth ${maxDepthOf(role)}`,
-            `可委派 · 深度 ${maxDepthOf(role)}`,
-          ),
-          tone: "accent",
-        }),
-      );
-    }
-  } else {
-    badges.push(
-      child("badge", {
-        id: `agent-team-role-type-${roleId}`,
-        label: tr(locale, "Custom", "自定义"),
+        id: `${AGENT_DETAIL_PREFIX}delegate-${agentId}`,
+        label: tr(
+          locale,
+          `Delegable · depth ${maxDepthOf(agent)}`,
+          `可委派 · 深度 ${maxDepthOf(agent)}`,
+        ),
         tone: "accent",
       }),
     );
+  }
+  if (!builtin) {
     const configured =
-      typeof role.system_prompt === "string" && role.system_prompt.trim() !== "";
+      typeof agent.system_prompt === "string" && agent.system_prompt.trim() !== "";
     badges.push(
       child("badge", {
-        id: `agent-team-role-prompt-status-${roleId}`,
+        id: `${AGENT_DETAIL_PREFIX}prompt-status-${agentId}`,
         label: configured
           ? tr(locale, "Configured prompt", "已配置提示词")
           : tr(locale, "Default prompt", "默认提示词"),
@@ -1098,40 +1235,55 @@ function buildRoleCard(role, locale) {
       }),
     );
   }
-
   return child("card", {
-    id: `agent-team-role-${roleId}`,
+    id: `${AGENT_DETAIL_PREFIX}${agentId}`,
     label: displayName,
-    action_id: `agent_team.role.open.${roleId}`,
+    action_id: `agent_team.agent.open.${agentId}`,
     children: [
       child("row", {
-        id: `agent-team-role-identity-${roleId}`,
+        id: `${AGENT_DETAIL_PREFIX}identity-${agentId}`,
         children: [
           child("badge", {
-            id: `agent-team-role-avatar-${roleId}`,
+            id: `${AGENT_DETAIL_PREFIX}avatar-${agentId}`,
             label: initialOf(displayName),
             tone: builtin ? "info" : "accent",
           }),
           child("text", {
-            id: `agent-team-role-id-${roleId}`,
-            text: roleId,
+            id: `${AGENT_DETAIL_PREFIX}id-${agentId}`,
+            text: `@${agentId}`,
             monospace: true,
           }),
         ],
       }),
       child("text", {
-        id: `agent-team-role-summary-${roleId}`,
-        text: `${provider} · ${model} · ${effort}`,
+        id: `${AGENT_DETAIL_PREFIX}summary-${agentId}`,
+        text: agentCardSummary(agent, locale),
       }),
       child("row", {
-        id: `agent-team-role-badges-${roleId}`,
+        id: `${AGENT_DETAIL_PREFIX}badges-${agentId}`,
         children: [
           ...badges,
           child("text", {
-            id: `agent-team-role-open-hint-${roleId}`,
+            id: `${AGENT_DETAIL_PREFIX}open-hint-${agentId}`,
             text: tr(locale, "View / edit →", "查看 / 编辑 →"),
           }),
         ],
+      }),
+      child("switch", {
+        id: `${AGENT_DETAIL_PREFIX}${agentId}-heterogeneous`,
+        label: tr(
+          locale,
+          "Heterogeneous avoidance (Upstream + Main)",
+          "异构路由避让（Upstream + Main）",
+        ),
+        description: tr(
+          locale,
+          "Avoid upstream Agent Worker and Main Session providers when routing this Agent.",
+          "调度该 Agent 时避开上游 Agent Worker 与主会话使用的 Provider。",
+        ),
+        checked: agent.prefer_heterogeneous === true,
+        on_change_action_id: "agent_team.agent.heterogeneous_changed",
+        disabled: !writable,
       }),
     ],
   });
@@ -1167,7 +1319,7 @@ function buildPolicyTab(locale, writable) {
           label: tr(
             locale,
             `Review rounds limit ${saved.review_rounds_limit}`,
-            `Review 轮数上限 ${saved.review_rounds_limit}`,
+            `评审轮次上限 ${saved.review_rounds_limit}`,
           ),
           tone: "neutral",
         }),
@@ -1193,19 +1345,31 @@ function buildPolicyTab(locale, writable) {
     }),
     child("input", {
       id: "agent-team-policy-max-concurrency",
-      label: tr(locale, "Max concurrent subtasks", "最大并发子任务数"),
+      label: tr(
+        locale,
+        "Max concurrent Agent Worker slots",
+        "最大并发 Agent Worker 槽位",
+      ),
       input_type: "number",
       min: 1,
       max: 16,
       step: 1,
       value: String(effective.max_concurrency),
-      description: tr(locale, "Range 1–16.", "范围 1–16。"),
+      description: tr(
+        locale,
+        "Range 1–16. New workers beyond the slot limit wait in a FIFO queue.",
+        "范围 1–16；超出槽位的新 Worker 自动进入 FIFO 队列等待。",
+      ),
       on_change_action_id: "agent_team.policy.changed",
       disabled: !writable,
     }),
     child("input", {
       id: "agent-team-policy-review-rounds",
-      label: tr(locale, "Review rounds limit", "Review 轮数上限"),
+      label: tr(
+        locale,
+        "Review rounds limit per session",
+        "每会话评审轮次上限（review_rounds_limit）",
+      ),
       input_type: "number",
       min: 1,
       max: 10,
@@ -1213,8 +1377,8 @@ function buildPolicyTab(locale, writable) {
       value: String(effective.review_rounds_limit),
       description: tr(
         locale,
-        "Automatic Review requests stop above this limit.",
-        "超过上限停止自动发起 Review。",
+        "Controls the maximum review rounds for @reviewer → @implementer follow-up loops.",
+        "控制 @reviewer → @implementer 返修闭环的最大评审轮数。",
       ),
       on_change_action_id: "agent_team.policy.changed",
       disabled: !writable,
@@ -1228,8 +1392,8 @@ function buildPolicyTab(locale, writable) {
       ),
       description: tr(
         locale,
-        "Allow the lead agent to merge clean isolated worktrees directly, still creating a checkpoint; conflicts always pause.",
-        "允许 lead agent 在无冲突时直接合并隔离工作树，仍创建检查点；冲突时总是暂停。",
+        "Allow the main session to merge clean isolated worktrees directly while still creating a checkpoint; conflicts always pause.",
+        "允许主会话在无冲突时直接合并隔离工作树，仍创建检查点；冲突时总是暂停。",
       ),
       checked: effective.auto_merge_if_clean === true,
       on_change_action_id: "agent_team.policy.changed",
@@ -1239,13 +1403,13 @@ function buildPolicyTab(locale, writable) {
       id: "agent-team-policy-auto-feedback",
       label: tr(
         locale,
-        "Auto-feedback subtask results to the main session",
-        "子任务完成后自动回传主会话",
+        "Auto-feedback Agent Worker results to the Main Session",
+        "Agent Worker 完成后自动回传主会话",
       ),
       description: tr(
         locale,
-        "Automatically return finished subtask results to the main session and continue; this is the only place for this setting.",
-        "子任务完成后自动把结果回传主会话并继续处理；这是该项唯一配置入口。",
+        "Automatically return finished Agent Worker results to the Main Session; if the Main Session already consumed the result via agent_team_wait, the redundant wake is suppressed.",
+        "Agent Worker 完成后自动把结果回传主会话；若主会话已在 agent_team_wait 中消费结果，将自动去重避免重复唤醒。",
       ),
       checked: effective.auto_feedback_to_lead !== false,
       on_change_action_id: "agent_team.policy.changed",
@@ -1281,6 +1445,119 @@ function buildPolicyTab(locale, writable) {
   });
 }
 
+function buildPlaybookCard(playbook, locale) {
+  const playbookId = String(playbook.playbook_id ?? "");
+  const stages = Array.isArray(playbook.stages) ? playbook.stages : [];
+  const stageNodes = stages.map((stage, index) => {
+    const stageId = String(stage?.stage_id ?? `stage-${index + 1}`);
+    const agentId =
+      typeof stage?.agent_id === "string" && stage.agent_id !== ""
+        ? stage.agent_id
+        : null;
+    const stageTitle = playbookStageTitle(stage, locale);
+    const gate = String(stage?.gate ?? "automatic");
+    const agentPart = agentId ? `@${agentId} ` : "";
+    return child("row", {
+      id: `agent-team-playbook-${playbookId}-stage-${stageId}`,
+      children: [
+        child("badge", {
+          id: `agent-team-playbook-${playbookId}-stage-${stageId}-index`,
+          label: String(index + 1),
+          tone: "neutral",
+        }),
+        child("text", {
+          id: `agent-team-playbook-${playbookId}-stage-${stageId}-title`,
+          text: `${agentPart}${stageTitle}`,
+        }),
+        child("badge", {
+          id: `agent-team-playbook-${playbookId}-stage-${stageId}-gate`,
+          label: playbookGateLabel(gate, locale),
+          tone: playbookGateTone(gate),
+        }),
+      ],
+    });
+  });
+  const children = [
+    child("row", {
+      id: `agent-team-playbook-${playbookId}-badges`,
+      children: [
+        child("badge", {
+          id: `agent-team-playbook-${playbookId}-token`,
+          label: `@${playbookId}`,
+          tone: "warning",
+        }),
+        child("badge", {
+          id: `agent-team-playbook-${playbookId}-type`,
+          label: playbook.builtin === false
+            ? tr(locale, "Custom", "自定义")
+            : tr(locale, "Built-in", "内置"),
+          tone: playbook.builtin === false ? "accent" : "info",
+        }),
+      ],
+    }),
+    child("text", {
+      id: `agent-team-playbook-${playbookId}-description`,
+      text: playbookDescription(playbook, locale),
+    }),
+    child("stack", {
+      id: `agent-team-playbook-${playbookId}-stages`,
+      children: stageNodes,
+    }),
+    child("text", {
+      id: `agent-team-playbook-${playbookId}-gate-note`,
+      text: tr(
+        locale,
+        "Automatic stages advance in order; human confirm and human merge gates pause until the Main Session confirms.",
+        "自动阶段按顺序推进；人工确认与人工合并门禁会暂停，等待主会话确认。",
+      ),
+    }),
+  ];
+  return child("card", {
+    id: `agent-team-playbook-${playbookId}`,
+    label: playbookName(playbook, locale),
+    children,
+  });
+}
+
+function buildPlaybooksTab(locale, playbooks) {
+  const children = [
+    child("text", {
+      id: "agent-team-playbooks-guide",
+      text: tr(
+        locale,
+        "Built-in Playbooks orchestrate Team Agents through explicit stages and human gates; mention them with @ in the Composer.",
+        "内置 Playbooks 通过明确阶段与人工门禁编排团队 Agent；可在 Composer 中使用 @ 唤起。",
+      ),
+    }),
+  ];
+  if (playbooks.length === 0) {
+    children.push(
+      child("empty_state", {
+        id: "agent-team-playbooks-empty",
+        icon: "workflow",
+        label: tr(locale, "No Playbooks available", "暂无可用 Playbook"),
+        text: tr(
+          locale,
+          "The host did not report any Playbook definitions.",
+          "宿主未返回任何 Playbook 定义。",
+        ),
+      }),
+    );
+  } else {
+    children.push(
+      child("stack", {
+        id: "agent-team-playbooks-list",
+        children: playbooks.map((playbook) => buildPlaybookCard(playbook, locale)),
+      }),
+    );
+  }
+  return child("stack", {
+    id: "agent-team-playbooks-tab",
+    value: "playbooks",
+    children,
+  });
+}
+
 async function renderSettingsNodes(context) {
   const locale = localeFromContext(context);
   const writable = isWritable(context);
@@ -1307,11 +1584,13 @@ async function renderSettingsNodes(context) {
     ]);
   }
 
-  let roles = [];
+  let agents = [];
+  let playbooks = [];
   let loadError = null;
   try {
     await refreshProviders();
-    roles = await fetchRolesList();
+    agents = await fetchAgentsList();
+    playbooks = await fetchPlaybooksList();
     await loadGlobalPolicy();
   } catch (error) {
     loadError = error;
@@ -1327,7 +1606,7 @@ async function renderSettingsNodes(context) {
     ]);
   }
   if (state === "empty") {
-    roles = [];
+    agents = [];
   }
 
   const topNodes = [];
@@ -1342,16 +1621,33 @@ async function renderSettingsNodes(context) {
     id: "agent-team-agents-guide",
     text: tr(
       locale,
-      "Built-in and custom Agents are shown together; click any card to view details and edit in a dialog.",
-      "内置与自定义 Agent 统一展示；点击任意卡片，在弹窗中查看详情并编辑。",
+      "Built-in and custom Team Agents are shown together; click any card to view details and edit in a dialog.",
+      "内置与自定义团队 Agent 统一展示；点击任意卡片，在弹窗中查看详情并编辑。",
+    ),
+  });
+  const permissionNote = child("text", {
+    id: "agent-team-agents-permission-note",
+    text: tr(
+      locale,
+      "Permission matrix: @scout and @reviewer are always read-only; @implementer defaults to Supervised → isolated_worktree and requires confirmation before merging.",
+      "权限矩阵：@scout 与 @reviewer 恒定只读；@implementer 在 Supervised 模式下默认使用 isolated_worktree 在隔离工作树写入，合并前需人工确认。",
+    ),
+  });
+  const heterogeneousNote = child("text", {
+    id: "agent-team-agents-heterogeneous-note",
+    text: tr(
+      locale,
+      "Heterogeneous avoidance switches away from Upstream Agent Worker and Main Session providers when a healthy alternative exists.",
+      "异构路由避让开启后，将避开上游 Agent Worker 与主会话所用的 Provider；无可用备选时降级为默认 Provider。",
     ),
   });
   const policyTab = buildPolicyTab(locale, writable);
-  const rolesEmpty = roles.length === 0;
+  const playbooksTab = buildPlaybooksTab(locale, playbooks);
+  const agentsEmpty = agents.length === 0;
 
   const buildTabs = (cards, warningNodes) => {
-    const agentsChildren = [guide];
-    if (rolesEmpty) {
+    const agentsChildren = [guide, permissionNote, heterogeneousNote];
+    if (agentsEmpty) {
       agentsChildren.push(
         buildAgentsEmptyState(locale, writable, "agent-team-agents"),
       );
@@ -1372,35 +1668,49 @@ async function renderSettingsNodes(context) {
     return child("tabs", {
       id: "agent-team-settings-tabs",
       label: "Agent Team",
-      value: activeTab === "policy" ? "policy" : "agents",
+      value: normalizeTab(activeTab),
       options: [
-        { value: "agents", label: `Agents (${roles.length})` },
-        { value: "policy", label: tr(locale, "Collaboration policy", "协作策略") },
+        {
+          value: "agents",
+          label: tr(
+            locale,
+            `Team Agents (${agents.length})`,
+            `团队 Agent (${agents.length})`,
+          ),
+        },
+        {
+          value: "policy",
+          label: tr(locale, "Collaboration Policy", "协作策略"),
+        },
+        {
+          value: "playbooks",
+          label: `Playbooks (${playbooks.length})`,
+        },
       ],
       on_change_action_id: "agent_team.tab.changed",
-      children: [agentsTab, policyTab],
+      children: [agentsTab, policyTab, playbooksTab],
     });
   };
 
-  if (rolesEmpty) {
+  if (agentsEmpty) {
     return makeRoot([...headerNodes, ...topNodes, buildTabs([], [])]);
   }
 
   const baseTree = makeRoot([...headerNodes, ...topNodes, buildTabs([], [])]);
   let used = countTreeNodes(baseTree);
   const entries = [];
-  for (let index = 0; index < roles.length; index += 1) {
-    const role = roles[index];
-    const roleId = roleIdOf(role);
-    if (!roleId) {
+  for (let index = 0; index < agents.length; index += 1) {
+    const agent = agents[index];
+    const agentId = agentIdOf(agent);
+    if (!agentId) {
       continue;
     }
-    const card = buildRoleCard(role, locale);
+    const card = buildAgentCard(agent, locale, writable);
     entries.push({
       index,
       card,
       nodes: uiNodeCount(card),
-      custom: !roleIsBuiltin(role, roleId),
+      custom: !agentIsBuiltin(agent, agentId),
     });
   }
   let available = UI_NODE_BUDGET - used;
@@ -1426,9 +1736,9 @@ async function renderSettingsNodes(context) {
     omitted > 0
       ? [
           child("callout", {
-            id: "agent-team-roles-truncated",
+            id: "agent-team-agents-truncated",
             tone: "warning",
-            label: tr(locale, "More Agents hidden", "更多 Agent 已隐藏"),
+            label: tr(locale, "More Team Agents hidden", "更多团队 Agent 已隐藏"),
             text: tr(
               locale,
               `${omitted} additional Agent(s) are omitted to stay within the host UI node limit.`,
@@ -1448,76 +1758,62 @@ async function renderSettingsNodes(context) {
 // Dialog builders
 // ---------------------------------------------------------------------------
 
-function buildRoleDialogHeader(session, locale) {
-  const roleId = session.roleId;
+function buildAgentDialogHeader(session, locale) {
+  const agentId = session.agentId;
   const builtin = session.builtin;
   const displayName = sessionCurrentDisplayName(session);
-  const badges = [];
-  if (builtin) {
+  const badges = [
+    child("badge", {
+      id: `agent-team-agent-dialog-type-${agentId}`,
+      label: builtin
+        ? tr(locale, "Built-in", "内置")
+        : tr(locale, "Custom", "自定义"),
+      tone: builtin ? "info" : "accent",
+    }),
+    child("badge", {
+      id: `agent-team-agent-dialog-permission-${agentId}`,
+      label: permissionLabelOf(session.agent, locale),
+      tone: permissionToneOf(session.agent),
+    }),
+  ];
+  if (canDelegateOf(session.agent)) {
     badges.push(
       child("badge", {
-        id: `agent-team-role-dialog-type-${roleId}`,
-        label: tr(locale, "Built-in", "内置"),
-        tone: "info",
-      }),
-    );
-    badges.push(
-      child("badge", {
-        id: `agent-team-role-dialog-permission-${roleId}`,
-        label: permissionLabelOf(session.role, locale),
-        tone:
-          session.role && session.role.permission_policy === "auto_write"
-            ? "success"
-            : "neutral",
-      }),
-    );
-    if (canDelegateOf(session.role)) {
-      badges.push(
-        child("badge", {
-          id: `agent-team-role-dialog-delegate-${roleId}`,
-          label: tr(
-            locale,
-            `Delegable · depth ${maxDepthOf(session.role)}`,
-            `可委派 · 深度 ${maxDepthOf(session.role)}`,
-          ),
-          tone: "accent",
-        }),
-      );
-    }
-  } else {
-    badges.push(
-      child("badge", {
-        id: `agent-team-role-dialog-type-${roleId}`,
-        label: tr(locale, "Custom", "自定义"),
+        id: `agent-team-agent-dialog-delegate-${agentId}`,
+        label: tr(
+          locale,
+          `Delegable · depth ${maxDepthOf(session.agent)}`,
+          `可委派 · 深度 ${maxDepthOf(session.agent)}`,
+        ),
         tone: "accent",
       }),
     );
   }
   return child("row", {
-    id: `agent-team-role-dialog-header-${roleId}`,
+    id: `agent-team-agent-dialog-header-${agentId}`,
     children: [
       child("badge", {
-        id: `agent-team-role-dialog-avatar-${roleId}`,
+        id: `agent-team-agent-dialog-avatar-${agentId}`,
         label: initialOf(displayName),
         tone: builtin ? "info" : "accent",
       }),
       child("stack", {
-        id: `agent-team-role-dialog-identity-${roleId}`,
+        id: `agent-team-agent-dialog-identity-${agentId}`,
         children: [
           child("text", {
-            id: `agent-team-role-dialog-name-${roleId}`,
+            id: `agent-team-agent-dialog-name-${agentId}`,
             text: displayName,
           }),
           child("text", {
-            id: `agent-team-role-dialog-role-id-${roleId}`,
-            text: roleId,
+            id: `agent-team-agent-dialog-agent-id-${agentId}`,
+            text: `@${agentId}`,
             monospace: true,
           }),
         ],
       }),
       ...badges,
       child("button", {
-        id: `agent-team-role-dialog-close-${roleId}`,
+        id: `agent-team-agent-dialog-close-${agentId}`,
         label: tr(locale, "Close", "关闭"),
         action_id: "agent_team.dialog.close",
       }),
@@ -1525,64 +1821,64 @@ function buildRoleDialogHeader(session, locale) {
   });
 }
 
-function buildRoleDetailDialog(session, context) {
+function buildAgentDetailDialog(session, context) {
   const locale = localeFromContext(context);
   const writable = isWritable(context);
-  const roleId = session.roleId;
+  const agentId = session.agentId;
   const builtin = session.builtin;
   const draft = session.draft;
-  const dirty = roleSessionDirty(session);
+  const dirty = agentSessionDirty(session);
   const fieldDisabled = !writable;
 
-  const bodyChildren = [buildRoleDialogHeader(session, locale)];
+  const bodyChildren = [buildAgentDialogHeader(session, locale)];
 
   bodyChildren.push(
     child("select", {
-      id: `agent-team-role-${roleId}-provider`,
-      label: tr(locale, "Provider", "供应商"),
+      id: `${AGENT_DETAIL_PREFIX}${agentId}-provider`,
+      label: tr(locale, "Provider", "Provider"),
       value: draft.provider ?? "",
       options: providerOptionsFor(draft.provider ?? ""),
-      on_change_action_id: "agent_team.role.provider_changed",
+      on_change_action_id: "agent_team.agent.provider_changed",
       disabled: fieldDisabled,
     }),
   );
   bodyChildren.push(
     child("select", {
-      id: `agent-team-role-${roleId}-model`,
+      id: `${AGENT_DETAIL_PREFIX}${agentId}-model`,
       label: tr(locale, "Model", "模型"),
       value: draft.model ?? "",
       options: modelOptionsFor(draft.provider ?? ""),
       allow_custom: true,
       custom_placeholder: tr(locale, "Enter a model id", "输入模型 ID"),
-      on_change_action_id: "agent_team.role.model_changed",
+      on_change_action_id: "agent_team.agent.model_changed",
       disabled: fieldDisabled,
     }),
   );
   bodyChildren.push(
     child("select", {
-      id: `agent-team-role-${roleId}-reasoning`,
+      id: `${AGENT_DETAIL_PREFIX}${agentId}-reasoning`,
       label: tr(locale, "Reasoning effort", "推理强度"),
       value: draft.reasoning_effort ?? "",
       options: effortOptionsFor(locale, draft.reasoning_effort ?? ""),
-      on_change_action_id: "agent_team.role.draft_changed",
+      on_change_action_id: "agent_team.agent.draft_changed",
       disabled: fieldDisabled,
     }),
   );
   bodyChildren.push(
     child("switch", {
-      id: `agent-team-role-${roleId}-heterogeneous`,
+      id: `${AGENT_DETAIL_PREFIX}${agentId}-heterogeneous`,
       label: tr(
         locale,
-        "Prefer a different provider",
-        "优先使用不同供应商",
+        "Heterogeneous avoidance (Upstream + Main)",
+        "异构路由避让（Upstream + Main）",
       ),
       description: tr(
         locale,
-        "Prefer a different provider from the lead session and the implementer.",
-        "优先选择与主会话和 implementer 不同的供应商。",
+        "Avoid upstream Agent Worker and Main Session providers; degrade to the configured provider when no healthy alternative exists.",
+        "避开上游 Agent Worker 与主会话使用的 Provider；无可用备选时降级为默认 Provider。",
       ),
       checked: draft.prefer_heterogeneous === true,
-      on_change_action_id: "agent_team.role.draft_changed",
+      on_change_action_id: "agent_team.agent.draft_changed",
       disabled: fieldDisabled,
     }),
   );
@@ -1590,38 +1886,38 @@ function buildRoleDetailDialog(session, context) {
   if (!builtin) {
     bodyChildren.push(
       child("input", {
-        id: `agent-team-role-${roleId}-display-name`,
+        id: `${AGENT_DETAIL_PREFIX}${agentId}-display-name`,
         label: tr(locale, "Display name", "显示名称"),
         value: draft.display_name ?? "",
-        on_change_action_id: "agent_team.role.draft_changed",
+        on_change_action_id: "agent_team.agent.draft_changed",
         disabled: fieldDisabled,
       }),
     );
     bodyChildren.push(
       child("section", {
-        id: `agent-team-role-${roleId}-prompt-section`,
-        label: "System prompt",
+        id: `${AGENT_DETAIL_PREFIX}${agentId}-prompt-section`,
+        label: tr(locale, "System prompt", "系统提示词"),
         children: [
           child("textarea", {
-            id: `agent-team-role-${roleId}-prompt`,
+            id: `${AGENT_DETAIL_PREFIX}${agentId}-prompt`,
             rows: 6,
             value: draft.system_prompt ?? "",
-            on_change_action_id: "agent_team.role.draft_changed",
+            on_change_action_id: "agent_team.agent.draft_changed",
             disabled: fieldDisabled,
           }),
           child("row", {
-            id: `agent-team-role-${roleId}-prompt-actions`,
+            id: `${AGENT_DETAIL_PREFIX}${agentId}-prompt-actions`,
             children: [
               child("button", {
-                id: `agent-team-role-preview-${roleId}`,
+                id: `agent-team-agent-preview-${agentId}`,
                 label: tr(locale, "Preview prompt", "预览提示词"),
-                action_id: "agent_team.role.preview",
+                action_id: "agent_team.agent.preview",
                 disabled: fieldDisabled,
               }),
             ],
           }),
           child("text", {
-            id: `agent-team-role-${roleId}-prompt-hint`,
+            id: `${AGENT_DETAIL_PREFIX}${agentId}-prompt-hint`,
             text: tr(
               locale,
               "Leave blank to use the default custom Agent prompt; preview the effective prompt before saving.",
@@ -1631,108 +1927,119 @@ function buildRoleDetailDialog(session, context) {
         ],
       }),
     );
+  } else {
+    bodyChildren.push(
+      child("text", {
+        id: `${AGENT_DETAIL_PREFIX}${agentId}-builtin-prompt-note`,
+        text: tr(
+          locale,
+          "This built-in Agent prompt is maintained once in host core and cannot be edited here.",
+          "该内置 Agent 的提示词由宿主核心统一维护，此处不可编辑。",
+        ),
+      }),
+    );
   }
 
   const footerChildren = [];
   if (builtin) {
     footerChildren.push(
       child("button", {
-        id: `agent-team-role-reset-${roleId}`,
+        id: `agent-team-agent-reset-${agentId}`,
         label: tr(locale, "Reset to default", "重置为默认"),
-        action_id: "agent_team.role.reset_default",
+        action_id: "agent_team.agent.reset_default",
         disabled: fieldDisabled,
       }),
     );
   } else {
     footerChildren.push(
       child("button", {
-        id: `agent-team-role-delete-${roleId}`,
+        id: `agent-team-agent-delete-${agentId}`,
         label: tr(locale, "Delete", "删除"),
         tone: "danger",
-        action_id: "agent_team.role.delete_open",
+        action_id: "agent_team.agent.delete_open",
         disabled: fieldDisabled,
       }),
     );
     footerChildren.push(
       child("button", {
-        id: `agent-team-role-undo-${roleId}`,
+        id: `agent-team-agent-undo-${agentId}`,
         label: tr(locale, "Undo changes", "撤销修改"),
-        action_id: "agent_team.role.undo",
+        action_id: "agent_team.agent.undo",
         disabled: fieldDisabled || !dirty,
       }),
     );
   }
   footerChildren.push(
     child("button", {
-      id: `agent-team-role-cancel-${roleId}`,
+      id: `agent-team-agent-cancel-${agentId}`,
       label: tr(locale, "Cancel", "取消"),
       action_id: "agent_team.dialog.close",
     }),
   );
   footerChildren.push(
     child("button", {
-      id: `agent-team-role-save-${roleId}`,
+      id: `agent-team-agent-save-${agentId}`,
       label: tr(locale, "Save", "保存"),
-      action_id: "agent_team.role.save",
+      action_id: "agent_team.agent.save",
       tone: "info",
       disabled: fieldDisabled || !dirty,
     }),
   );
   bodyChildren.push(
     child("row", {
-      id: `agent-team-role-dialog-actions-${roleId}`,
+      id: `agent-team-agent-dialog-actions-${agentId}`,
       children: footerChildren,
     }),
   );
 
   return {
-    id: `agent-team-role-dialog-${roleId}`,
+    id: `agent-team-agent-dialog-${agentId}`,
     title: sessionCurrentDisplayName(session),
-    description: roleId,
+    description: `@${agentId}`,
     size: builtin ? "xl" : "lg",
     nodes: [
       child("stack", {
-        id: `agent-team-role-dialog-body-${roleId}`,
+        id: `agent-team-agent-dialog-body-${agentId}`,
         children: bodyChildren,
       }),
     ],
   };
 }
 
-function buildPreviewDialog(data, locale, roleId) {
+function buildPreviewDialog(data, locale, agentId) {
   return {
-    id: `agent-team-preview-${roleId}`,
+    id: `agent-team-preview-${agentId}`,
     title: tr(locale, "Prompt preview", "提示词预览"),
-    description: roleId,
+    description: `@${agentId}`,
     size: "lg",
     nodes: [
       child("section", {
-        id: `agent-team-preview-guardrails-${roleId}`,
+        id: `agent-team-preview-guardrails-${agentId}`,
         label: tr(
           locale,
           "Host guardrails (read-only)",
-          "Host guardrails（不可修改）",
+          "宿主护栏（只读）",
         ),
         children: [
           child("code", {
-            id: `agent-team-preview-guardrails-code-${roleId}`,
+            id: `agent-team-preview-guardrails-code-${agentId}`,
             text: data.host_guardrails,
           }),
         ],
       }),
       child("section", {
-        id: `agent-team-preview-role-${roleId}`,
-        label: "Effective role prompt",
+        id: `agent-team-preview-agent-${agentId}`,
+        label: tr(locale, "Effective agent prompt", "生效 Agent 提示词"),
         children: [
           child("code", {
-            id: `agent-team-preview-role-code-${roleId}`,
-            text: data.effective_role_prompt,
+            id: `agent-team-preview-agent-code-${agentId}`,
+            text: data.effective_agent_prompt,
           }),
         ],
       }),
       child("section", {
-        id: `agent-team-preview-composed-${roleId}`,
-        label: "Composed prompt",
+        id: `agent-team-preview-composed-${agentId}`,
+        label: tr(locale, "Composed prompt", "组合后的提示词"),
         children: [
           child("code", {
             id: "agent-team-composed-prompt",
@@ -1741,12 +2048,12 @@ function buildPreviewDialog(data, locale, roleId) {
         ],
       }),
       child("row", {
-        id: `agent-team-preview-actions-${roleId}`,
+        id: `agent-team-preview-actions-${agentId}`,
         children: [
           child("button", {
             id: "agent-team-preview-back",
             label: tr(locale, "Back to edit", "返回编辑"),
-            action_id: "agent_team.role.preview_back",
+            action_id: "agent_team.agent.preview_back",
           }),
           child("button", {
             id: "agent-team-preview-close",
@@ -1760,30 +2067,30 @@ function buildPreviewDialog(data, locale, roleId) {
 }
 
 function buildDeleteConfirmDialog(session, locale) {
-  const roleId = session.roleId;
-  const displayName = session.savedDisplayName || roleId;
+  const agentId = session.agentId;
+  const displayName = session.savedDisplayName || agentId;
   return {
-    id: `agent-team-delete-dialog-${roleId}`,
+    id: `agent-team-delete-dialog-${agentId}`,
     title: tr(locale, "Delete custom Agent?", "删除自定义 Agent？"),
     description: tr(
       locale,
-      `Delete "${displayName}"? This cannot be undone, and @role:${roleId} mentions will stop working.`,
-      `删除「${displayName}」？此操作不可撤销，且 @role:${roleId} 提及将失效。`,
+      `Delete "${displayName}"? This cannot be undone, and @${agentId} mentions will stop working.`,
+      `删除「${displayName}」？此操作不可撤销，且 @${agentId} 提及将失效。`,
     ),
     nodes: [
       child("row", {
-        id: `agent-team-delete-actions-${roleId}`,
+        id: `agent-team-delete-actions-${agentId}`,
         children: [
           child("button", {
             id: "agent-team-delete-cancel",
             label: tr(locale, "Cancel", "取消"),
-            action_id: "agent_team.role.delete_cancel",
+            action_id: "agent_team.agent.delete_cancel",
           }),
           child("button", {
             id: "agent-team-delete-confirm",
             label: tr(locale, "Delete", "删除"),
             tone: "danger",
-            action_id: "agent_team.role.delete_confirm",
+            action_id: "agent_team.agent.delete_confirm",
           }),
         ],
       }),
@@ -1792,9 +2099,9 @@ function buildDeleteConfirmDialog(session, locale) {
 }
 
 function defaultCreateValues() {
-  const selection = defaultRoleModelSelection();
+  const selection = defaultAgentModelSelection();
   return {
-    "agent-team-create-role-id": "",
+    "agent-team-create-agent-id": "",
     "agent-team-create-display-name": "",
     "agent-team-create-provider": selection.provider,
     "agent-team-create-model": selection.model,
@@ -1805,38 +2112,38 @@ function defaultCreateValues() {
 
 function buildCreateDialog(values, errors, locale, writable) {
   const providerId = values["agent-team-create-provider"] ?? "";
-  const roleIdError = errors && errors.roleId ? errors.roleId : null;
+  const agentIdError = errors && errors.agentId ? errors.agentId : null;
   const generalError = errors && errors.general ? errors.general : null;
   const disabled = !writable;
   const nodes = [
     child("input", {
-      id: "agent-team-create-role-id",
-      label: "role_id *",
+      id: "agent-team-create-agent-id",
+      label: tr(locale, "Agent ID *", "Agent ID *"),
       required: true,
-      value: values["agent-team-create-role-id"] ?? "",
+      value: values["agent-team-create-agent-id"] ?? "",
       placeholder: tr(
         locale,
         "2–32 lowercase letters, digits, _ or -",
         "2–32 位小写字母、数字、下划线或连字符",
       ),
-      error: roleIdError ?? undefined,
-      on_change_action_id: "agent_team.create.draft_changed",
+      error: agentIdError ?? undefined,
+      on_change_action_id: "agent_team.agent.create_draft_changed",
       disabled,
     }),
     child("input", {
       id: "agent-team-create-display-name",
       label: tr(locale, "Display name", "显示名称"),
       value: values["agent-team-create-display-name"] ?? "",
-      placeholder: tr(locale, "Defaults to role_id", "默认为 role_id"),
-      on_change_action_id: "agent_team.create.draft_changed",
+      placeholder: tr(locale, "Defaults to agent_id", "默认为 agent_id"),
+      on_change_action_id: "agent_team.agent.create_draft_changed",
       disabled,
     }),
     child("select", {
       id: "agent-team-create-provider",
-      label: tr(locale, "Provider", "供应商"),
+      label: tr(locale, "Provider", "Provider"),
       value: providerId,
       options: providerOptionsFor(providerId),
-      on_change_action_id: "agent_team.create.provider_changed",
+      on_change_action_id: "agent_team.agent.create_provider_changed",
       disabled,
     }),
     child("select", {
@@ -1846,7 +2153,7 @@ function buildCreateDialog(values, errors, locale, writable) {
       options: modelOptionsFor(providerId),
       allow_custom: true,
       custom_placeholder: tr(locale, "Enter a model id", "输入模型 ID"),
-      on_change_action_id: "agent_team.create.model_changed",
+      on_change_action_id: "agent_team.agent.create_model_changed",
       disabled,
     }),
     child("select", {
@@ -1854,15 +2161,15 @@ function buildCreateDialog(values, errors, locale, writable) {
       label: tr(locale, "Reasoning effort", "推理强度"),
       value: values["agent-team-create-effort"] ?? "",
       options: effortOptionsFor(locale, values["agent-team-create-effort"] ?? ""),
-      on_change_action_id: "agent_team.create.draft_changed",
+      on_change_action_id: "agent_team.agent.create_draft_changed",
       disabled,
     }),
     child("textarea", {
       id: "agent-team-create-system-prompt",
-      label: "System prompt",
+      label: tr(locale, "System prompt", "系统提示词"),
       rows: 6,
       value: values["agent-team-create-system-prompt"] ?? "",
-      on_change_action_id: "agent_team.create.draft_changed",
+      on_change_action_id: "agent_team.agent.create_draft_changed",
       disabled,
     }),
   ];
@@ -1882,12 +2189,12 @@ function buildCreateDialog(values, errors, locale, writable) {
         child("button", {
           id: "agent-team-create-cancel",
           label: tr(locale, "Cancel", "取消"),
-          action_id: "agent_team.role.create_cancel",
+          action_id: "agent_team.agent.create_cancel",
         }),
         child("button", {
           id: "agent-team-create-submit",
-          label: tr(locale, "Create role", "创建角色"),
-          action_id: "agent_team.role.create_submit",
+          label: tr(locale, "Create Agent", "创建 Agent"),
+          action_id: "agent_team.agent.create_submit",
           tone: "info",
           disabled,
         }),
@@ -1895,7 +2202,7 @@ function buildCreateDialog(values, errors, locale, writable) {
     }),
   );
   return {
-    id: "agent-team-create-role",
+    id: "agent-team-create-agent",
     title: tr(locale, "New custom Agent", "新建自定义 Agent"),
     description: tr(
       locale,
@@ -1932,7 +2239,7 @@ function buildOverviewHeader(locale, writable, subtitle) {
         child("button", {
           id: "agent-team-overview-refresh",
           label: tr(locale, "Refresh", "刷新"),
-          action_id: "agent-team.refresh_roles",
+          action_id: "agent-team.refresh_agents",
           disabled: !writable,
         }),
         child("button", {
@@ -1949,7 +2256,7 @@ function buildOverviewHeader(locale, writable, subtitle) {
 function buildOverviewPolicyCard(locale, writable, policy) {
   return child("card", {
     id: "agent-team-overview-policy",
-    label: tr(locale, "Collaboration policy", "协作策略"),
+    label: tr(locale, "Collaboration Policy", "协作策略"),
     children: [
       child("row", {
         id: "agent-team-overview-policy-actions",
@@ -1974,7 +2281,7 @@ function buildOverviewPolicyCard(locale, writable, policy) {
           }),
           child("kv", {
             id: "agent-team-overview-stat-review-rounds",
-            label: tr(locale, "Review rounds limit", "Review 轮数上限"),
+            label: tr(locale, "Review rounds limit", "评审轮次上限"),
             value: String(policy.review_rounds_limit),
           }),
           child("kv", {
@@ -1993,68 +2300,70 @@ function buildOverviewPolicyCard(locale, writable, policy) {
   });
 }
 
-function buildOverviewRoleRow(role, locale) {
-  const roleId = roleIdOf(role);
-  const displayName = roleDisplayNameOf(role);
-  const builtin = roleIsBuiltin(role, roleId);
+function buildOverviewAgentRow(agent, locale) {
+  const agentId = agentIdOf(agent);
+  const displayName = agentDisplayNameOf(agent);
+  const builtin = agentIsBuiltin(agent, agentId);
   const model =
-    typeof role.model === "string" && role.model !== "" ? role.model : "—";
+    typeof agent.model === "string" && agent.model !== "" ? agent.model : "—";
   const effort =
-    typeof role.reasoning_effort === "string" && role.reasoning_effort !== ""
-      ? role.reasoning_effort
+    typeof agent.reasoning_effort === "string" && agent.reasoning_effort !== ""
+      ? agent.reasoning_effort
       : tr(locale, "Model default", "模型默认");
-  const badges = [];
-  if (builtin) {
+  const badges = [
+    child("badge", {
+      id: `agent-team-overview-agent-type-${agentId}`,
+      label: builtin
+        ? tr(locale, "Built-in", "内置")
+        : tr(locale, "Custom", "自定义"),
+      tone: builtin ? "info" : "accent",
+    }),
+    child("badge", {
+      id: `agent-team-overview-agent-permission-${agentId}`,
+      label: permissionLabelOf(agent, locale),
+      tone: permissionToneOf(agent),
+    }),
+  ];
+  if (canDelegateOf(agent)) {
     badges.push(
       child("badge", {
-        id: `agent-team-overview-role-type-${roleId}`,
-        label: tr(locale, "Built-in", "内置"),
-        tone: "info",
-      }),
-    );
-    badges.push(
-      child("badge", {
-        id: `agent-team-overview-role-permission-${roleId}`,
-        label: permissionLabelOf(role, locale),
-        tone: role.permission_policy === "auto_write" ? "success" : "neutral",
-      }),
-    );
-    if (canDelegateOf(role)) {
-      badges.push(
-        child("badge", {
-          id: `agent-team-overview-role-delegate-${roleId}`,
-          label: tr(
-            locale,
-            `Delegable · depth ${maxDepthOf(role)}`,
-            `可委派 · 深度 ${maxDepthOf(role)}`,
-          ),
-          tone: "accent",
-        }),
-      );
-    }
-  } else {
-    badges.push(
-      child("badge", {
-        id: `agent-team-overview-role-type-${roleId}`,
-        label: tr(locale, "Custom", "自定义"),
+        id: `agent-team-overview-agent-delegate-${agentId}`,
+        label: tr(
+          locale,
+          `Delegable · depth ${maxDepthOf(agent)}`,
+          `可委派 · 深度 ${maxDepthOf(agent)}`,
+        ),
         tone: "accent",
       }),
     );
   }
+  if (agent.prefer_heterogeneous === true) {
+    badges.push(
+      child("badge", {
+        id: `agent-team-overview-agent-heterogeneous-${agentId}`,
+        label: tr(
+          locale,
+          "Heterogeneous · Upstream + Main",
+          "异构避让 · Upstream + Main",
+        ),
+        tone: "info",
+      }),
+    );
+  }
   return child("row", {
-    id: `agent-team-overview-role-${roleId}`,
+    id: `agent-team-overview-agent-${agentId}`,
     children: [
       child("badge", {
-        id: `agent-team-overview-role-avatar-${roleId}`,
+        id: `agent-team-overview-agent-avatar-${agentId}`,
         label: initialOf(displayName),
         tone: builtin ? "info" : "accent",
       }),
       child("text", {
-        id: `agent-team-overview-role-name-${roleId}`,
+        id: `agent-team-overview-agent-name-${agentId}`,
         text: displayName,
       }),
       child("text", {
-        id: `agent-team-overview-role-model-${roleId}`,
+        id: `agent-team-overview-agent-model-${agentId}`,
         text: `${model} · ${effort}`,
       }),
       ...badges,
@@ -2068,8 +2377,8 @@ async function buildOverview(context) {
   const state = simulateStateOf(context);
   const fallbackSubtitle = tr(
     locale,
-    "Global collaboration policy and Agents",
-    "全局协作策略与 Agent 列表",
+    "Global collaboration policy and Team Agents",
+    "全局协作策略与团队 Agent 列表",
   );
 
   if (state === "loading") {
@@ -2102,10 +2411,10 @@ async function buildOverview(context) {
     };
   }
 
-  let roles = [];
+  let agents = [];
   let loadError = null;
   try {
-    roles = await fetchRolesList();
+    agents = await fetchAgentsList();
     await loadGlobalPolicy();
   } catch (error) {
     loadError = error;
@@ -2126,14 +2435,14 @@ async function buildOverview(context) {
     };
   }
   if (state === "empty") {
-    roles = [];
+    agents = [];
   }
 
   const policy = { ...savedPolicy };
   const subtitle = tr(
     locale,
-    `${roles.length} Agents · Max concurrency ${policy.max_concurrency} · Review rounds limit ${policy.review_rounds_limit}`,
-    `${roles.length} 个 Agent · 最大并发 ${policy.max_concurrency} · Review 轮数上限 ${policy.review_rounds_limit}`,
+    `${agents.length} Team Agents · Max concurrency ${policy.max_concurrency} · Review rounds limit ${policy.review_rounds_limit}`,
+    `${agents.length} 个团队 Agent · 最大并发 ${policy.max_concurrency} · 评审轮次上限 ${policy.review_rounds_limit}`,
   );
   const header = buildOverviewHeader(locale, writable, subtitle);
   const topNodes = [];
@@ -2148,17 +2457,21 @@ async function buildOverview(context) {
     id: "agent-team-overview-footer",
     text: tr(
       locale,
-      "This overview only summarizes Agents and the global collaboration policy; open settings to edit.",
-      "概览仅展示 Agent 角色与全局协作策略摘要，如需编辑请打开设置。",
+      "This overview only summarizes Team Agents and the global collaboration policy; open settings to edit.",
+      "概览仅展示团队 Agent 与全局协作策略摘要，如需编辑请打开设置。",
     ),
   });
 
-  const rolesEmpty = roles.length === 0;
+  const agentsEmpty = agents.length === 0;
   const buildAgentsSection = (rows, warningNodes) =>
     child("section", {
       id: "agent-team-overview-agents",
-      label: `Agents (${roles.length})`,
-      children: rolesEmpty
+      label: tr(
+        locale,
+        `Team Agents (${agents.length})`,
+        `团队 Agent (${agents.length})`,
+      ),
+      children: agentsEmpty
         ? [buildAgentsEmptyState(locale, writable, "agent-team-overview-agents")]
         : [
             child("stack", {
@@ -2168,7 +2481,7 @@ async function buildOverview(context) {
           ],
     });
 
-  if (rolesEmpty) {
+  if (agentsEmpty) {
     return {
       error: null,
       nodes: [
@@ -2200,18 +2513,18 @@ async function buildOverview(context) {
   ];
   let used = countTreeNodes(baseNodes);
   const entries = [];
-  for (let index = 0; index < roles.length; index += 1) {
-    const role = roles[index];
-    const roleId = roleIdOf(role);
-    if (!roleId) {
+  for (let index = 0; index < agents.length; index += 1) {
+    const agent = agents[index];
+    const agentId = agentIdOf(agent);
+    if (!agentId) {
       continue;
     }
-    const row = buildOverviewRoleRow(role, locale);
+    const row = buildOverviewAgentRow(agent, locale);
     entries.push({
       index,
       row,
       nodes: uiNodeCount(row),
-      custom: !roleIsBuiltin(role, roleId),
+      custom: !agentIsBuiltin(agent, agentId),
     });
   }
   let available = UI_NODE_BUDGET - used;
@@ -2237,7 +2550,7 @@ async function buildOverview(context) {
     omitted > 0
       ? [
           child("callout", {
-            id: "agent-team-overview-roles-truncated",
+            id: "agent-team-overview-agents-truncated",
             tone: "warning",
             text: tr(
               locale,
@@ -2308,7 +2621,7 @@ async function handleCreateOpen(context, panelId) {
     errors: {},
     originPanel: panelId,
   };
-  roleSession = null;
+  agentSession = null;
   return {
     ok: true,
     dialog: buildCreateDialog(createSession.values, {}, locale, true),
@@ -2341,7 +2654,7 @@ async function handleCreateFieldChange(actionId, context, payload) {
       ),
     };
   }
-  if (actionId === "agent_team.create.provider_changed") {
+  if (actionId === "agent_team.agent.create_provider_changed") {
     const providerId = String(next["agent-team-create-provider"] ?? "").trim();
     if (providersCache.length === 0) {
       await refreshProviders();
@@ -2353,7 +2666,7 @@ async function handleCreateFieldChange(actionId, context, payload) {
     next["agent-team-create-effort"] = firstModel
       ? modelDefaultEffort(firstModel)
       : "";
-  } else if (actionId === "agent_team.create.model_changed") {
+  } else if (actionId === "agent_team.agent.create_model_changed") {
     let providerId = String(next["agent-team-create-provider"] ?? "").trim();
     if (!providerId) {
       providerId = providersCache[0] ? providerIdOf(providersCache[0]) : "";
@@ -2386,39 +2699,57 @@ async function handleCreateSubmit(context, payload, panelId) {
     createSession = { values, errors, originPanel };
     return {
       ok: false,
-      message: errors.general ?? errors.roleId ?? "",
+      message: errors.general ?? errors.agentId ?? "",
       dialog: buildCreateDialog(values, errors, locale, true),
     };
   };
-  const roleId = String(values["agent-team-create-role-id"] ?? "").trim();
-  if (!/^[a-z0-9_-]{2,32}$/.test(roleId)) {
+  const agentId = String(values["agent-team-create-agent-id"] ?? "").trim();
+  if (!/^[a-z0-9_-]{2,32}$/.test(agentId)) {
     const message = tr(
       locale,
-      "role_id must be 2 to 32 lowercase letters, digits, underscores or hyphens.",
-      "role_id 必须为 2–32 位小写字母、数字、下划线或连字符。",
+      "agent_id must be 2 to 32 lowercase letters, digits, underscores or hyphens.",
+      "agent_id 必须为 2–32 位小写字母、数字、下划线或连字符。",
     );
-    return fail({ roleId: message, general: message });
+    return fail({ agentId: message, general: message });
   }
-  if (rolesCache.length === 0) {
+  if (BUILTIN_PLAYBOOK_IDS.has(agentId)) {
+    const message = tr(
+      locale,
+      `agent_id "${agentId}" conflicts with a built-in Playbook. Choose a different agent_id.`,
+      `agent_id "${agentId}" 与内置 Playbook 冲突，请更换 agent_id。`,
+    );
+    return fail({ agentId: message, general: message });
+  }
+  if (
+    RESERVED_AGENT_ID_PREFIXES.some((prefix) => agentId.startsWith(prefix))
+  ) {
+    const message = tr(
+      locale,
+      `agent_id "${agentId}" uses a reserved mention prefix (worker, skill, command).`,
+      `agent_id "${agentId}" 使用了保留提及前缀（worker、skill、command）。`,
+    );
+    return fail({ agentId: message, general: message });
+  }
+  if (agentsCache.length === 0) {
     try {
-      await fetchRolesList();
+      await fetchAgentsList();
     } catch (error) {
-      logStderr(`host.agent_team.roles.list failed: ${errorMessage(error)}`);
+      logStderr(`host.agent_team.agents.list failed: ${errorMessage(error)}`);
     }
   }
   const duplicate =
-    BUILTIN_ROLE_IDS.has(roleId) ||
-    rolesCache.some((role) => roleIdOf(role) === roleId);
+    BUILTIN_AGENT_IDS.has(agentId) ||
+    agentsCache.some((agent) => agentIdOf(agent) === agentId);
   if (duplicate) {
     const message = tr(
       locale,
-      `role_id "${roleId}" is already in use. Choose a different role_id.`,
-      `role_id "${roleId}" 已被使用，请更换 role_id。`,
+      `agent_id "${agentId}" is already in use. Choose a different agent_id.`,
+      `agent_id "${agentId}" 已被使用，请更换 agent_id。`,
     );
-    return fail({ roleId: message, general: message });
+    return fail({ agentId: message, general: message });
   }
   const displayInput = String(values["agent-team-create-display-name"] ?? "").trim();
-  const displayName = displayInput !== "" ? displayInput : roleId;
+  const displayName = displayInput !== "" ? displayInput : agentId;
   const provider = String(values["agent-team-create-provider"] ?? "").trim();
   const model = String(values["agent-team-create-model"] ?? "").trim();
   const effort = String(values["agent-team-create-effort"] ?? "").trim();
@@ -2427,7 +2758,7 @@ async function handleCreateSubmit(context, payload, panelId) {
       ? values["agent-team-create-system-prompt"]
       : "";
   const input = {
-    role_id: roleId,
+    agent_id: agentId,
     display_name: displayName,
     provider: provider || null,
     model: model || null,
@@ -2436,7 +2767,7 @@ async function handleCreateSubmit(context, payload, panelId) {
     system_prompt: systemPrompt,
   };
   try {
-    await hostCall("host.agent_team.roles.upsert", { input });
+    await hostCall("host.agent_team.agents.upsert", { input });
     await notifyUiInvalidated();
     createSession = null;
     activeTab = "agents";
@@ -2466,30 +2797,30 @@ async function handleCreateSubmit(context, payload, panelId) {
 }
 
 // ---------------------------------------------------------------------------
-// Role dialog handlers
+// Agent dialog handlers
 // ---------------------------------------------------------------------------
 
-async function handleRoleOpen(roleId, context) {
+async function handleAgentOpen(agentId, context) {
   const locale = localeFromContext(context);
-  const role = await lookupRole(roleId);
-  if (!role) {
+  const agent = await lookupAgent(agentId);
+  if (!agent) {
     return {
       ok: false,
-      message: tr(locale, `Unknown Agent: ${roleId}`, `未知的 Agent：${roleId}`),
+      message: tr(locale, `Unknown Agent: ${agentId}`, `未知的 Agent：${agentId}`),
     };
   }
   if (providersCache.length === 0) {
     await refreshProviders();
   }
   createSession = null;
-  roleSession = createRoleSession(role);
-  return { ok: true, dialog: buildRoleDetailDialog(roleSession, context) };
+  agentSession = createAgentSession(agent);
+  return { ok: true, dialog: buildAgentDetailDialog(agentSession, context) };
 }
 
-async function handleRoleDraftChange(actionId, context, payload) {
+async function handleAgentDraftChange(actionId, context, payload) {
   const locale = localeFromContext(context);
-  const roleId = resolveDraftFieldRoleId(payload);
-  if (!roleId) {
+  const agentId = resolveDraftFieldAgentId(payload);
+  if (!agentId) {
     const nodes = await renderSettingsNodes(context);
     return {
       ok: false,
@@ -2501,16 +2832,16 @@ async function handleRoleDraftChange(actionId, context, payload) {
       nodes,
     };
   }
-  const session = await ensureRoleSession(roleId);
+  const session = await ensureAgentSession(agentId);
   if (!session) {
     return {
       ok: false,
-      message: tr(locale, `Unknown Agent: ${roleId}`, `未知的 Agent：${roleId}`),
+      message: tr(locale, `Unknown Agent: ${agentId}`, `未知的 Agent：${agentId}`),
     };
   }
-  applyRoleFormValues(session.draft, roleId, payloadValues(payload));
-  applyRoleFieldPayload(session.draft, roleId, payload);
-  if (actionId === "agent_team.role.provider_changed") {
+  applyAgentFormValues(session.draft, agentId, payloadValues(payload));
+  applyAgentFieldPayload(session.draft, agentId, payload);
+  if (actionId === "agent_team.agent.provider_changed") {
     const providerId = String(session.draft.provider ?? "").trim();
     if (providersCache.length === 0) {
       await refreshProviders();
@@ -2523,7 +2854,7 @@ async function handleRoleDraftChange(actionId, context, payload) {
     session.draft.reasoning_effort = firstModel
       ? modelDefaultEffort(firstModel)
       : "";
-  } else if (actionId === "agent_team.role.model_changed") {
+  } else if (actionId === "agent_team.agent.model_changed") {
     let providerId = String(session.draft.provider ?? "").trim();
     if (!providerId && providersCache.length > 0) {
       providerId = providerIdOf(providersCache[0]);
@@ -2541,18 +2872,69 @@ async function handleRoleDraftChange(actionId, context, payload) {
       ? modelDefaultEffort(selected)
       : "";
   }
-  return { ok: true, dialog: buildRoleDetailDialog(session, context) };
+  return { ok: true, dialog: buildAgentDetailDialog(session, context) };
 }
 
-async function handleRoleResetDefault(context) {
+async function handleAgentHeterogeneousToggle(context, payload) {
   const locale = localeFromContext(context);
-  if (!roleSession) {
+  const fieldId = typeof payload.field_id === "string" ? payload.field_id : "";
+  const formValues = payloadValues(payload);
+  const agentId =
+    (fieldId && agentIdFromFieldId(fieldId, "heterogeneous")) ||
+    (typeof payload.agent_id === "string" ? payload.agent_id : null);
+  if (!agentId) {
+    return {
+      ok: false,
+      message: tr(locale, "Unknown Agent field.", "未知的 Agent 字段。"),
+    };
+  }
+  const agent = await lookupAgent(agentId);
+  if (!agent) {
+    return {
+      ok: false,
+      message: tr(locale, `Unknown Agent: ${agentId}`, `未知的 Agent：${agentId}`),
+    };
+  }
+  const key =
+    fieldId || `${AGENT_DETAIL_PREFIX}${agentId}-heterogeneous`;
+  const rawValue =
+    "value" in payload ? payload.value : formValues[key];
+  const next = parseBoolValue(rawValue, agent.prefer_heterogeneous === true);
+  try {
+    await hostCall("host.agent_team.agents.upsert", {
+      input: { agent_id: agentId, prefer_heterogeneous: next },
+    });
+    await notifyUiInvalidated();
+    await fetchAgentsList();
+    successBanner = true;
+    const message = tr(
+      locale,
+      "Heterogeneous routing avoidance updated",
+      "已更新异构路由避让",
+    );
+    const nodes = await renderSettingsNodes(withoutSimulatedState(context));
+    return {
+      ok: true,
+      message,
+      toast: { tone: "success", message },
+      nodes,
+    };
+  } catch (error) {
+    const message = errorMessage(error);
+    const nodes = await renderSettingsNodes(context);
+    return { ok: false, message, nodes };
+  }
+}
+
+async function handleAgentResetDefault(context) {
+  const locale = localeFromContext(context);
+  if (!agentSession) {
     return {
       ok: false,
       message: tr(locale, "No Agent dialog is open.", "没有打开的 Agent 弹窗。"),
     };
   }
-  if (!roleSession.builtin) {
+  if (!agentSession.builtin) {
     return {
       ok: false,
       message: tr(
@@ -2565,58 +2947,58 @@ async function handleRoleResetDefault(context) {
   if (providersCache.length === 0) {
     await refreshProviders();
   }
-  const selection = defaultRoleModelSelection();
-  roleSession.draft.provider = selection.provider;
-  roleSession.draft.model = selection.model;
-  roleSession.draft.reasoning_effort = selection.reasoning_effort;
-  roleSession.draft.prefer_heterogeneous = roleSession.roleId === "reviewer";
-  return { ok: true, dialog: buildRoleDetailDialog(roleSession, context) };
+  const selection = defaultAgentModelSelection();
+  agentSession.draft.provider = selection.provider;
+  agentSession.draft.model = selection.model;
+  agentSession.draft.reasoning_effort = selection.reasoning_effort;
+  agentSession.draft.prefer_heterogeneous = agentSession.agentId === "reviewer";
+  return { ok: true, dialog: buildAgentDetailDialog(agentSession, context) };
 }
 
-function handleRoleUndo(context) {
+function handleAgentUndo(context) {
   const locale = localeFromContext(context);
-  if (!roleSession) {
+  if (!agentSession) {
     return {
       ok: false,
       message: tr(locale, "No Agent dialog is open.", "没有打开的 Agent 弹窗。"),
     };
   }
-  roleSession.draft = { ...roleSession.saved };
-  return { ok: true, dialog: buildRoleDetailDialog(roleSession, context) };
+  agentSession.draft = { ...agentSession.saved };
+  return { ok: true, dialog: buildAgentDetailDialog(agentSession, context) };
 }
 
-async function handleRoleSave(context, payload) {
+async function handleAgentSave(context, payload) {
   const locale = localeFromContext(context);
-  if (!roleSession) {
+  if (!agentSession) {
     return {
       ok: false,
       message: tr(locale, "No Agent dialog is open.", "没有打开的 Agent 弹窗。"),
     };
   }
-  const session = roleSession;
-  applyRoleFormValues(session.draft, session.roleId, payloadValues(payload));
-  applyRoleFieldPayload(session.draft, session.roleId, payload);
-  const roleId = session.roleId;
+  const session = agentSession;
+  applyAgentFormValues(session.draft, session.agentId, payloadValues(payload));
+  applyAgentFieldPayload(session.draft, session.agentId, payload);
+  const agentId = session.agentId;
   const draft = session.draft;
   const input = {
-    role_id: roleId,
+    agent_id: agentId,
     provider: String(draft.provider ?? "").trim() || null,
     model: String(draft.model ?? "").trim() || null,
     reasoning_effort: String(draft.reasoning_effort ?? "").trim() || null,
     prefer_heterogeneous: draft.prefer_heterogeneous === true,
   };
   if (!session.builtin) {
-    input.display_name = String(draft.display_name ?? "").trim() || roleId;
+    input.display_name = String(draft.display_name ?? "").trim() || agentId;
     input.system_prompt =
       typeof draft.system_prompt === "string" ? draft.system_prompt : "";
   }
   try {
-    await hostCall("host.agent_team.roles.upsert", { input });
+    await hostCall("host.agent_team.agents.upsert", { input });
     await notifyUiInvalidated();
     const displayName = session.builtin
-      ? session.displayName || roleId
+      ? session.displayName || agentId
       : input.display_name;
-    roleSession = null;
+    agentSession = null;
     createSession = null;
     activeTab = "agents";
     successBanner = true;
@@ -2638,15 +3020,15 @@ async function handleRoleSave(context, payload) {
   }
 }
 
-async function handleRolePreview(context, payload) {
+async function handleAgentPreview(context, payload) {
   const locale = localeFromContext(context);
-  if (!roleSession) {
+  if (!agentSession) {
     return {
       ok: false,
       message: tr(locale, "No Agent dialog is open.", "没有打开的 Agent 弹窗。"),
     };
   }
-  const session = roleSession;
+  const session = agentSession;
   if (session.builtin) {
     return {
       ok: false,
@@ -2657,11 +3039,11 @@ async function handleRolePreview(context, payload) {
       ),
     };
   }
-  applyRoleFormValues(session.draft, session.roleId, payloadValues(payload));
-  applyRoleFieldPayload(session.draft, session.roleId, payload);
+  applyAgentFormValues(session.draft, session.agentId, payloadValues(payload));
+  applyAgentFieldPayload(session.draft, session.agentId, payload);
   try {
-    const result = await hostCall("host.agent_team.roles.preview_prompt", {
-      role_id: session.roleId,
+    const result = await hostCall("host.agent_team.agents.preview_prompt", {
+      agent_id: session.agentId,
       system_prompt_override:
         typeof session.draft.system_prompt === "string"
           ? session.draft.system_prompt
@@ -2674,15 +3056,15 @@ async function handleRolePreview(context, payload) {
         {
           host_guardrails:
             typeof data.host_guardrails === "string" ? data.host_guardrails : "",
-          effective_role_prompt:
-            typeof data.effective_role_prompt === "string"
-              ? data.effective_role_prompt
+          effective_agent_prompt:
+            typeof data.effective_agent_prompt === "string"
+              ? data.effective_agent_prompt
               : "",
           composed_prompt:
             typeof data.composed_prompt === "string" ? data.composed_prompt : "",
         },
         locale,
-        session.roleId,
+        session.agentId,
       ),
     };
   } catch (error) {
@@ -2690,15 +3072,15 @@ async function handleRolePreview(context, payload) {
   }
 }
 
-async function handleRoleDeleteOpen(context, payload) {
+async function handleAgentDeleteOpen(context, payload) {
   const locale = localeFromContext(context);
-  if (!roleSession) {
+  if (!agentSession) {
     return {
       ok: false,
       message: tr(locale, "No Agent dialog is open.", "没有打开的 Agent 弹窗。"),
     };
   }
-  const session = roleSession;
+  const session = agentSession;
   if (session.builtin) {
     return {
       ok: false,
@@ -2709,20 +3091,20 @@ async function handleRoleDeleteOpen(context, payload) {
       ),
     };
   }
-  applyRoleFormValues(session.draft, session.roleId, payloadValues(payload));
-  applyRoleFieldPayload(session.draft, session.roleId, payload);
+  applyAgentFormValues(session.draft, session.agentId, payloadValues(payload));
+  applyAgentFieldPayload(session.draft, session.agentId, payload);
   return { ok: true, dialog: buildDeleteConfirmDialog(session, locale) };
 }
 
-async function handleRoleDeleteConfirm(context) {
+async function handleAgentDeleteConfirm(context) {
   const locale = localeFromContext(context);
-  if (!roleSession) {
+  if (!agentSession) {
     return {
       ok: false,
       message: tr(locale, "No Agent dialog is open.", "没有打开的 Agent 弹窗。"),
     };
   }
-  const session = roleSession;
+  const session = agentSession;
   if (session.builtin) {
     return {
       ok: false,
@@ -2733,12 +3115,12 @@ async function handleRoleDeleteConfirm(context) {
       ),
     };
   }
-  const roleId = session.roleId;
-  const displayName = session.savedDisplayName || roleId;
+  const agentId = session.agentId;
+  const displayName = session.savedDisplayName || agentId;
   try {
-    await hostCall("host.agent_team.roles.delete", { role_id: roleId });
+    await hostCall("host.agent_team.agents.delete", { agent_id: agentId });
     await notifyUiInvalidated();
-    roleSession = null;
+    agentSession = null;
     createSession = null;
     activeTab = "agents";
     successBanner = true;
@@ -2863,14 +3245,6 @@ async function handleOverviewAction(params) {
       },
     };
   }
-  if (actionId === "agent_team.retry") {
-    successBanner = false;
-    const result = await buildOverview(withoutSimulatedState(context));
-    return { ok: true, nodes: result.nodes };
-  }
-  if (isGuardedAction(actionId) && !writable) {
-    return { ok: false, message: noPermissionMessage(locale) };
-  }
   if (actionId === "agent-team.edit_policy") {
     return {
       ok: true,
@@ -2881,7 +3255,15 @@ async function handleOverviewAction(params) {
       },
     };
   }
-  if (actionId === "agent-team.refresh_roles") {
+  if (actionId === "agent_team.retry") {
+    successBanner = false;
+    const result = await buildOverview(withoutSimulatedState(context));
+    return { ok: true, nodes: result.nodes };
+  }
+  if (isGuardedAction(actionId) && !writable) {
+    return { ok: false, message: noPermissionMessage(locale) };
+  }
+  if (actionId === "agent-team.refresh_agents") {
     successBanner = false;
     const result = await buildOverview(withoutSimulatedState(context));
     if (result.error) {
@@ -2905,22 +3287,23 @@ async function handleOverviewAction(params) {
   }
   if (actionId === "agent_team.dialog.close") {
     createSession = null;
+    agentSession = null;
     return { ok: true, close_dialog: true };
   }
-  if (actionId === "agent_team.role.create_open") {
+  if (actionId === "agent_team.agent.create_open") {
     return handleCreateOpen(context, "agent-team-overview");
   }
-  if (actionId === "agent_team.role.create_cancel") {
+  if (actionId === "agent_team.agent.create_cancel") {
     createSession = null;
     return { ok: true, close_dialog: true };
   }
-  if (actionId === "agent_team.role.create_submit") {
+  if (actionId === "agent_team.agent.create_submit") {
     return handleCreateSubmit(context, payload, "agent-team-overview");
   }
   if (
-    actionId === "agent_team.create.provider_changed" ||
-    actionId === "agent_team.create.model_changed" ||
-    actionId === "agent_team.create.draft_changed"
+    actionId === "agent_team.agent.create_provider_changed" ||
+    actionId === "agent_team.agent.create_model_changed" ||
+    actionId === "agent_team.agent.create_draft_changed"
   ) {
     return handleCreateFieldChange(actionId, context, payload);
   }
@@ -2953,7 +3336,7 @@ async function handleSettingsAction(params) {
     } else if (typeof payload.value === "string") {
       nextTab = payload.value;
     }
-    if (nextTab === "policy" || nextTab === "agents") {
+    if (nextTab === "policy" || nextTab === "playbooks" || nextTab === "agents") {
       activeTab = nextTab;
     }
     return { ok: true, nodes: await renderSettingsNodes(context) };
@@ -2969,12 +3352,12 @@ async function handleSettingsAction(params) {
     return { ok: false, message: noPermissionMessage(locale) };
   }
   if (actionId === "agent_team.dialog.close") {
-    roleSession = null;
+    agentSession = null;
     createSession = null;
     return { ok: true, close_dialog: true };
   }
-  if (actionId === "agent_team.role.preview_back") {
-    if (!roleSession) {
+  if (actionId === "agent_team.agent.preview_back") {
+    if (!agentSession) {
       return {
         ok: false,
         message: tr(
@@ -2984,59 +3367,62 @@ async function handleSettingsAction(params) {
         ),
       };
     }
-    return { ok: true, dialog: buildRoleDetailDialog(roleSession, context) };
+    return { ok: true, dialog: buildAgentDetailDialog(agentSession, context) };
   }
-  if (actionId === "agent_team.role.delete_cancel") {
-    if (!roleSession) {
+  if (actionId === "agent_team.agent.delete_cancel") {
+    if (!agentSession) {
       return { ok: true, close_dialog: true };
     }
-    return { ok: true, dialog: buildRoleDetailDialog(roleSession, context) };
+    return { ok: true, dialog: buildAgentDetailDialog(agentSession, context) };
   }
-  if (actionId.startsWith("agent_team.role.open.")) {
-    const roleId = actionId.slice("agent_team.role.open.".length);
-    return handleRoleOpen(roleId, context);
+  if (actionId.startsWith("agent_team.agent.open.")) {
+    const agentId = actionId.slice("agent_team.agent.open.".length);
+    return handleAgentOpen(agentId, context);
   }
-  if (actionId === "agent_team.role.create_open") {
+  if (actionId === "agent_team.agent.create_open") {
     return handleCreateOpen(context, "agent-team-settings");
   }
-  if (actionId === "agent_team.role.create_cancel") {
+  if (actionId === "agent_team.agent.create_cancel") {
     createSession = null;
     return { ok: true, close_dialog: true };
   }
-  if (actionId === "agent_team.role.create_submit") {
+  if (actionId === "agent_team.agent.create_submit") {
     return handleCreateSubmit(context, payload, "agent-team-settings");
   }
   if (
-    actionId === "agent_team.create.provider_changed" ||
-    actionId === "agent_team.create.model_changed" ||
-    actionId === "agent_team.create.draft_changed"
+    actionId === "agent_team.agent.create_provider_changed" ||
+    actionId === "agent_team.agent.create_model_changed" ||
+    actionId === "agent_team.agent.create_draft_changed"
   ) {
     return handleCreateFieldChange(actionId, context, payload);
   }
+  if (actionId === "agent_team.agent.heterogeneous_changed") {
+    return handleAgentHeterogeneousToggle(context, payload);
+  }
   if (
-    actionId === "agent_team.role.provider_changed" ||
-    actionId === "agent_team.role.model_changed" ||
-    actionId === "agent_team.role.draft_changed"
+    actionId === "agent_team.agent.provider_changed" ||
+    actionId === "agent_team.agent.model_changed" ||
+    actionId === "agent_team.agent.draft_changed"
   ) {
-    return handleRoleDraftChange(actionId, context, payload);
+    return handleAgentDraftChange(actionId, context, payload);
   }
-  if (actionId === "agent_team.role.reset_default") {
-    return handleRoleResetDefault(context);
+  if (actionId === "agent_team.agent.reset_default") {
+    return handleAgentResetDefault(context);
   }
-  if (actionId === "agent_team.role.undo") {
-    return handleRoleUndo(context);
+  if (actionId === "agent_team.agent.undo") {
+    return handleAgentUndo(context);
   }
-  if (actionId === "agent_team.role.save") {
-    return handleRoleSave(context, payload);
+  if (actionId === "agent_team.agent.save") {
+    return handleAgentSave(context, payload);
   }
-  if (actionId === "agent_team.role.preview") {
-    return handleRolePreview(context, payload);
+  if (actionId === "agent_team.agent.preview") {
+    return handleAgentPreview(context, payload);
   }
-  if (actionId === "agent_team.role.delete_open") {
-    return handleRoleDeleteOpen(context, payload);
+  if (actionId === "agent_team.agent.delete_open") {
+    return handleAgentDeleteOpen(context, payload);
   }
-  if (actionId === "agent_team.role.delete_confirm") {
-    return handleRoleDeleteConfirm(context);
+  if (actionId === "agent_team.agent.delete_confirm") {
+    return handleAgentDeleteConfirm(context);
   }
   if (actionId === "agent_team.policy.changed") {
     return handlePolicyChanged(context, payload);
@@ -3044,7 +3430,7 @@ async function handleSettingsAction(params) {
   if (actionId === "agent_team.policy.save") {
     return handlePolicySave(context, payload);
   }
-  if (actionId === "agent-team.refresh_roles") {
+  if (actionId === "agent-team.refresh_agents") {
     return handleSettingsRefresh(context);
   }
   if (actionId === "agent-team.open_settings") {
@@ -3081,7 +3467,7 @@ async function renderPanel(params) {
     };
   }
   if (panelId === "agent-team-settings") {
-    activeTab = context.tab === "policy" ? "policy" : "agents";
+    activeTab = normalizeTab(context.tab);
     return {
       title: "Agent Team",
       nodes: await renderSettingsNodes(context),
@@ -3144,13 +3530,13 @@ async function handleRequest(message) {
   }
 
   if (method === "command.invoke") {
-    if (params.command_id === "agent-team.open_roles") {
+    if (params.command_id === "agent-team.open_settings") {
       respond(id, {
         ok: true,
         result: {
-          roles: rolesCache.map((role) => ({
-            roleId: roleIdOf(role),
-            displayName: roleDisplayNameOf(role),
+          agents: agentsCache.map((agent) => ({
+            agentId: agentIdOf(agent),
+            displayName: agentDisplayNameOf(agent),
           })),
         },
       });

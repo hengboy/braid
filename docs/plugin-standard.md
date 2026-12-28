@@ -13,15 +13,15 @@ Every plugin declares one `execution` profile representing the highest privilege
 | Profile | Allows | Forbids / guarantees | Runtime Location |
 | --- | --- | --- | --- |
 | `data` | Static data packs (themes, icon sets, locales, prompt presets), `contributes.skills`, and other non-executable manifest contributions allowed by the validator. | `main`, `panels`, and privileged capabilities. No plugin code runs. | Read by the Rust host and projected to the workbench |
-| `declarative` | Declarative settings and `settingsSections`, declarative commands, `composerMentions`, `contributes.skills`, role presets, and host-managed `mcpServers`. | `main`, `panels` (panels require `sandboxed-ui` or `sidecar`), and privileged capabilities. No custom process and no sidecar host bridge. | Evaluated directly by the Rust host |
-| `sandboxed-ui` | Interactive UI rendered only through host-drawn declarative component trees (`panels[].ui = "components"` and static `ui/*.json` entry files), declarative settings and `settingsSections` (`form`, `panel`, `hybrid`), declarative commands, `composerMentions`, `contributes.skills`, roles, and `mcpServers`. | `main`, privileged capabilities, plugin HTML/JS injection, and direct filesystem or network access. No sidecar process or host bridge exists. | Rendered by the React host component renderer under strict CSP `script-src 'self'` |
+| `declarative` | Declarative settings and `settingsSections`, declarative commands, `composerMentions`, `contributes.skills`, Team Agent presets, and host-managed `mcpServers`. | `main`, `panels` (panels require `sandboxed-ui` or `sidecar`), and privileged capabilities. No custom process and no sidecar host bridge. | Evaluated directly by the Rust host |
+| `sandboxed-ui` | Interactive UI rendered only through host-drawn declarative component trees (`panels[].ui = "components"` and static `ui/*.json` entry files), declarative settings and `settingsSections` (`form`, `panel`, `hybrid`), declarative commands, `composerMentions`, `contributes.skills`, Team Agents, and `mcpServers`. | `main`, privileged capabilities, plugin HTML/JS injection, and direct filesystem or network access. No sidecar process or host bridge exists. | Rendered by the React host component renderer under strict CSP `script-src 'self'` |
 | `sidecar` | Everything above plus an independent child process that serves dynamic panels, commands, and settings panels, and can call the capability-gated `host.*` bridge. Requires `main`. | Nothing is implicitly granted: every host bridge method is authorized per call against the acknowledged capability subset. | Independent process managed by the Rust host with an allowlisted environment and process-group cleanup |
 
 Enforcement details:
 
 - **`main` entrypoint**: required **only** for `execution = "sidecar"`; forbidden for `data`, `declarative`, and `sandboxed-ui`. A sidecar `main` must be a safe package-relative regular file inside the package (no symlinks, no traversal) and either an executable file or a `.mjs`, `.js`, or `.sh` script. `.mjs`/`.js` entries run under `node`, `.sh` entries run under `sh`, and every other entry executes directly.
 - **Panels**: `contributes.panels` require `sandboxed-ui` or `sidecar`. `panels[].ui` accepts only `"components"`; `"html"` is explicitly rejected by strict validation, so plugins never inject HTML or JS and the workbench CSP stays `script-src 'self'`.
-- **Privileged capabilities**: `agent:spawn`, `role:orchestrate`, `worktree:manage`, `thread:wakeup`, and `approval:request` require `execution = "sidecar"`. The validator enforces exactly this privileged set.
+- **Privileged capabilities**: `agent:spawn`, `agent:orchestrate`, `worktree:manage`, `thread:wakeup`, and `approval:request` require `execution = "sidecar"`. The validator enforces exactly this privileged set.
 - **Non-privileged capabilities**: `thread:read`, `workspace:read`, `storage:own`, `settings:own`, `mcp:register`, `notifications:show`, and `providers:read` may be declared by other profiles where the validator permits. They are recorded for consent and `access_growth`, but the runtime capability gate only protects the sidecar `host.*` bridge: a non-sidecar plugin has no process and therefore no `host.*` surface to call.
 - **Skills**: `contributes.skills` are declarative assets allowed in every execution profile (`data`, `declarative`, `sandboxed-ui`, and `sidecar`). They have no execution guard restriction, add no capability and start no process; they are validated only by the contribution rules in 2.2/2.5.
 
@@ -39,12 +39,12 @@ my-plugin/
 ├── ui/panel.json          # Panel entry file (required for every declared panel)
 ├── ui/settings.json       # Optional second panel entry (for example a settings panel)
 ├── bin/plugin-sidecar     # Required for execution = "sidecar" (executable or .mjs/.js/.sh)
-└── roles/                 # Optional declarative role/workflow prompt assets
+└── agents/                # Optional declarative Team Agent preset assets
 ```
 
 ### 2.1 Manifest Schema (`braid-plugin.json`)
 
-Installation, update, rollback, bootstrap, and CLI validation parse `braid-plugin.json` in **strict mode**: unknown keys at every level and unknown enum spellings are rejected so older hosts never silently ignore requirements. Manifest keys are recommended in `camelCase` (`composerMentions`, `mcpServers`, `settingsSections`, `parentId`, `panelId`, `settingKeys`, `sectionId`, `dependsOn`, `roleId`, `displayName`, `canDelegate`, `maxChildDepth`, `systemPrompt`, …); historical `snake_case` spellings remain accepted as parse aliases for compatibility. Protocol wire structures remain `snake_case` (`composer_mentions`, `settings_sections`, …) and additive, with unknown enum values degrading safely on the wire.
+Installation, update, rollback, bootstrap, and CLI validation parse `braid-plugin.json` in **strict mode**: unknown keys at every level and unknown enum spellings are rejected so older hosts never silently ignore requirements. Manifest keys are recommended in `camelCase` (`composerMentions`, `mcpServers`, `settingsSections`, `parentId`, `panelId`, `settingKeys`, `sectionId`, `dependsOn`, `agentId`, `displayName`, `canDelegate`, `maxChildDepth`, `systemPrompt`, …); historical `snake_case` spellings remain accepted as parse aliases for compatibility. Protocol wire structures remain `snake_case` (`composer_mentions`, `settings_sections`, …) and additive, with unknown enum values degrading safely on the wire.
 
 | Manifest key | Type | Required | Notes |
 | --- | --- | --- | --- |
@@ -55,6 +55,7 @@ Installation, update, rollback, bootstrap, and CLI validation parse `braid-plugi
 | `capabilities` | `string[]` | No | Closed capability enum; privileged entries require `sidecar`. |
 | `contributes` | `object` | No | Strict contributions object (defaults to empty). |
 | `contributes.skills` | `object[]` | No | Strict `{ name, description }` skill declarations; allowed in every execution profile (2.5). |
+| `contributes.agents` | `object[]` | No | Strict `{ agentId, displayName, canDelegate?, maxChildDepth?, systemPrompt? }` Team Agent contribution metadata. Built-in Team Agent prompts remain owned by host core and are never duplicated here. |
 
 ### 2.2 Mandatory Validation Rules
 
@@ -65,19 +66,19 @@ Installation, update, rollback, bootstrap, and CLI validation parse `braid-plugi
    - `main` is required for `sidecar` and forbidden for `data`, `declarative`, and `sandboxed-ui`.
    - `panels` require `sandboxed-ui` or `sidecar`; each panel needs a non-empty unique plugin-local `id` (not a URL or path), a non-empty `title`, a `ui` value of `"components"`, and an `entry` file that exists as a safe regular file inside the package. Optional `panel.icon` is a bounded relative package file path, not an icon token.
    - `panels[].ui` only accepts `"components"`; the legacy `"html"` value is explicitly rejected by strict validation.
-   - Privileged capabilities (`agent:spawn`, `role:orchestrate`, `worktree:manage`, `thread:wakeup`, `approval:request`) require `sidecar`. Non-privileged capabilities are not restricted by the validator beyond the closed enum.
+   - Privileged capabilities (`agent:spawn`, `agent:orchestrate`, `worktree:manage`, `thread:wakeup`, `approval:request`) require `sidecar`. Non-privileged capabilities are not restricted by the validator beyond the closed enum.
 5. **Filesystem Safety**: package trees must contain no symlinks, no absolute paths, no `..` traversal, no backslashes, and only regular files/directories; maximum **2,000 files** and **50 MiB** total uncompressed size per package. Archive extraction accepts only regular files and directories and rejects traversal, absolute entries, and size abuse.
 6. **Closed Capability Enum**: only these 12 host-declared tokens are accepted:
-   - `thread:read`, `thread:wakeup`, `agent:spawn`, `role:orchestrate`, `worktree:manage`, `approval:request`, `workspace:read`, `storage:own`, `settings:own`, `mcp:register`, `notifications:show`, `providers:read`.
+   - `thread:read`, `thread:wakeup`, `agent:spawn`, `agent:orchestrate`, `worktree:manage`, `approval:request`, `workspace:read`, `storage:own`, `settings:own`, `mcp:register`, `notifications:show`, `providers:read`.
 7. **Settings Validation**: setting keys are non-empty and unique per plugin; titles are non-empty; `type` is one of `string`, `number`, `integer`, `boolean`; a `default` must match the declared type; `enum` is allowed only for `string` settings, entries are non-empty, and a present default must be an enum member; form enhancement fields follow 3.2 (`control` in the closed control enum, placeholder ≤ 120 characters, finite `min`/`max`/`step` with `min <= max` and `step > 0`, `dependsOn.key` references another declared setting without cycles, `group` and `secret` are free-form/masked hints).
 8. **Settings Sections Validation**: validated by the field table and rules in 3.1.
 9. **Command Contributions Validation**: each `contributes.commands` entry requires a unique non-empty `id` and `title`, an optional `icon` from the 24-token controlled whitelist, an optional `surfaces` subset of `["palette", "thread_actions", "session_context"]` without duplicates, and an optional declarative `action` whose `sectionId`/`panelId` reference a declared settings section or `components` panel of the same plugin. Unknown icons, unknown surfaces, unknown action kinds, and foreign references are rejected (see 2.3).
-10. **Other Contributions**: panel `id` is unique and plugin-local; MCP server `name` and `transport` are non-empty; role `roleId`/`displayName` are non-empty and `maxChildDepth <= 8`; `composerMentions` entries are non-empty. `contributes.skills` allows at most 32 entries; every `name` must match `^/[a-z0-9][a-z0-9-]{1,47}$` and be unique per plugin; every `description` must be non-empty and at most 240 characters; skill objects are strict-parsed with `deny_unknown_fields`. Manifest validation reports these failures in the `contributions` check, and skills are accepted by every execution profile.
+10. **Other Contributions**: panel `id` is unique and plugin-local; MCP server `name` and `transport` are non-empty; Team Agent `agentId`/`displayName` are non-empty and `maxChildDepth <= 8`; `composerMentions` entries are non-empty. Protocol v5 strict validation accepts only `agents` with `agentId`/`agent_id` and capability `agent:orchestrate`. `contributes.skills` allows at most 32 entries; every `name` must match `^/[a-z0-9][a-z0-9-]{1,47}$` and be unique per plugin; every `description` must be non-empty and at most 240 characters; skill objects are strict-parsed with `deny_unknown_fields`. Manifest validation reports these failures in the `contributions` check, and skills are accepted by every execution profile.
 11. **Consent Fingerprint & Access Growth**: `consent_fingerprint` hashes the sorted declared capabilities, `execution` profile, `main` presence, and `contentHash` (5.1). An upgrade or reinstall that adds any capability—including `providers:read` or any other capability that gates new `host.*` bridge access in 6.2—or escalates `execution` is flagged as `access_growth` and rejected with HTTP `409` (`access_growth`) until the operator explicitly approves (`approve_access_growth: true`). Adding `settingsSections`, form fields/enhancements, or other non-capability manifest changes does not trigger `access_growth` (5.2).
 
 ### 2.3 Full Manifest Example: `braid.agent-team`
 
-The bundled `braid.agent-team` package is a complete `sidecar` example using settings sections, two component-tree panels, a declarative command, composer mentions, MCP declaration, and role presets:
+The bundled `braid.agent-team` package is a complete `sidecar` example using settings sections, two component-tree panels, a declarative command, composer mentions, MCP declaration, Team Agent metadata and skills. Built-in Team Agent prompts live once in host core, so the manifest declares only `agentId`, `displayName`, delegation metadata and capability-free prompt metadata when needed—never duplicated built-in prompts:
 
 ```json
 {
@@ -86,7 +87,7 @@ The bundled `braid.agent-team` package is a complete `sidecar` example using set
   "publisher": "braid",
   "name": "Agent Team",
   "version": "1.1.0",
-  "description": "Multi-agent Agent Team workflows with automatic lead feedback and orchestrator roles.",
+  "description": "Multi-agent Agent Team workflows with automatic lead feedback and orchestrator agents.",
   "execution": "sidecar",
   "engines": {
     "braid": ">=0.1.0"
@@ -96,7 +97,7 @@ The bundled `braid.agent-team` package is a complete `sidecar` example using set
     "thread:read",
     "thread:wakeup",
     "agent:spawn",
-    "role:orchestrate",
+    "agent:orchestrate",
     "worktree:manage",
     "approval:request",
     "workspace:read",
@@ -125,26 +126,29 @@ The bundled `braid.agent-team` package is a complete `sidecar` example using set
       {
         "id": "agent-team",
         "title": "Agent Team",
-        "description": "Manage all Agents, models and collaboration policies.",
+        "description": "Manage Team Agents, model overrides and collaboration policies.",
         "icon": "users",
         "order": 10,
         "mode": "panel",
         "panelId": "agent-team-settings",
         "scopes": ["global"],
-        "keywords": ["roles", "orchestrator", "agents", "policy", "review"]
+        "keywords": ["agents", "playbooks", "orchestrator", "policy", "heterogeneous", "review"]
       }
     ],
     "composerMentions": [
-      "@role:orchestrator",
-      "@role:scout",
-      "@role:implementer",
-      "@role:reviewer"
+      "@scout",
+      "@implementer",
+      "@reviewer",
+      "@orchestrator",
+      "@feature-flow",
+      "@review-gate",
+      "@parallel-implement"
     ],
     "commands": [
       {
-        "id": "agent-team.open_roles",
+        "id": "agent-team.open_settings",
         "title": "Agent Team settings...",
-        "description": "Manage all Agents, models and collaboration policies.",
+        "description": "Manage Team Agents, model overrides and collaboration policies.",
         "icon": "users",
         "surfaces": ["palette", "thread_actions", "session_context"],
         "action": {
@@ -159,40 +163,36 @@ The bundled `braid.agent-team` package is a complete `sidecar` example using set
         "transport": "host-bridge"
       }
     ],
-    "roles": [
+    "agents": [
       {
-        "roleId": "orchestrator",
-        "displayName": "Orchestrator",
-        "canDelegate": true,
-        "maxChildDepth": 1,
-        "systemPrompt": "You coordinate cross-agent work in one thread. Decompose the goal, delegate to scout, implementer and reviewer roles within your child subtree, wait for their results and synthesize one final answer for the lead session."
-      },
-      {
-        "roleId": "scout",
+        "agentId": "scout",
         "displayName": "Scout",
         "canDelegate": false,
-        "maxChildDepth": 0,
-        "systemPrompt": "You gather bounded, evidence-backed context before implementation. Report concrete file paths and findings."
+        "maxChildDepth": 0
       },
       {
-        "roleId": "implementer",
+        "agentId": "implementer",
         "displayName": "Implementer",
         "canDelegate": false,
-        "maxChildDepth": 0,
-        "systemPrompt": "You implement the requested change within the declared write scope and verify it with reproducible commands."
+        "maxChildDepth": 0
       },
       {
-        "roleId": "reviewer",
+        "agentId": "reviewer",
         "displayName": "Reviewer",
         "canDelegate": false,
-        "maxChildDepth": 0,
-        "systemPrompt": "You independently review changes for correctness, scope discipline and regressions, reporting concrete gaps."
+        "maxChildDepth": 0
+      },
+      {
+        "agentId": "orchestrator",
+        "displayName": "Orchestrator",
+        "canDelegate": true,
+        "maxChildDepth": 1
       }
     ],
     "skills": [
       {
         "name": "/orchestrate-task",
-        "description": "Break a complex request into parallel subtasks and delegate to Orchestrator roles."
+        "description": "Break a complex request into parallel subtasks and delegate to Team Agents."
       },
       {
         "name": "/review-gate",
@@ -200,7 +200,7 @@ The bundled `braid.agent-team` package is a complete `sidecar` example using set
       },
       {
         "name": "/summarize-runs",
-        "description": "Merge child-agent results into one lead-session summary."
+        "description": "Merge Agent Team worker results into one Main Session summary."
       }
     ]
   }
@@ -213,7 +213,7 @@ The bundled `braid.agent-team` package is a complete `sidecar` example using set
 
 | Field | Type | Required | Constraints and semantics |
 | --- | --- | --- | --- |
-| `id` | `string` | Yes | Unique per plugin, non-empty, stable semantic identifier (for example `agent-team.open_roles`). |
+| `id` | `string` | Yes | Unique per plugin, non-empty, stable semantic identifier (for example `agent-team.open_settings`). |
 | `title` | `string` | Yes | Non-empty label shown on the host command surfaces. |
 | `description` | `string` | No | Optional helper text shown beside the title. |
 | `icon` | `string` | No | One of the controlled 24-token icon whitelist in 3.1; URLs, SVG markup, and file paths are rejected. |
@@ -234,7 +234,7 @@ Commands with a declarative `action` resolve entirely in the host: invoking the 
     "skills": [
       {
         "name": "/orchestrate-task",
-        "description": "Break a complex request into parallel subtasks and delegate to Orchestrator roles."
+        "description": "Break a complex request into parallel subtasks and delegate to Team Agents."
       },
       {
         "name": "/review-gate",
@@ -277,13 +277,13 @@ A plugin that declares only `contributes.settings` needs no manifest change: the
       {
         "id": "agent-team",
         "title": "Agent Team",
-        "description": "Manage all Agents, models and collaboration policies.",
+        "description": "Manage Team Agents, model overrides and collaboration policies.",
         "icon": "users",
         "order": 10,
         "mode": "panel",
         "panelId": "agent-team-settings",
         "scopes": ["global"],
-        "keywords": ["roles", "orchestrator", "agents", "policy", "review"]
+        "keywords": ["agents", "playbooks", "orchestrator", "policy", "heterogeneous", "review"]
       }
     ]
   }
@@ -426,7 +426,7 @@ Marketplaces are distributed as lightweight catalog files (local directory, bund
     {
       "id": "braid.agent-team",
       "name": "Agent Team",
-      "description": "Multi-agent Agent Team workflows with automatic lead feedback and orchestrator roles.",
+      "description": "Multi-agent Agent Team workflows with automatic lead feedback and orchestrator agents.",
       "categories": ["agent-team", "agents"],
       "official": true,
       "source": {
@@ -439,12 +439,12 @@ Marketplaces are distributed as lightweight catalog files (local directory, bund
           "contentHash": "<sha256 of the package tree>",
           "execution": "sidecar",
           "minimumBraid": "0.1.0",
-          "changelog": "Add Agent Team settings panel, provider catalog access and declarative roles command.",
+          "changelog": "Add Team Agents, Playbooks, heterogeneous routing, three-tab settings and declarative settings command.",
           "capabilities": [
             "thread:read",
             "thread:wakeup",
             "agent:spawn",
-            "role:orchestrate",
+            "agent:orchestrate",
             "worktree:manage",
             "approval:request",
             "workspace:read",
@@ -459,12 +459,12 @@ Marketplaces are distributed as lightweight catalog files (local directory, bund
           "version": "1.0.0",
           "execution": "sidecar",
           "minimumBraid": "0.1.0",
-          "changelog": "Add orchestrator roles, automatic lead feedback and runtime policy settings.",
+          "changelog": "Add orchestration, automatic main-session feedback and runtime policy settings.",
           "capabilities": [
             "thread:read",
             "thread:wakeup",
             "agent:spawn",
-            "role:orchestrate",
+            "agent:orchestrate",
             "worktree:manage",
             "approval:request",
             "workspace:read",
@@ -524,7 +524,7 @@ All installed plugins live under `<data_dir>/plugins/` and their isolated runtim
 
 ### 5.2 Consent Fingerprint & Permission Growth
 
-`consent_fingerprint` hashes (with domain prefix `"braid-plugin-consent\0"`, sorted/deduplicated capabilities) the `execution` profile, `main` entrypoint presence, sorted `capabilities`, and `contentHash`. Updates or reinstalls that escalate `execution` or add new `capabilities` are flagged as `access_growth = true` and rejected with HTTP `409` (`PluginError::AccessGrowth`) until the operator explicitly confirms with `approve_access_growth: true`. Adding `providers:read` (or any capability that grants new `host.*` bridge access such as `settings:own`, `storage:own`, `workspace:read`, `role:orchestrate`, or `notifications:show`) is an access growth. Adding `settingsSections`, form fields/enhancements (`control`, `min`/`max`, `dependsOn`, `secret`, …), or other non-capability manifest changes is not an access growth and activates without extra confirmation. Rollback verifies the retained provenance snapshot's consent fingerprint against its manifest and content hash before flipping `current`.
+`consent_fingerprint` hashes (with domain prefix `"braid-plugin-consent\0"`, sorted/deduplicated capabilities) the `execution` profile, `main` entrypoint presence, sorted `capabilities`, and `contentHash`. Updates or reinstalls that escalate `execution` or add new `capabilities` are flagged as `access_growth = true` and rejected with HTTP `409` (`PluginError::AccessGrowth`) until the operator explicitly confirms with `approve_access_growth: true`. Adding `providers:read` (or any capability that grants new `host.*` bridge access such as `settings:own`, `storage:own`, `workspace:read`, `agent:orchestrate`, or `notifications:show`) is an access growth. Adding `settingsSections`, form fields/enhancements (`control`, `min`/`max`, `dependsOn`, `secret`, …), or other non-capability manifest changes is not an access growth and activates without extra confirmation. Rollback verifies the retained provenance snapshot's consent fingerprint against its manifest and content hash before flipping `current`.
 
 ### 5.3 Atomic Hot-Swap & Rollback
 
@@ -608,12 +608,13 @@ Calling `host.settings.set` from the current sidecar validates the declared keys
 | `host.notifications.show` | `notifications:show` | `{ title, body }` | `{ delivered, degraded, reason? }` | Rolling limit **10 calls/min**; the 11th within 60 s returns JSON-RPC error `-32000` `rate_limited` and audit outcome `rate_limited`. No host sink -> `{ delivered: false, degraded: true, reason: "no_notification_bridge" }`. |
 | `host.providers.list` | `providers:read` | `{}` | `{ providers: [{ provider_id, display_name, version, health, models: [{ model_id, display_name, reasoning_efforts, default_reasoning_effort }] }] }` | Provider summaries from the host registry. **Never** exposes API keys, tokens or credentials. |
 | `host.workspace.read_info` | `workspace:read` | `{ project_id?, thread_id? }` (at least one string) | `{ project_id, project_name, default_branch, thread_id, thread_title, workspace_id, branch, working_directory }` | Read-only project/thread/workspace context; no credentials. Mismatched project/thread -> `-32602`; missing target -> `-32004` not found. |
-| `host.agent_team.roles.list` | `role:orchestrate` | `{}` | `{ roles: AgentTeamRoleProfile[] }` | Effective builtin/custom roles resolved from the single global table; built-in `system_prompt` is returned empty and never exposed. |
-| `host.agent_team.roles.upsert` | `settings:own` | `{ input: AgentTeamRoleUpsertInput }` | `{ role: AgentTeamRoleProfile }` | Persists one global role profile. Built-in roles may change only provider/model/reasoning effort/prefer_heterogeneous; a `system_prompt` attempt is rejected. |
-| `host.agent_team.roles.reset` | `settings:own` | `{ role_id? }` | `{ roles: AgentTeamRoleProfile[] }` | Resets one global role row, or all built-in overrides when `role_id` is omitted. |
-| `host.agent_team.roles.delete` | `settings:own` | `{ role_id }` | `{ role_id, deleted, deleted_count }` | Custom roles only; builtins are rejected. |
-| `host.agent_team.roles.preview_prompt` | `role:orchestrate` | `{ role_id, system_prompt_override?, permission_policy_override? }` | `{ role_id, effective_role_prompt, host_guardrails, composed_prompt }` | Returns the immutable host guardrail block and composed prompt for a custom role; built-in roles are rejected. |
-| `host.agent_team.policy.get` | `role:orchestrate` | `{}` | `{ policy }` | Reads the single global collaboration policy (defaults `4 / 2 / false / true`). |
+| `host.agent_team.agents.list` | `agent:orchestrate` | `{}` | `{ agents: AgentTeamAgentProfile[] }` | Effective built-in and custom Team Agents resolved from the single global table; built-in `system_prompt` is returned empty and never exposed. |
+| `host.agent_team.agents.upsert` | `settings:own` | `{ input: AgentTeamAgentUpsertInput }` | `{ agent: AgentTeamAgentProfile }` | Persists one global Agent override. Built-in Agents may change only `provider`/`model`/`reasoning_effort`/`prefer_heterogeneous`; a `system_prompt` attempt is rejected. |
+| `host.agent_team.agents.reset` | `settings:own` | `{ agent_id? }` | `{ agents: AgentTeamAgentProfile[] }` | Resets one global Agent override, or all built-in overrides when `agent_id` is omitted. |
+| `host.agent_team.agents.delete` | `settings:own` | `{ agent_id }` | `{ agent_id, deleted, deleted_count }` | Custom Agents only; built-in Agents are rejected. |
+| `host.agent_team.agents.preview_prompt` | `agent:orchestrate` | `{ agent_id, system_prompt_override?, permission_policy_override? }` | `{ agent_id, effective_agent_prompt, host_guardrails, composed_prompt }` | Returns the immutable host guardrail block and composed prompt for a custom Agent; built-in Agents are rejected. |
+| `host.agent_team.playbooks.list` | `agent:orchestrate` | `{}` | `{ playbooks: AgentTeamPlaybookDefinition[] }` | Reads built-in Playbook definitions (`@feature-flow`, `@review-gate`, `@parallel-implement`) with stages, gate kinds and expected verdicts. |
+| `host.agent_team.policy.get` | `agent:orchestrate` | `{}` | `{ policy }` | Reads the single global collaboration policy (defaults `4 / 2 / false / true`). |
 | `host.agent_team.policy.update` | `settings:own` | `{ max_concurrency?, auto_merge_if_clean?, review_rounds_limit?, auto_feedback_to_lead? }` | `{ policy }` | Host clamps `max_concurrency` to `1..=16` and `review_rounds_limit` to `1..=10` before persisting the global row; `auto_feedback_to_lead` has this policy as its only source. |
 | `host.ui.invalidate` | (none) | `{}` | `{ invalidated: true }` | Current plugin only; bumps the plugin revision (persisting the lockfile) and emits `PluginsChanged` reason `plugin_invalidate` (no restart), so open plugin panels re-render on the new revision. |
 
@@ -639,7 +640,7 @@ Every `host.*` call is appended to `audit.log` with actor `sidecar`, action `hos
 
 ### 6.4 CLI Authoring & Management (`braid plugin ...`)
 
-- `braid plugin validate <path>` — Strict offline validation (exit 0 valid, non-zero with structured errors; never contacts a host). Prints itemized checks (`manifest_strict`, `execution_guards`, `main_entry`, `settings`, `settings_sections`, `contributions`, `tree_safety_hash`, …) plus `qualified_key`, `version`, `content_hash`, and `valid`; the `contributions` check covers commands, MCP servers, roles, composer mentions and `contributes.skills`.
+- `braid plugin validate <path>` — Strict offline validation (exit 0 valid, non-zero with structured errors; never contacts a host). Prints itemized checks (`manifest_strict`, `execution_guards`, `main_entry`, `settings`, `settings_sections`, `contributions`, `tree_safety_hash`, …) plus `qualified_key`, `version`, `content_hash`, and `valid`; the `contributions` check covers commands, MCP servers, Team Agents, composer mentions and `contributes.skills`.
 - `braid plugin list` — Show installed plugins and statuses
 - `braid plugin install <path-or-id>` (`--approve-access-growth`) / `enable` / `disable` / `update` (`--approve-access-growth`) / `rollback` / `remove` (`--purge-data`)
 
@@ -661,7 +662,7 @@ Every `host.*` call is appended to `audit.log` with actor `sidecar`, action `hos
 | `command.palette` | `contributes.commands` entries with `palette` in `surfaces` | Palette entries invoke `POST /api/plugins/{key}/commands/{command_id}` through the command route; declarative actions navigate directly. |
 | `thread.actions` | `contributes.commands` entries with `thread_actions` in `surfaces` | Thread header actions; invocation sends `project_id` and `thread_id`. |
 | `session.context` | installed plugins from the live plugin store, plus `contributes.commands` entries with `session_context` in `surfaces` nested under their plugin | Session context panel compact `Plugins` row (configurable in the panel customize popover, hidden with no installed plugins); hovering or focusing opens a portal list with each plugin and its commands, and clicking a plugin icon opens that plugin's primary settings page; command invocation sends `project_id` and `thread_id`. |
-| `composer.mentions` | `contributes.composerMentions` aggregated from enabled plugins | Merged into the composer `@` mention menu (`@role:*`, …), deduplicated in contribution order. |
+| `composer.mentions` | `contributes.composerMentions` aggregated from enabled plugins | Merged into the composer `@` mention menu (`@scout`, `@implementer`, `@reviewer`, `@orchestrator`, `@feature-flow`, `@review-gate`, `@parallel-implement`, …), deduplicated in contribution order. |
 | `sidebar.plugins` | live plugin store | Left sidebar `Plugins` entry and `PluginMarketplacePage`. |
 
 There is no generic `timeline.items` plugin-contribution slot in the protocol. Thread timeline Agent Team run cards are host-built-in Agent Team runtime rendering gated by the Agent Team plugin, not a community-declarable plugin contribution slot.
@@ -675,22 +676,20 @@ There is no generic `timeline.items` plugin-contribution slot in the protocol. T
 `plugins/agent-team/` is the flagship standalone plugin adhering to this standard as a pure Level 3 (`sidecar`) plugin:
 
 1. **Hot-Pluggable Isolation**:
-   - When `braid.agent-team` is installed and enabled: Composer `@role` mentions (with the configured agent tool icon), Timeline Agent Team cards, Session Context Agent Team section, Workbench `agent_team`/`agent_team_diff` tabs, the Settings `Plugins / Agent Team` section, `agent_team_*` RPC commands, and `agent_team_*` MCP tools are all active.
-   - When disabled or uninstalled: all UI slots, RPC endpoints, and MCP tools deactivate immediately without restarting Braid, while normal main-thread conversations continue uninterrupted.
-2. **Automatic Lead Feedback (`@role` -> Main Session)**:
-   - When a root-level Agent Team run (`parent_run_id IS NULL`) finishes and `auto_feedback_to_lead` is enabled, the host automatically enqueues an idempotent `directed_wake` turn (`wake_key = agent-team-feedback:<run_id>`) into the parent thread (tail-queued if the lead session is busy, started immediately if idle) carrying the structured result summary so the lead agent automatically processes the outcome without manual handoff.
-3. **Built-in `orchestrator` Role (Cross-Agent Workflow Coordinator)**:
-   - Built-in role `orchestrator` (`can_delegate = true`, `max_child_depth = 1`) carries a multi-stage workflow prompt (similar to `ai-workflow /worker` and Antigravity Orchestrator) that decomposes goals and delegates across distinct agents/roles (`scout`, `implementer`, `reviewer`) within the same thread, waits for child results, and synthesizes the final response back to the main session.
-   - Host-enforced delegation guardrails restrict `orchestrator` to its own child subtree (`parent_run_id`), prevent leaf recursion (`depth >= max_child_depth`), inherit permission caps fail-closed, and never expose host admin tokens.
-4. **Pure-Plugin Settings & Overview Migration**:
-   - `contributes.settingsSections` declares `{ id: "agent-team", title: "Agent Team", description: "Manage all Agents, models and collaboration policies.", icon: "users", order: 10, mode: "panel", panelId: "agent-team-settings", scopes: ["global"] }`. The section appears under **Settings → Plugins**, not a native System category, with no scope switcher. No declarative `contributes.settings` is declared: `auto_feedback_to_lead` lives only in the global collaboration policy.
-   - `agent-team-settings` is a `sidecar`-served native UI DSL panel (`entry: "ui/settings.json"` is a validated static manifest entry required by manifest validation; the sidecar returns live dynamic trees from `panel.render` and the host does not serve the static entry at runtime). It localizes through `context.locale`, treats missing `settings:own` in `context.capabilities` as read-only, and renders two tabs: `Agents (N)` (default) and `协作策略 / Collaboration policy`. Agents are unified in one responsive 3/2/1-column grid of compact read-only cards; clicking a card opens a draft dialog. Built-in detail dialogs expose only Provider/Model/Reasoning effort/prefer_heterogeneous plus Reset to default/Cancel/Save and never show or accept prompt content; custom detail dialogs add Display name, System prompt, Preview prompt (three code blocks from the current draft, with Back to edit), Undo changes and Delete behind a confirmation dialog. The create dialog validates `role_id` format and duplicates, links Provider → Model → Reasoning effort, and upserts through `host.agent_team.roles.upsert`. The policy tab edits the four global fields through `host.agent_team.policy.update` (no thread id). Successful mutations issue best-effort `host.ui.invalidate`. Role cards are bounded with a warning callout rather than exceeding the host's 500-node UI tree limit.
-   - `agent-team-overview` (`entry: "ui/panel.json"`) is the read-only overview panel: it shows the global policy summary (four stats), unified Agents list, Refresh, Open settings (Agents tab) and Edit policy (policy tab), and reads `host.agent_team.roles.list` and `host.agent_team.policy.get` through the capability-gated bridge; no prompts, runtime state JSON, interaction counts, built-in/custom headings or quick toggles are shown.
-   - `contributes.commands` declares `agent-team.open_roles` titled `Agent Team settings...` with a localized description, `icon: "users"`, `surfaces: ["palette", "thread_actions", "session_context"]`, and `action: { "kind": "open_settings_section", "sectionId": "agent-team" }`. The palette, thread actions, and session context entries show this declarative command (localized by the host), and invoking it opens `plugin:braid.agent-team:agent-team` on the Agents tab without a sidecar round-trip, even without thread/project context. Marketplace `Configure` opens the same section. The host carries no Agent Team-specific settings/entry special case; disabling or uninstalling the plugin removes the section and all of its slots like any other plugin.
-   - Declared capabilities include `thread:read`, `thread:wakeup`, `agent:spawn`, `role:orchestrate`, `worktree:manage`, `approval:request`, `workspace:read`, `providers:read`, `storage:own`, `settings:own`, `mcp:register`, and `notifications:show`. In `activate`, the sidecar acknowledges only the bridge capabilities it consumes (`role:orchestrate`, `settings:own`, `providers:read`); the host treats that acknowledgement as the runtime grant for `host.*` calls.
-   - `contributes.skills` declares `/orchestrate-task`, `/review-gate`, and `/summarize-runs`, and the package `README.md` documents the same skills so the marketplace detail page projects both `contributes.skills` and `readme`.
-
----
+   - When `braid.agent-team` is installed and enabled: Composer Team Agent and Playbook mentions (`@scout`, `@implementer`, `@reviewer`, `@orchestrator`, `@feature-flow`, `@review-gate`, `@parallel-implement`), Timeline Agent Worker cards, Session Context Agent Workers section, Playbooks progress, the Settings `Plugins / Agent Team` section, `agent_team_*` RPC commands and `agent_team_*` MCP tools are all active.
+   - When disabled or uninstalled: all UI slots, Composer groups, RPC endpoints and MCP tools deactivate immediately without restarting Braid, while normal main-thread conversations continue uninterrupted.
+2. **Automatic Main-Session Feedback**:
+   - When a root-level Agent Worker finishes and `auto_feedback_to_lead` is enabled, the host automatically enqueues an idempotent `directed_wake` turn (`wake_key = agent-team-feedback:<worker_id>`) into the parent thread (tail-queued if the Main Session is busy, started immediately if idle) carrying the structured result summary. Results already consumed by `agent_team_wait` suppress the redundant wake.
+3. **Built-in `orchestrator` Team Agent**:
+   - Built-in Agent `orchestrator` (`can_delegate = true`, `max_child_depth = 1`) carries a multi-stage workflow prompt maintained once in host core that decomposes goals and delegates across `scout`, `implementer` and `reviewer` within the same thread, waits for child results, and synthesizes the final response back to the Main Session.
+   - Host-enforced guardrails restrict `orchestrator` to its child subtree, prevent leaf recursion beyond `max_child_depth`, clamp permissions fail-closed, and never expose host admin tokens. Built-in Team Agent prompts are never duplicated in the manifest, plugin or Marketplace.
+4. **Pure-Plugin Settings, Playbooks and Overview**:
+   - `contributes.settingsSections` declares `{ id: "agent-team", title: "Agent Team", description: "Manage Team Agents, model overrides, collaboration policies and Playbooks.", icon: "users", order: 10, mode: "panel", panelId: "agent-team-settings", scopes: ["global"] }`. The section appears under **Settings → Plugins**, with no scope switcher and no declarative `contributes.settings`; `auto_feedback_to_lead` lives only in the global collaboration policy.
+   - `agent-team-settings` is a `sidecar`-served native UI DSL panel (`entry: "ui/settings.json"` is a validated static manifest entry required by manifest validation). It localizes every label through `context.locale`, treats missing `settings:own` in `context.capabilities` as read-only, and renders three tabs: `Team Agents (N)` (default), `协作策略 / Collaboration Policy`, and `Playbooks (N)`. Team Agent cards show model/provider/effort, permission policy, delegation depth, a per-Agent heterogeneous routing avoidance switch (`Upstream + Main`), and the permission matrix note (`@scout`/`@reviewer` always read-only; `@implementer` defaults to `Supervised → isolated_worktree`). Clicking a card opens a draft dialog. Built-in detail dialogs expose only Provider/Model/Reasoning effort/heterogeneous avoidance plus Reset to default/Cancel/Save and never show or accept prompt content; custom detail dialogs add Display name, System prompt, Preview prompt (three code blocks from the current draft with Back to edit), Undo changes and Delete behind a confirmation dialog. The create dialog validates `agent_id` format, built-in Agent/Playbook collisions and reserved mention prefixes, rejects duplicate `agent_id`s, links Provider → Model → Reasoning effort, and upserts through `host.agent_team.agents.upsert`. Heterogeneous switches call `host.agent_team.agents.upsert` with only `agent_id` and `prefer_heterogeneous`. The policy tab edits the four global fields through `host.agent_team.policy.update` (no thread id). The Playbooks tab reads `host.agent_team.playbooks.list` and renders `@feature-flow`, `@review-gate` and `@parallel-implement` stages with their automatic, human-confirm and human-merge gates. Successful mutations issue best-effort `host.ui.invalidate`; cards are bounded with a warning callout rather than exceeding the host's 500-node UI tree limit.
+   - `agent-team-overview` (`entry: "ui/panel.json"`) is the read-only overview panel: it shows the global policy summary (four stats), the Team Agents list, Refresh (`agent-team.refresh_agents`), Open settings (Team Agents tab) and Edit policy (policy tab), and reads `host.agent_team.agents.list` and `host.agent_team.policy.get` through the capability-gated bridge; no prompts, runtime state JSON, interaction counts or quick toggles are shown.
+   - `contributes.commands` declares `agent-team.open_settings` titled `Agent Team settings...` with a localized description, `icon: "users"`, `surfaces: ["palette", "thread_actions", "session_context"]`, and `action: { "kind": "open_settings_section", "sectionId": "agent-team" }`. The palette, thread actions and session context entries show this declarative command (localized by the host), and invoking it opens `plugin:braid.agent-team:agent-team` on the Team Agents tab without a sidecar round-trip, even without thread/project context. Marketplace `Configure` opens the same section. Disabling or uninstalling the plugin removes the section and all of its slots like any other plugin.
+   - Declared capabilities include `thread:read`, `thread:wakeup`, `agent:spawn`, `agent:orchestrate`, `worktree:manage`, `approval:request`, `workspace:read`, `providers:read`, `storage:own`, `settings:own`, `mcp:register`, and `notifications:show`. In `activate`, the sidecar acknowledges only the bridge capabilities it consumes (`agent:orchestrate`, `settings:own`, `providers:read`); the host treats that acknowledgement as the runtime grant for `host.*` calls.
+   - `contributes.agents` declares the four built-in Team Agents with contribution metadata only (no duplicated prompts); `contributes.composerMentions` declares `@scout`, `@implementer`, `@reviewer`, `@orchestrator`, `@feature-flow`, `@review-gate` and `@parallel-implement`. `contributes.skills` declares `/orchestrate-task`, `/review-gate` and `/summarize-runs`, and the package `README.md` documents the same surface so the marketplace detail page projects both `contributes.skills` and `readme`.
 
 ## 9. Community Plugin Developer Guide
 
@@ -770,9 +769,9 @@ Use `execution: "sidecar"` with a `main` entrypoint (executable, `.mjs`, `.js`, 
 
 - The contract is: accept host requests `activate`, `panel.render`, `panel.action`, `command.invoke`, `deactivate`; return `capabilities_ack` from `activate` as a subset of manifest `capabilities`; handle or ignore `settings.updated` notifications; and optionally issue `host.*` callbacks gated by the acknowledged capabilities.
 - Use the native UI DSL for dynamic nodes: `panel.render` returns `{ title, nodes }`, `panel.action` may return a refreshed `nodes` plus `dialog` / `close_dialog` / `toast` / `navigation`. Use `on_change_action_id` for provider → model → reasoning linkage and other form-driven refreshes; use `confirm` on buttons for destructive operations.
-- Combine `settingsSections`, `panels`, `commands`, `mcpServers`, and roles in one manifest. Declarative commands with `action` still resolve in the host without a sidecar round-trip; commands without `action` forward to `command.invoke`.
-- Privileged capabilities (`agent:spawn`, `role:orchestrate`, `worktree:manage`, `thread:wakeup`, `approval:request`) require `sidecar`. Non-privileged bridge capabilities (`settings:own`, `storage:own`, `providers:read`, `workspace:read`, `notifications:show`) still require an explicit manifest declaration plus runtime `capabilities_ack`.
-- Reference official package: `plugins/agent-team` (sidecar; localized two-tab `agent-team-settings` panel and read-only `agent-team-overview`, host bridge usage, declarative `agent-team.open_roles` command, roles and MCP declaration).
+- Combine `settingsSections`, `panels`, `commands`, `mcpServers`, `agents` and `skills` in one manifest. Declarative commands with `action` still resolve in the host without a sidecar round-trip; commands without `action` forward to `command.invoke`.
+- Privileged capabilities (`agent:spawn`, `agent:orchestrate`, `worktree:manage`, `thread:wakeup`, `approval:request`) require `sidecar`. Non-privileged bridge capabilities (`settings:own`, `storage:own`, `providers:read`, `workspace:read`, `notifications:show`) still require an explicit manifest declaration plus runtime `capabilities_ack`.
+- Reference official package: `plugins/agent-team` (sidecar; localized three-tab `agent-team-settings` panel and read-only `agent-team-overview`, `host.agent_team.agents.*` / `playbooks.list` / `policy.*` host bridge usage, declarative `agent-team.open_settings` command, Team Agents, composer mentions and MCP declaration).
 
 ### 9.4 Choosing a Level
 
@@ -791,7 +790,7 @@ Use `execution: "sidecar"` with a `main` entrypoint (executable, `.mjs`, `.js`, 
 - [ ] `engines.braid` is `>=0.1.0` (satisfied by the running host `CARGO_PKG_VERSION`); `version` is valid SemVer.
 - [ ] Manifest keys use `camelCase` (`settingsSections`, `panelId`, `sectionId`, `dependsOn`, …) and unknown keys are not present; `schema` is `"braid-plugin"`; identity matches `^[a-z0-9][a-z0-9-]{1,47}$`.
 - [ ] Package contains at most 2,000 files and 50 MiB uncompressed, has no symlinks or traversal, `main` exists only for `sidecar` as an executable or `.mjs`/`.js`/`.sh` inside the package, and every panel `ui` is `"components"` with an existing relative `entry`.
-- [ ] Capabilities are minimal and use only the 12-token closed enum; privileged capabilities are declared only on `sidecar`; the sidecar's `capabilities_ack` is a subset of manifest capabilities.
+- [ ] Capabilities are minimal and use only the 12-token closed enum (including `agent:orchestrate` for Agent Team orchestration); privileged capabilities are declared only on `sidecar`; the sidecar's `capabilities_ack` is a subset of manifest capabilities.
 - [ ] Settings sections use valid fields (unique `id`, title ≤ 48, description ≤ 200, `order` 0–1000, `parentId` at most 2 levels, valid mode/`panelId`/`settingKeys`, `scopes` subset, ≤ 16 keywords of 1–32 chars) and icons/commands use only the 24 controlled icon tokens.
 - [ ] Catalog release records `version`, the deterministic `contentHash` computed by `hash_plugin_tree` (sorted relative paths excluding `.git`, domain `braid-plugin-tree\0`, `<path_len>\0<path>\0<byte_len>\0<bytes>` framing into SHA-256) on the release matching the package, `execution`, `minimumBraid: "0.1.0"`, optional `changelog`, and `capabilities` matching the manifest; historical releases may omit `contentHash` and carry their own `changelog` so release notes show newest-first.
 - [ ] Consent expectations are clear: sorted capabilities + execution + `main` presence + contentHash form `consent_fingerprint`; adding any capability (including `providers:read`) or raising execution triggers `access_growth` (HTTP 409 unless `approve_access_growth: true`), while adding settings sections/form fields does not.

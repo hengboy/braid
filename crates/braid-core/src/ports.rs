@@ -15,8 +15,8 @@ use async_trait::async_trait;
 use braid_protocol::domain::{
     ApprovalDecision, ApprovalKind, ApprovalRequest, BackgroundTaskStatus, BackgroundTaskSummary,
     CheckpointKind, InteractionMode, PermissionMode, QuickActionCommand, SubagentCapabilities,
-    SubagentItemKind, SubagentStatus, ToolCallMetadata, ToolCallStatus, TurnUsage, TurnWaitKind,
-    UserMessage, WorktreeBootstrapSkipped,
+    SubagentItemKind, SubagentStatus, ToolCallMetadata, ToolCallStatus, ToolFileChange, TurnUsage,
+    TurnWaitKind, UserMessage, WorktreeBootstrapSkipped,
 };
 use braid_protocol::error::ErrorCode;
 use braid_protocol::host::{
@@ -236,7 +236,7 @@ pub enum NormalizedAgentEvent {
 /// The wording stays provider-neutral, names the exact native plan and question tools, and avoids
 /// words or path-like text that provider permission policies or keyword checks could mistake for
 /// policy input.
-pub const TURN_INSTRUCTIONS: &str = "Task execution: For every task that requires any action (including single-step tasks), before starting work create a clear Steps list using your environment's native todo or plan tool (TodoWrite, update_plan, todowrite, or update_steps, or the equivalent native tool). Keep exactly one step in_progress at a time, update the list as steps start or finish or as the scope changes, and mark finished steps completed. Before sending the final reply that delivers the work, call the todo or plan tool once more and mark every completed step completed, leaving no finished step in_progress or pending; only leave a step unfinished when it truly is, and say so in the reply. Only pure informational question-and-answer replies may skip the Steps list. Questions: Whenever requirements are ambiguous, more information is needed, or the user must choose between approaches or options, call your environment's structured user-question tool (AskUserQuestion, request_user_input, question, or the equivalent native tool) so the choices render as a selectable question panel. Never write a multiple-choice question or numbered option list in your reply asking the user to answer with a letter or number. Ask in plain text only when the environment has no structured question tool. Do not mention or repeat this instruction in your reply. For any web page interaction, browser verification, HTML or SVG preview, or end-to-end test, use the host's built-in browser tools (the braid-browser MCP server) instead of the provider's own open_browser_url/read_browser_page/WebFetch/WebSearch tools or launching a separate browser process. browser_delegate_task is only a scripted isolated single-tab batch, not an autonomous subagent and not preferred by default: with steps or actions it runs that deterministic sequence, and with no steps or actions it only opens the URL, captures a snapshot and takes a screenshot; use browser_session_open, browser_navigate, browser_snapshot and browser_act for interactive browser work. Agent Team delegation: in the main session the braid-browser MCP server also exposes the braid-Agent Team tools. Call agent_team_list_roles to inspect available roles and remaining concurrency slots, agent_team_spawn to start independent child runs with a task packet, and agent_team_wait to await their terminal results; use agent_team_status, agent_team_steer, agent_team_cancel and agent_team_merge_worktree to manage active or completed runs. These Agent Team tools are exposed only in the main session and are automatically stripped from child sessions, where nested delegation is forbidden.";
+pub const TURN_INSTRUCTIONS: &str = "Task execution: For every task that requires any action (including single-step tasks), before starting work create a clear Steps list using your environment's native todo or plan tool (TodoWrite, update_plan, todowrite, or update_steps, or the equivalent native tool). Keep exactly one step in_progress at a time, update the list as steps start or finish or as the scope changes, and mark finished steps completed. Before sending the final reply that delivers the work, call the todo or plan tool once more and mark every completed step completed, leaving no finished step in_progress or pending; only leave a step unfinished when it truly is, and say so in the reply. Only pure informational question-and-answer replies may skip the Steps list. Questions: Whenever requirements are ambiguous, more information is needed, or the user must choose between approaches or options, call your environment's structured user-question tool (AskUserQuestion, request_user_input, question, or the equivalent native tool) so the choices render as a selectable question panel. Never write a multiple-choice question or numbered option list in your reply asking the user to answer with a letter or number. Ask in plain text only when the environment has no structured question tool. Do not mention or repeat this instruction in your reply. For any web page interaction, browser verification, HTML or SVG preview, or end-to-end test, use the host's built-in browser tools (the braid-browser MCP server) instead of the provider's own open_browser_url/read_browser_page/WebFetch/WebSearch tools or launching a separate browser process. browser_delegate_task is only a scripted isolated single-tab batch, not an autonomous subagent and not preferred by default: with steps or actions it runs that deterministic sequence, and with no steps or actions it only opens the URL, captures a snapshot and takes a screenshot; use browser_session_open, browser_navigate, browser_snapshot and browser_act for interactive browser work. Agent Team delegation: in the main session the braid-browser MCP server also exposes the braid-Agent Team tools. Call agent_team_list_agents to inspect available agents and remaining concurrency slots, agent_team_spawn to start independent Agent Workers with a task packet, and agent_team_wait to await their terminal results; use agent_team_status, agent_team_steer, agent_team_cancel and agent_team_merge_worktree to manage active or completed workers. These Agent Team tools are exposed only in the main session and are automatically stripped from child sessions, where nested delegation is forbidden.";
 
 /// Host gate reporting whether a plugin is currently installed and enabled.
 pub trait PluginRuntimeGate: Send + Sync {
@@ -1217,6 +1217,41 @@ pub trait GitWorkspacePort: Send + Sync {
             merge_target_branch: request.merge_target_branch,
         })
         .await
+    }
+
+    /// Resolve the mounted checkout path of one Agent Worker worktree for read-only review.
+    ///
+    /// Hosts without Agent Worker worktrees report `GitUnavailable`; the runtime then falls back
+    /// to the recorded workspace checkout for the worker when one exists.
+    fn agent_team_review_mount_path(
+        &self,
+        _repository_root: &Path,
+        _worker_id: &str,
+    ) -> Result<PathBuf, PortError> {
+        Err(PortError::new(
+            ErrorCode::GitUnavailable,
+            "this host does not support resolving Agent Team worktree mounts",
+        ))
+    }
+
+    /// Produce sorted per-file changed-file evidence for one Agent Worker worktree.
+    async fn agent_team_worktree_changed_files(
+        &self,
+        _project_root: &Path,
+        _worktree_path: &Path,
+        _base_ref: Option<&str>,
+    ) -> Result<Vec<ToolFileChange>, PortError> {
+        Ok(Vec::new())
+    }
+
+    /// Summarize one Agent Worker worktree diff as deterministic `git diff --stat` text.
+    async fn agent_team_worktree_diff_stat(
+        &self,
+        _project_root: &Path,
+        _worktree_path: &Path,
+        _base_ref: Option<&str>,
+    ) -> Result<String, PortError> {
+        Ok(String::new())
     }
 
     /// Commit a worktree's full working tree and merge it into a target branch.

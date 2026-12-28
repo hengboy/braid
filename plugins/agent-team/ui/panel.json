@@ -9,7 +9,7 @@
           "kind": "callout",
           "id": "agent-team-overview-fallback-note",
           "tone": "info",
-          "text": "The Agent Team sidecar serves the live overview panel with Agents and global collaboration policy. This static entry file is validated with the package and is not served at runtime.",
+          "text": "The Agent Team sidecar serves the live overview panel with Team Agents and Collaboration Policy. This static entry file is validated with the package and is not served at runtime.",
           "children": []
         }
       ]

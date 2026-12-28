@@ -1,7 +1,9 @@
 import type {
   AgentExtensionList,
-  AgentTeamRoleListResult,
-  AgentTeamRoleProfile,
+  AgentTeamAgentListResult,
+  AgentTeamAgentProfile,
+  AgentTeamPlaybookDefinition,
+  AgentTeamPlaybookListResult,
   ArchivedSessionCleanupResponse,
   ArchivedSessionCleanupRules,
   AttachmentInfo,
@@ -65,7 +67,10 @@ import type {
   RemoteHostsResponse,
   ResearchResponse,
   ReviewNotesResponse,
+  SetThreadArtifactPinnedRequest,
   Thread,
+  ThreadArtifact,
+  ThreadArtifactsResponse,
   ThreadSearchResponse,
   Turn,
   UpdateArchivedSessionCleanupRulesRequest,
@@ -73,6 +78,7 @@ import type {
   UpdateProjectRequest,
   UpdateRemoteHostRequest,
   UpdateWorktreeConfigRequest,
+  UpsertThreadArtifactRequest,
   UsageSummary,
   Workspace,
   WorkspacesResponse,
@@ -555,23 +561,78 @@ export class HttpClient {
     );
   }
 
-  /** Global Agent Team role profiles. */
-  async listAgentTeamRoles(): Promise<AgentTeamRoleProfile[]> {
-    const response = await this.send<AgentTeamRoleListResult>(
+  /** Effective global Agent Team agent profiles. */
+  async listAgentTeamAgents(): Promise<AgentTeamAgentProfile[]> {
+    const response = await this.send<AgentTeamAgentListResult>(
       "GET",
-      "/api/agent_team/roles",
+      "/api/agent_team/agents",
     );
-    return response.roles;
+    return response.agents;
   }
 
-  /** Changed files and patches of one Agent Team child run's isolated worktree. */
-  getAgentTeamRunDiff(
+  /** Built-in and custom Agent Team playbooks. */
+  async listAgentTeamPlaybooks(): Promise<AgentTeamPlaybookDefinition[]> {
+    const response = await this.send<AgentTeamPlaybookListResult>(
+      "GET",
+      "/api/agent_team/playbooks",
+    );
+    return response.playbooks;
+  }
+
+  /** Changed files and patches of one Agent Worker's isolated worktree. */
+  getAgentTeamWorkerDiff(
     threadId: string,
-    runId: string,
+    workerId: string,
   ): Promise<PaginatedDiffResponse> {
     return this.send<PaginatedDiffResponse>(
       "GET",
-      `/api/threads/${encodeURIComponent(threadId)}/agent-team-runs/${encodeURIComponent(runId)}/diff`,
+      `/api/threads/${encodeURIComponent(threadId)}/agent-team-workers/${encodeURIComponent(workerId)}/diff`,
+    );
+  }
+
+  /** Persisted artifacts of one generic thread. */
+  async listThreadArtifacts(threadId: string): Promise<ThreadArtifact[]> {
+    const response = await this.send<ThreadArtifactsResponse>(
+      "GET",
+      `/api/threads/${encodeURIComponent(threadId)}/artifacts`,
+    );
+    return response.artifacts;
+  }
+
+  /** Creates or updates one persisted artifact of a generic thread. */
+  upsertThreadArtifact(
+    threadId: string,
+    request: UpsertThreadArtifactRequest,
+  ): Promise<ThreadArtifact> {
+    return this.send<ThreadArtifact>(
+      "POST",
+      `/api/threads/${encodeURIComponent(threadId)}/artifacts`,
+      request,
+    );
+  }
+
+  /** Changes the pinned flag of one persisted thread artifact. */
+  setThreadArtifactPinned(
+    threadId: string,
+    artifactId: string,
+    pinned: boolean,
+  ): Promise<ThreadArtifact> {
+    const request: SetThreadArtifactPinnedRequest = { pinned };
+    return this.send<ThreadArtifact>(
+      "PATCH",
+      `/api/threads/${encodeURIComponent(threadId)}/artifacts/${encodeURIComponent(artifactId)}`,
+      request,
+    );
+  }
+
+  /** Deletes one persisted thread artifact. */
+  async deleteThreadArtifact(
+    threadId: string,
+    artifactId: string,
+  ): Promise<void> {
+    await this.send<void>(
+      "DELETE",
+      `/api/threads/${encodeURIComponent(threadId)}/artifacts/${encodeURIComponent(artifactId)}`,
     );
   }
 

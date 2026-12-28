@@ -400,11 +400,8 @@ impl CodexAdapter {
             .ok()?;
         process::spawn_stderr_drain(stderr, "codex", None);
         let catalog = collect_catalog(&mut stdin, &mut stdout).await;
-        let models = if catalog.is_empty() {
-            configured_or_neutral(&mut stdin, &mut stdout).await
-        } else {
-            catalog
-        };
+        let configured = read_configured_model(&mut stdin, &mut stdout).await;
+        let models = merge_configured_model(catalog, configured);
         // The catalog and configuration replies are the only things this child was spawned for.
         process.terminate().await;
         Some(models)
@@ -519,18 +516,51 @@ async fn collect_catalog(
     models
 }
 
-/// Resolves the CLI's configured model, falling back to the neutral sentinel only when the
-/// configuration read fails or names no model.
-async fn configured_or_neutral(
+/// Reads the CLI's configured model, including its configured reasoning effort.
+async fn read_configured_model(
     stdin: &mut ChildStdin,
     stdout: &mut BufReader<ChildStdout>,
+) -> Option<ModelDescriptor> {
+    exchange_request(stdin, stdout, "config/read", json!({}))
+        .await
+        .ok()
+        .and_then(|result| protocol::configured_model(&result))
+}
+
+/// Orders the configured default model first so every default-model consumer respects it.
+///
+/// A catalog match keeps its display name and supported efforts while adopting the configured
+/// default effort; a configured model the catalog omitted is still prepended as a selectable row.
+/// With no configured model the catalog is returned unchanged, or the neutral sentinel stands in
+/// when neither source produced a model.
+fn merge_configured_model(
+    catalog: Vec<ModelDescriptor>,
+    configured: Option<ModelDescriptor>,
 ) -> Vec<ModelDescriptor> {
-    match exchange_request(stdin, stdout, "config/read", json!({})).await {
-        Ok(result) => {
-            protocol::configured_model(&result).map_or_else(neutral_models, |model| vec![model])
-        }
-        Err(_) => neutral_models(),
+    let Some(configured) = configured else {
+        return if catalog.is_empty() {
+            neutral_models()
+        } else {
+            catalog
+        };
+    };
+    if catalog.is_empty() {
+        return vec![configured];
     }
+    let mut models = catalog;
+    if let Some(index) = models
+        .iter()
+        .position(|model| model.model_id == configured.model_id)
+    {
+        let mut matched = models.remove(index);
+        if configured.default_reasoning_effort.is_some() {
+            matched.default_reasoning_effort = configured.default_reasoning_effort;
+        }
+        models.insert(0, matched);
+    } else {
+        models.insert(0, configured);
+    }
+    models
 }
 
 /// The neutral descriptor used when neither the catalog nor the CLI configuration names a model.

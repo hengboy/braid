@@ -1,10 +1,15 @@
 import type {
   ActionApproval,
   Activity,
+  AgentTeamPlaybookRun,
   AgentTeamPolicy,
-  AgentTeamRunHistoryResult,
-  AgentTeamRunItem,
-  AgentTeamRunSummary,
+  AgentTeamWorkerHistoryResult,
+  AgentTeamWorkerHotSnapshot,
+  AgentTeamWorkerItem,
+  AgentTeamWorkerSummary,
+  AgentTeamWorkerTurn,
+  AgentTeamWorkerTurnDelta,
+  AgentTeamWorkerTurnsResult,
   Approval,
   ApprovalDecision,
   AttachmentInfo,
@@ -40,6 +45,7 @@ import type {
   SubagentRun,
   SubagentSummary,
   Thread,
+  ThreadArtifact,
   ThreadSubscribeResult,
   ToolCallProgress,
   Turn,
@@ -371,14 +377,22 @@ export type HostState = {
   subagentItemsByRun: Record<string, SubagentItem[]>;
   /** Runs whose authoritative history read established completeness. */
   subagentHistoryCompleteByRun: Record<string, true>;
-  /** Agent Team child runs attached to a thread, newest last. */
-  agentTeamRunsByThread: Record<string, AgentTeamRunSummary[]>;
-  /** Ordered trace items of each Agent Team child run, keyed by run id. */
-  agentTeamItemsByRun: Record<string, AgentTeamRunItem[]>;
+  /** Agent Workers attached to a thread, keyed by thread id, newest last. */
+  agentTeamWorkers: Record<string, AgentTeamWorkerSummary[]>;
+  /** Ordered legacy trace items of each Agent Worker, keyed by worker id. */
+  workerItems: Record<string, AgentTeamWorkerItem[]>;
+  /** Structured turns of each Agent Worker, keyed by worker id. */
+  workerTurns: Record<string, AgentTeamWorkerTurn[]>;
+  /** Latest merged hot snapshot of each streaming Agent Worker, keyed by worker id. */
+  workerHotSnapshots: Record<string, AgentTeamWorkerHotSnapshot>;
   /** Latest global Agent Team policy reported by the host, when known. */
   agentTeamPolicy: AgentTeamPolicy | null;
   /** Effective Agent Team policy of a thread, when configured. */
   agentTeamPolicyByThread: Record<string, AgentTeamPolicy>;
+  /** Playbook runs attached to a thread, keyed by thread id. */
+  playbookRuns: Record<string, AgentTeamPlaybookRun[]>;
+  /** Persisted artifacts of a thread, keyed by thread id. */
+  threadArtifacts: Record<string, ThreadArtifact[]>;
   /** Timeline activities, appended in committed sequence order per thread. */
   activitiesByThread: Record<string, Activity[]>;
   checkpointByThread: Record<string, ThreadCheckpoint>;
@@ -550,10 +564,21 @@ export type BraidStoreApi = StoreApi<BraidState> & {
     result: SubagentHistoryResult,
     options?: { complete?: boolean },
   ): void;
-  /** Merges one paginated agent-team trace read into its run slice. */
-  applyAgentTeamHistory(
+  /** Merges one paginated Agent Worker trace-item read into its worker slice. */
+  applyAgentTeamWorkerHistory(
     hostId: HostId,
-    result: AgentTeamRunHistoryResult,
+    result: AgentTeamWorkerHistoryResult,
+  ): void;
+  /** Replaces one Agent Worker's structured turns and live hot snapshot. */
+  applyAgentTeamWorkerTurns(
+    hostId: HostId,
+    result: AgentTeamWorkerTurnsResult,
+  ): void;
+  /** Replaces one thread's persisted artifact list with a fetched snapshot. */
+  setThreadArtifacts(
+    hostId: HostId,
+    threadId: string,
+    artifacts: ThreadArtifact[],
   ): void;
   /** Caches one workspace's Quick Actions answer and pending approvals. */
   setQuickActions(
@@ -740,7 +765,7 @@ export function deriveAttentionEvent(
           approval_kind: approval.kind,
           tool_name: boundedAttentionText(approval.request?.tool_name),
           subagent_id: approval.subagent_id ?? null,
-          agent_team_run_id: approval.agent_team_run_id ?? null,
+          agent_team_worker_id: approval.agent_team_worker_id ?? null,
         },
       };
     }
@@ -866,11 +891,11 @@ export function deriveAttentionEvent(
     case "agent_team_guardrail_blocked":
       return {
         kind: "agent_team.guardrail_blocked",
-        hookEventId: `agent_team.guardrail_blocked:${event.run_id}:${event.reason}:${seq}`,
+        hookEventId: `agent_team.guardrail_blocked:${event.worker_id}:${event.reason}:${seq}`,
         threadId: null,
         turnId: null,
         data: {
-          run_id: event.run_id,
+          worker_id: event.worker_id,
           reason: boundedAttentionText(event.reason),
           detail: boundedAttentionText(event.detail, ATTENTION_DETAIL_LIMIT),
         },
@@ -1555,10 +1580,14 @@ function emptyHostState(): HostState {
     backgroundTasksByThread: {},
     subagentItemsByRun: {},
     subagentHistoryCompleteByRun: {},
-    agentTeamRunsByThread: {},
-    agentTeamItemsByRun: {},
+    agentTeamWorkers: {},
+    workerItems: {},
+    workerTurns: {},
+    workerHotSnapshots: {},
     agentTeamPolicy: null,
     agentTeamPolicyByThread: {},
+    playbookRuns: {},
+    threadArtifacts: {},
     checkpointByThread: {},
     hotByThread: {},
     lastSeqByThread: {},
@@ -1693,9 +1722,13 @@ function withoutThread(host: HostState, threadId: string): HostState {
     delete items[run.subagent_id];
     delete historyComplete[run.subagent_id];
   }
-  const agentTeamItems = { ...(host.agentTeamItemsByRun ?? {}) };
-  for (const run of host.agentTeamRunsByThread?.[threadId] ?? []) {
-    delete agentTeamItems[run.run_id];
+  const workerItems = { ...host.workerItems };
+  const workerTurns = { ...host.workerTurns };
+  const workerHotSnapshots = { ...host.workerHotSnapshots };
+  for (const worker of host.agentTeamWorkers?.[threadId] ?? []) {
+    delete workerItems[worker.worker_id];
+    delete workerTurns[worker.worker_id];
+    delete workerHotSnapshots[worker.worker_id];
   }
   return {
     ...host,
@@ -1714,9 +1747,13 @@ function withoutThread(host: HostState, threadId: string): HostState {
     backgroundTasksByThread: omit(host.backgroundTasksByThread),
     subagentItemsByRun: items,
     subagentHistoryCompleteByRun: historyComplete,
-    agentTeamRunsByThread: omit(host.agentTeamRunsByThread ?? {}),
-    agentTeamItemsByRun: agentTeamItems,
+    agentTeamWorkers: omit(host.agentTeamWorkers ?? {}),
+    workerItems,
+    workerTurns,
+    workerHotSnapshots,
     agentTeamPolicyByThread: omit(host.agentTeamPolicyByThread ?? {}),
+    playbookRuns: omit(host.playbookRuns ?? {}),
+    threadArtifacts: omit(host.threadArtifacts ?? {}),
     checkpointByThread: omit(host.checkpointByThread),
     checkpointsByThread: omit(host.checkpointsByThread),
     hotByThread: omit(host.hotByThread),
@@ -1755,8 +1792,10 @@ function withoutThreadCache(host: HostState, threadId: string): HostState {
     threadId in host.hotByThread ||
     threadId in host.attachmentsByThread ||
     threadId in host.pullRequestsByThread ||
-    threadId in (host.agentTeamRunsByThread ?? {}) ||
+    threadId in (host.agentTeamWorkers ?? {}) ||
     threadId in (host.agentTeamPolicyByThread ?? {}) ||
+    threadId in (host.playbookRuns ?? {}) ||
+    threadId in (host.threadArtifacts ?? {}) ||
     threadId in (host.hasOlderTurnsByThread ?? {});
   if (!hasKey) {
     return host;
@@ -1769,9 +1808,13 @@ function withoutThreadCache(host: HostState, threadId: string): HostState {
     delete items[run.subagent_id];
     delete historyComplete[run.subagent_id];
   }
-  const agentTeamItems = { ...(host.agentTeamItemsByRun ?? {}) };
-  for (const run of host.agentTeamRunsByThread?.[threadId] ?? []) {
-    delete agentTeamItems[run.run_id];
+  const workerItems = { ...host.workerItems };
+  const workerTurns = { ...host.workerTurns };
+  const workerHotSnapshots = { ...host.workerHotSnapshots };
+  for (const worker of host.agentTeamWorkers?.[threadId] ?? []) {
+    delete workerItems[worker.worker_id];
+    delete workerTurns[worker.worker_id];
+    delete workerHotSnapshots[worker.worker_id];
   }
   const optimisticCancels = host.optimisticCancels
     ? { ...host.optimisticCancels }
@@ -1791,9 +1834,13 @@ function withoutThreadCache(host: HostState, threadId: string): HostState {
     backgroundTasksByThread: omit(host.backgroundTasksByThread),
     subagentItemsByRun: items,
     subagentHistoryCompleteByRun: historyComplete,
-    agentTeamRunsByThread: omit(host.agentTeamRunsByThread ?? {}),
-    agentTeamItemsByRun: agentTeamItems,
+    agentTeamWorkers: omit(host.agentTeamWorkers ?? {}),
+    workerItems,
+    workerTurns,
+    workerHotSnapshots,
     agentTeamPolicyByThread: omit(host.agentTeamPolicyByThread ?? {}),
+    playbookRuns: omit(host.playbookRuns ?? {}),
+    threadArtifacts: omit(host.threadArtifacts ?? {}),
     checkpointByThread: omit(host.checkpointByThread),
     checkpointsByThread: omit(host.checkpointsByThread),
     hotByThread: omit(host.hotByThread),
@@ -2163,72 +2210,78 @@ function withSubagentSnapshot(
   };
 }
 
-/** Orders Agent Team runs by creation time while keeping stable ties. */
-function compareAgentTeamRuns(
-  left: AgentTeamRunSummary,
-  right: AgentTeamRunSummary,
+/** Orders Agent Workers by creation time while keeping stable ties. */
+function compareAgentTeamWorkers(
+  left: AgentTeamWorkerSummary,
+  right: AgentTeamWorkerSummary,
 ): number {
   return (
     left.created_at - right.created_at ||
-    left.run_id.localeCompare(right.run_id)
+    left.worker_id.localeCompare(right.worker_id)
   );
 }
 
-/** Upserts one Agent Team run projection into its parent thread slice. */
-function withAgentTeamRun(
+/** Upserts one Agent Worker projection into its parent thread slice. */
+function withAgentTeamWorker(
   host: HostState,
-  run: AgentTeamRunSummary,
+  worker: AgentTeamWorkerSummary,
 ): HostState {
-  const key = normalizeThreadKey(run.parent_thread_id);
-  const existing = host.agentTeamRunsByThread?.[key] ?? [];
-  const next = upsertById(existing, run, (item) => item.run_id).sort(
-    compareAgentTeamRuns,
+  const key = normalizeThreadKey(worker.parent_thread_id);
+  const existing = host.agentTeamWorkers?.[key] ?? [];
+  const next = upsertById(existing, worker, (item) => item.worker_id).sort(
+    compareAgentTeamWorkers,
   );
   return {
     ...host,
-    agentTeamRunsByThread: {
-      ...(host.agentTeamRunsByThread ?? {}),
+    agentTeamWorkers: {
+      ...(host.agentTeamWorkers ?? {}),
       [key]: next,
     },
   };
 }
 
-/** Authoritatively replaces the thread's Agent Team runs with a server snapshot. */
-function withAgentTeamSnapshot(
+/** Authoritatively replaces a thread's Agent Workers with a server snapshot. */
+function withAgentTeamWorkerSnapshot(
   host: HostState,
   threadId: string,
-  runs: AgentTeamRunSummary[],
+  workers: AgentTeamWorkerSummary[],
 ): HostState {
   const key = normalizeThreadKey(threadId);
-  const previous = host.agentTeamRunsByThread?.[key] ?? [];
-  let next: AgentTeamRunSummary[] = [];
-  for (const run of runs) {
-    next = upsertById(next, run, (item) => item.run_id);
+  const previous = host.agentTeamWorkers?.[key] ?? [];
+  let next: AgentTeamWorkerSummary[] = [];
+  for (const worker of workers) {
+    next = upsertById(next, worker, (item) => item.worker_id);
   }
-  next.sort(compareAgentTeamRuns);
-  const keep = new Set(next.map((run) => run.run_id));
-  const items = { ...(host.agentTeamItemsByRun ?? {}) };
-  for (const run of previous) {
-    if (!keep.has(run.run_id)) {
-      delete items[run.run_id];
+  next.sort(compareAgentTeamWorkers);
+  const keep = new Set(next.map((worker) => worker.worker_id));
+  const workerItems = { ...(host.workerItems ?? {}) };
+  const workerTurns = { ...(host.workerTurns ?? {}) };
+  const workerHotSnapshots = { ...(host.workerHotSnapshots ?? {}) };
+  for (const worker of previous) {
+    if (!keep.has(worker.worker_id)) {
+      delete workerItems[worker.worker_id];
+      delete workerTurns[worker.worker_id];
+      delete workerHotSnapshots[worker.worker_id];
     }
   }
   return {
     ...host,
-    agentTeamRunsByThread: {
-      ...(host.agentTeamRunsByThread ?? {}),
+    agentTeamWorkers: {
+      ...(host.agentTeamWorkers ?? {}),
       [key]: next,
     },
-    agentTeamItemsByRun: items,
+    workerItems,
+    workerTurns,
+    workerHotSnapshots,
   };
 }
 
-/** Merges agent-team trace items deduplicated by their per-run sequence. */
-function mergeAgentTeamItems(
-  existing: readonly AgentTeamRunItem[],
-  incoming: readonly AgentTeamRunItem[],
-): AgentTeamRunItem[] {
-  const bySequence = new Map<number, AgentTeamRunItem>();
+/** Merges Agent Worker trace items deduplicated by their per-worker sequence. */
+function mergeWorkerItems(
+  existing: readonly AgentTeamWorkerItem[],
+  incoming: readonly AgentTeamWorkerItem[],
+): AgentTeamWorkerItem[] {
+  const bySequence = new Map<number, AgentTeamWorkerItem>();
   for (const item of existing) {
     bySequence.set(item.sequence, item);
   }
@@ -2242,13 +2295,411 @@ function mergeAgentTeamItems(
   );
 }
 
-function withAgentTeamItem(host: HostState, item: AgentTeamRunItem): HostState {
-  const existing = host.agentTeamItemsByRun?.[item.run_id] ?? [];
+function withWorkerItem(host: HostState, item: AgentTeamWorkerItem): HostState {
+  const existing = host.workerItems?.[item.worker_id] ?? [];
   return {
     ...host,
-    agentTeamItemsByRun: {
-      ...(host.agentTeamItemsByRun ?? {}),
-      [item.run_id]: mergeAgentTeamItems(existing, [item]),
+    workerItems: {
+      ...(host.workerItems ?? {}),
+      [item.worker_id]: mergeWorkerItems(existing, [item]),
+    },
+  };
+}
+
+/** Orders structured Agent Worker turns by ordinal and stable ties. */
+function compareWorkerTurns(
+  left: AgentTeamWorkerTurn,
+  right: AgentTeamWorkerTurn,
+): number {
+  return (
+    left.ordinal - right.ordinal ||
+    left.created_at - right.created_at ||
+    left.turn_id.localeCompare(right.turn_id)
+  );
+}
+
+function sortWorkerTurns(
+  turns: readonly AgentTeamWorkerTurn[],
+): AgentTeamWorkerTurn[] {
+  return [...turns].sort(compareWorkerTurns);
+}
+
+function withoutWorkerHotSnapshot(
+  host: HostState,
+  workerId: string,
+  turnId?: string,
+): HostState {
+  const existing = host.workerHotSnapshots?.[workerId];
+  if (!existing) {
+    return host;
+  }
+  if (turnId !== undefined && existing.turn_id !== turnId) {
+    return host;
+  }
+  const workerHotSnapshots = { ...(host.workerHotSnapshots ?? {}) };
+  delete workerHotSnapshots[workerId];
+  return { ...host, workerHotSnapshots };
+}
+
+/** Upserts one structured Agent Worker turn, clearing its hot snapshot once terminal. */
+function withWorkerTurn(host: HostState, turn: AgentTeamWorkerTurn): HostState {
+  const workerId = turn.worker_id;
+  const existing = host.workerTurns?.[workerId] ?? [];
+  const turns = sortWorkerTurns(
+    upsertById(existing, turn, (item) => item.turn_id),
+  );
+  const updated: HostState = {
+    ...host,
+    workerTurns: {
+      ...(host.workerTurns ?? {}),
+      [workerId]: turns,
+    },
+  };
+  return TERMINAL_TURN_STATUSES.has(turn.status)
+    ? withoutWorkerHotSnapshot(updated, workerId, turn.turn_id)
+    : updated;
+}
+
+function emptyWorkerHotSnapshot(
+  workerId: string,
+  turnId: string,
+): AgentTeamWorkerHotSnapshot {
+  return {
+    worker_id: workerId,
+    turn_id: turnId,
+    delta_seq: 0,
+    base_seq: 0,
+    first_token_at: null,
+    text: "",
+    reasoning: "",
+    active_tools: [],
+    items: null,
+    approx_bytes: 0,
+    overflow_blob_sha256: null,
+    overflow_truncated: false,
+  };
+}
+
+/** Applies the shared 4 MiB cap and 64 KiB tail window to a worker hot snapshot. */
+function capWorkerHotSnapshot(
+  snapshot: AgentTeamWorkerHotSnapshot,
+): AgentTeamWorkerHotSnapshot {
+  const itemsBytes = snapshot.items
+    ? snapshot.items.reduce(
+        (total, item) => total + (item.text ? item.text.length : 0),
+        0,
+      )
+    : 0;
+  const total = snapshot.text.length + snapshot.reasoning.length + itemsBytes;
+  if (total <= MAX_HOT_SNAPSHOT_BYTES) {
+    return snapshot;
+  }
+  const text = tailWindow(snapshot.text, HOT_TAIL_WINDOW_BYTES);
+  const reasoning = tailWindow(snapshot.reasoning, HOT_TAIL_WINDOW_BYTES);
+  let items = snapshot.items ?? null;
+  if (items && itemsBytes > MAX_HOT_SNAPSHOT_BYTES) {
+    items = items.map((item) =>
+      item.text && item.text.length > HOT_TAIL_WINDOW_BYTES
+        ? { ...item, text: tailWindow(item.text, HOT_TAIL_WINDOW_BYTES) }
+        : item,
+    );
+  }
+  return {
+    ...snapshot,
+    text,
+    reasoning,
+    items,
+    approx_bytes: text.length + reasoning.length,
+    overflow_truncated: true,
+  };
+}
+
+function withWorkerHotSnapshot(
+  host: HostState,
+  snapshot: AgentTeamWorkerHotSnapshot,
+): HostState {
+  const existing = host.workerHotSnapshots?.[snapshot.worker_id];
+  if (
+    existing &&
+    existing.turn_id === snapshot.turn_id &&
+    existing.delta_seq > snapshot.delta_seq
+  ) {
+    return host;
+  }
+  return {
+    ...host,
+    workerHotSnapshots: {
+      ...(host.workerHotSnapshots ?? {}),
+      [snapshot.worker_id]: capWorkerHotSnapshot(snapshot),
+    },
+  };
+}
+
+function upsertWorkerHotItem(
+  items: TurnItem[] | null | undefined,
+  incoming: TurnItem,
+): TurnItem[] {
+  const next = items ? [...items] : [];
+  const index = next.findIndex((item) => item.item_id === incoming.item_id);
+  if (index >= 0) {
+    next[index] = incoming;
+  } else {
+    next.push(incoming);
+  }
+  return next.sort(
+    (left, right) =>
+      left.ordinal - right.ordinal || left.item_id.localeCompare(right.item_id),
+  );
+}
+
+/** Merges one live worker turn delta into the worker's in-memory hot snapshot. */
+function applyWorkerHotDelta(
+  host: HostState,
+  delta: AgentTeamWorkerTurnDelta,
+): HostState {
+  const existing = host.workerHotSnapshots?.[delta.worker_id];
+  const base =
+    existing && existing.turn_id === delta.turn_id
+      ? existing
+      : emptyWorkerHotSnapshot(delta.worker_id, delta.turn_id);
+  const terminalStatus =
+    delta.status !== null && TERMINAL_TURN_STATUSES.has(delta.status);
+  if (delta.delta_seq <= base.delta_seq) {
+    return terminalStatus
+      ? withoutWorkerHotSnapshot(host, delta.worker_id, delta.turn_id)
+      : host;
+  }
+  const now = Date.now();
+  let next: AgentTeamWorkerHotSnapshot = {
+    ...base,
+    delta_seq: delta.delta_seq,
+    first_token_at: base.first_token_at ?? now,
+  };
+  const joinFlat = (
+    current: string,
+    incoming: string,
+    startedNew: boolean,
+  ): string =>
+    startedNew &&
+    current.length > 0 &&
+    !current.endsWith("\n") &&
+    !incoming.startsWith("\n")
+      ? `${current}\n\n${incoming}`
+      : current + incoming;
+  if (delta.kind === "text" && delta.text_delta) {
+    const text = delta.text_delta;
+    const seedItems: TurnItem[] =
+      base.items && base.items.length > 0
+        ? base.items
+        : base.text.length > 0
+          ? [
+              {
+                item_id: `${delta.turn_id}:item:0`,
+                ordinal: 0,
+                kind: "assistant_text",
+                segment_id: delta.segment_id ?? null,
+                text: base.text,
+                tool_call_id: null,
+                approval_id: null,
+                subagent_id: null,
+                payload: null,
+                created_at: now,
+                finished_at: now,
+              },
+            ]
+          : [];
+    const { items, startedNew } = appendHotTextItem(
+      seedItems,
+      delta.turn_id,
+      "assistant_text",
+      text,
+      delta.segment_id,
+      now,
+    );
+    next = {
+      ...next,
+      text: joinFlat(base.text, text, startedNew),
+      items,
+      approx_bytes: base.approx_bytes + text.length,
+    };
+  } else if (delta.kind === "reasoning" && delta.reasoning_delta) {
+    const reasoning = delta.reasoning_delta;
+    const seedItems: TurnItem[] =
+      base.items && base.items.length > 0
+        ? base.items
+        : base.reasoning.length > 0
+          ? [
+              {
+                item_id: `${delta.turn_id}:item:0`,
+                ordinal: 0,
+                kind: "reasoning",
+                segment_id: delta.segment_id ?? null,
+                text: base.reasoning,
+                tool_call_id: null,
+                approval_id: null,
+                subagent_id: null,
+                payload: null,
+                created_at: now,
+                finished_at: now,
+              },
+            ]
+          : [];
+    const { items, startedNew } = appendHotTextItem(
+      seedItems,
+      delta.turn_id,
+      "reasoning",
+      reasoning,
+      delta.segment_id,
+      now,
+    );
+    next = {
+      ...next,
+      reasoning: joinFlat(base.reasoning, reasoning, startedNew),
+      items,
+      approx_bytes: base.approx_bytes + reasoning.length,
+    };
+  } else if (delta.kind === "item" && delta.item) {
+    next = {
+      ...next,
+      items: upsertWorkerHotItem(base.items, delta.item),
+    };
+  } else if (delta.kind === "tool" && delta.tool) {
+    next = {
+      ...next,
+      active_tools: upsertById(
+        base.active_tools,
+        delta.tool,
+        (item) => item.tool_call_id,
+      ),
+      items: upsertHotToolItem(base.items, delta.turn_id, delta.tool),
+    };
+  }
+  if (terminalStatus) {
+    return withoutWorkerHotSnapshot(host, delta.worker_id, delta.turn_id);
+  }
+  return {
+    ...host,
+    workerHotSnapshots: {
+      ...(host.workerHotSnapshots ?? {}),
+      [delta.worker_id]: capWorkerHotSnapshot(next),
+    },
+  };
+}
+
+/** Orders playbook runs by start time while keeping stable ties. */
+function comparePlaybookRuns(
+  left: AgentTeamPlaybookRun,
+  right: AgentTeamPlaybookRun,
+): number {
+  return (
+    left.started_at - right.started_at ||
+    left.playbook_run_id.localeCompare(right.playbook_run_id)
+  );
+}
+
+function withPlaybookRun(
+  host: HostState,
+  run: AgentTeamPlaybookRun,
+): HostState {
+  const key = normalizeThreadKey(run.thread_id);
+  const existing = host.playbookRuns?.[key] ?? [];
+  const next = upsertById(existing, run, (item) => item.playbook_run_id).sort(
+    comparePlaybookRuns,
+  );
+  return {
+    ...host,
+    playbookRuns: {
+      ...(host.playbookRuns ?? {}),
+      [key]: next,
+    },
+  };
+}
+
+function withPlaybookRunSnapshot(
+  host: HostState,
+  threadId: string,
+  runs: AgentTeamPlaybookRun[],
+): HostState {
+  const key = normalizeThreadKey(threadId);
+  let next: AgentTeamPlaybookRun[] = [];
+  for (const run of runs) {
+    next = upsertById(next, run, (item) => item.playbook_run_id);
+  }
+  next.sort(comparePlaybookRuns);
+  return {
+    ...host,
+    playbookRuns: {
+      ...(host.playbookRuns ?? {}),
+      [key]: next,
+    },
+  };
+}
+
+/** Orders persisted thread artifacts by creation time with stable ties. */
+function compareThreadArtifacts(
+  left: ThreadArtifact,
+  right: ThreadArtifact,
+): number {
+  return (
+    left.created_at - right.created_at ||
+    left.artifact_id.localeCompare(right.artifact_id)
+  );
+}
+
+function withThreadArtifact(
+  host: HostState,
+  artifact: ThreadArtifact,
+): HostState {
+  const key = normalizeThreadKey(artifact.thread_id);
+  const existing = host.threadArtifacts?.[key] ?? [];
+  const next = upsertById(existing, artifact, (item) => item.artifact_id).sort(
+    compareThreadArtifacts,
+  );
+  return {
+    ...host,
+    threadArtifacts: {
+      ...(host.threadArtifacts ?? {}),
+      [key]: next,
+    },
+  };
+}
+
+function withoutThreadArtifact(
+  host: HostState,
+  threadId: string,
+  artifactId: string,
+): HostState {
+  const key = normalizeThreadKey(threadId);
+  const existing = host.threadArtifacts?.[key] ?? [];
+  const next = existing.filter((item) => item.artifact_id !== artifactId);
+  if (next.length === existing.length) {
+    return host;
+  }
+  const threadArtifacts = { ...(host.threadArtifacts ?? {}) };
+  if (next.length === 0) {
+    delete threadArtifacts[key];
+  } else {
+    threadArtifacts[key] = next;
+  }
+  return { ...host, threadArtifacts };
+}
+
+function withThreadArtifactSnapshot(
+  host: HostState,
+  threadId: string,
+  artifacts: ThreadArtifact[],
+): HostState {
+  const key = normalizeThreadKey(threadId);
+  let next: ThreadArtifact[] = [];
+  for (const artifact of artifacts) {
+    next = upsertById(next, artifact, (item) => item.artifact_id);
+  }
+  next.sort(compareThreadArtifacts);
+  return {
+    ...host,
+    threadArtifacts: {
+      ...(host.threadArtifacts ?? {}),
+      [key]: next,
     },
   };
 }
@@ -3771,16 +4222,28 @@ function reduceEvent(
           timestamp_ms: event.timestamp_ms,
         }),
       };
-    case "agent_team_run_updated":
-      return withAgentTeamRun(applied, event.run);
-    case "agent_team_run_item_appended":
-      return withAgentTeamItem(applied, event.item);
+    case "agent_team_worker_updated":
+      return withAgentTeamWorker(applied, event.worker);
+    case "agent_team_worker_item_appended":
+      return withWorkerItem(applied, event.item);
     case "agent_team_guardrail_blocked":
       // The server appends the authoritative guardrail trace item through
-      // `agent_team_run_item_appended`; this event only announces the refusal.
+      // `agent_team_worker_item_appended`; this event only announces the refusal.
       return applied;
     case "agent_team_policy_updated":
       return withGlobalAgentTeamPolicy(applied, event.policy);
+    case "agent_team_worker_turn_updated":
+      return withWorkerTurn(applied, event.turn);
+    case "agent_team_worker_turn_delta":
+      return applyWorkerHotDelta(applied, event.delta);
+    case "agent_team_worker_hot_snapshot":
+      return withWorkerHotSnapshot(applied, event.snapshot);
+    case "agent_team_playbook_run_updated":
+      return withPlaybookRun(applied, event.run);
+    case "thread_artifact_updated":
+      return withThreadArtifact(applied, event.artifact);
+    case "thread_artifact_deleted":
+      return withoutThreadArtifact(applied, event.thread_id, event.artifact_id);
     default:
       return applied;
   }
@@ -3907,16 +4370,26 @@ function reduceSnapshot(
     snapshot.subagents ?? [],
     reset,
   );
-  const withAgentTeamRuns = withAgentTeamSnapshot(
+  const withAgentTeamWorkers = withAgentTeamWorkerSnapshot(
     withSubagents,
     threadId,
-    snapshot.agent_team_runs ?? [],
+    snapshot.agent_team_workers ?? [],
+  );
+  const withPlaybooks = withPlaybookRunSnapshot(
+    withAgentTeamWorkers,
+    threadId,
+    snapshot.agent_team_playbook_runs ?? [],
+  );
+  const withArtifacts = withThreadArtifactSnapshot(
+    withPlaybooks,
+    threadId,
+    snapshot.thread_artifacts ?? [],
   );
   const withAgentTeam =
     snapshot.agent_team_policy === undefined
-      ? withAgentTeamRuns
+      ? withArtifacts
       : withAgentTeamPolicy(
-          withAgentTeamRuns,
+          withArtifacts,
           threadId,
           snapshot.agent_team_policy,
         );
@@ -4615,17 +5088,42 @@ export function createBraidStore(): BraidStoreApi {
         };
       });
     },
-    applyAgentTeamHistory(hostId, result) {
+    applyAgentTeamWorkerHistory(hostId, result) {
       updateHost(hostId, (host) => ({
         ...host,
-        agentTeamItemsByRun: {
-          ...(host.agentTeamItemsByRun ?? {}),
-          [result.run_id]: mergeAgentTeamItems(
-            host.agentTeamItemsByRun?.[result.run_id] ?? [],
+        workerItems: {
+          ...(host.workerItems ?? {}),
+          [result.worker_id]: mergeWorkerItems(
+            host.workerItems?.[result.worker_id] ?? [],
             result.items,
           ),
         },
       }));
+    },
+    applyAgentTeamWorkerTurns(hostId, result) {
+      updateHost(hostId, (host) => {
+        const workerId = result.worker_id;
+        const workerHotSnapshots = { ...(host.workerHotSnapshots ?? {}) };
+        if (result.hot) {
+          workerHotSnapshots[workerId] = capWorkerHotSnapshot(result.hot);
+        } else {
+          delete workerHotSnapshots[workerId];
+        }
+        return {
+          ...host,
+          workerTurns: {
+            ...(host.workerTurns ?? {}),
+            [workerId]: sortWorkerTurns(result.turns),
+          },
+          workerHotSnapshots,
+        };
+      });
+    },
+    setThreadArtifacts(hostId, threadId, artifacts) {
+      const key = normalizeThreadKey(threadId);
+      updateHost(hostId, (host) =>
+        withThreadArtifactSnapshot(host, key, artifacts),
+      );
     },
     setQuickActions(hostId, workspaceId, value) {
       updateHost(hostId, (host) => ({

@@ -120,12 +120,12 @@ fn workspace_for(tag: &str) -> GitWorkspace {
     })
 }
 
-fn agent_team_request(repo: &Repo, run_id: &str, workspace_id: &str) -> WorktreeRequest {
+fn agent_team_request(repo: &Repo, worker_id: &str, workspace_id: &str) -> WorktreeRequest {
     WorktreeRequest {
         project_id: format!("project-{workspace_id}"),
         repository_root: repo.root.clone(),
         base_branch: Some("main".to_owned()),
-        thread_id: agent_team_worktree_id(run_id),
+        thread_id: agent_team_worktree_id(worker_id),
         workspace_id: workspace_id.to_owned(),
     }
 }
@@ -505,4 +505,220 @@ async fn conflicting_agent_team_merge_into_isolated_parent_worktree_aborts_clean
         std::fs::read_to_string(child.worktree_path.join("f.txt")).expect("child file"),
         "child side\n"
     );
+}
+
+#[test]
+fn worker_branch_naming_derives_from_worker_id() {
+    assert_eq!(
+        GitWorkspace::agent_team_worktree_branch_name("worker-42").expect("branch name"),
+        "braid/agent-team-worker-42"
+    );
+    let invalid = GitWorkspace::agent_team_worktree_branch_name("../escape")
+        .expect_err("unsafe worker id is rejected");
+    assert_eq!(invalid.code(), ErrorCode::ValidationFailed);
+}
+
+#[tokio::test]
+async fn review_mount_path_resolves_unmerged_worker_worktree_read_only() {
+    let (repo, ws) = init_base("review-mount");
+    let checkout = ws
+        .create_worktree(agent_team_request(
+            &repo,
+            "worker-review",
+            "ws-worker-review",
+        ))
+        .await
+        .expect("create worker worktree");
+    repo.write_at(&checkout.worktree_path, "review.txt", "pending review\n");
+    repo.commit_at(&checkout.worktree_path, "worker review work");
+    repo.write_at(&checkout.worktree_path, "uncommitted.txt", "dirty\n");
+    let main_before = repo.stdout(&["rev-parse", "main"]);
+    let status_before = repo.stdout_at(&checkout.worktree_path, &["status", "--porcelain"]);
+
+    let mounted = GitWorkspace::agent_team_review_mount_path(&repo.root, "worker-review")
+        .expect("review mount path");
+    assert_eq!(
+        mounted,
+        checkout
+            .worktree_path
+            .canonicalize()
+            .expect("canonical worktree path")
+    );
+    assert_eq!(
+        repo.stdout(&["rev-parse", "main"]),
+        main_before,
+        "resolving the review mount must not merge or move the main branch"
+    );
+    assert_eq!(
+        repo.stdout_at(&checkout.worktree_path, &["status", "--porcelain"]),
+        status_before,
+        "resolving the review mount must not touch the worker worktree"
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo.root.join("f.txt")).expect("main file"),
+        "base\n",
+        "unmerged worker work is not applied to main"
+    );
+    assert!(
+        !repo
+            .stdout(&["branch", "--merged", "main"])
+            .contains("braid/agent-team-worker-review"),
+        "worker branch stays unmerged"
+    );
+
+    let missing = GitWorkspace::agent_team_review_mount_path(&repo.root, "worker-missing")
+        .expect_err("missing worker worktree is rejected");
+    assert_eq!(missing.code(), ErrorCode::NotFound);
+}
+
+#[tokio::test]
+async fn worker_worktree_diff_stat_and_changed_files_cover_committed_working_and_untracked() {
+    let (repo, ws) = init_base("evidence");
+    let checkout = ws
+        .create_worktree(agent_team_request(
+            &repo,
+            "worker-evidence",
+            "ws-worker-evidence",
+        ))
+        .await
+        .expect("create worker worktree");
+    repo.write_at(&checkout.worktree_path, "committed.txt", "committed\n");
+    repo.write_at(&checkout.worktree_path, "f.txt", "base plus\n");
+    repo.commit_at(&checkout.worktree_path, "worker commit");
+    repo.write_at(&checkout.worktree_path, "f.txt", "working line\n");
+    repo.write_at(&checkout.worktree_path, "untracked.txt", "untracked\n");
+
+    let changed = GitWorkspace::agent_team_worktree_changed_files(
+        &repo.root,
+        &checkout.worktree_path,
+        Some("main"),
+    )
+    .await
+    .expect("changed files evidence");
+    let paths: Vec<&str> = changed.iter().map(|file| file.path.as_str()).collect();
+    assert_eq!(paths, vec!["committed.txt", "f.txt", "untracked.txt"]);
+    assert_eq!(changed[0].additions, Some(1));
+    assert_eq!(changed[0].deletions, Some(0));
+    assert_eq!(changed[1].additions, Some(1));
+    assert_eq!(changed[1].deletions, Some(1));
+    assert_eq!(changed[2].additions, Some(1));
+    assert_eq!(changed[2].deletions, Some(0));
+    for file in &changed {
+        assert!(file.diff.is_none());
+        assert!(file.is_new.is_none());
+        assert!(file.edit_count.is_none());
+    }
+
+    let stat = GitWorkspace::agent_team_worktree_diff_stat(
+        &repo.root,
+        &checkout.worktree_path,
+        Some("main"),
+    )
+    .await
+    .expect("diff stat");
+    let expected = concat!(
+        " committed.txt | 1 +\n",
+        " f.txt         | 2 +-\n",
+        " untracked.txt | 1 +\n",
+        " 3 files changed, 3 insertions(+), 1 deletion(-)"
+    );
+    assert_eq!(stat, expected);
+
+    let repeated_stat = GitWorkspace::agent_team_worktree_diff_stat(
+        &repo.root,
+        &checkout.worktree_path,
+        Some("main"),
+    )
+    .await
+    .expect("repeated diff stat");
+    assert_eq!(repeated_stat, stat, "diff stat is deterministic");
+    let repeated_changed = GitWorkspace::agent_team_worktree_changed_files(
+        &repo.root,
+        &checkout.worktree_path,
+        Some("main"),
+    )
+    .await
+    .expect("repeated changed files");
+    assert_eq!(repeated_changed, changed, "changed files are deterministic");
+
+    let base_sha = repo.stdout(&["rev-parse", "main"]);
+    let stat_by_commit = GitWorkspace::agent_team_worktree_diff_stat(
+        &repo.root,
+        &checkout.worktree_path,
+        Some(&base_sha),
+    )
+    .await
+    .expect("diff stat by base commit");
+    assert_eq!(
+        stat_by_commit, stat,
+        "base commit and base branch produce the same summary"
+    );
+}
+
+#[tokio::test]
+async fn worktree_diff_stat_matches_git_diff_stat_for_tracked_changes() {
+    let (repo, ws) = init_base("stat-match");
+    let checkout = ws
+        .create_worktree(agent_team_request(
+            &repo,
+            "worker-stat-match",
+            "ws-worker-stat-match",
+        ))
+        .await
+        .expect("create worker worktree");
+    repo.write_at(&checkout.worktree_path, "added.txt", "one\ntwo\n");
+    repo.commit_at(&checkout.worktree_path, "add file");
+    repo.write_at(&checkout.worktree_path, "f.txt", "working change\n");
+
+    let stat = GitWorkspace::agent_team_worktree_diff_stat(
+        &repo.root,
+        &checkout.worktree_path,
+        Some("main"),
+    )
+    .await
+    .expect("diff stat");
+    let git_stat = String::from_utf8(
+        repo.git_at(
+            &checkout.worktree_path,
+            &["diff", "--stat", "--no-color", "main"],
+        )
+        .stdout,
+    )
+    .expect("utf8 git stat");
+    assert_eq!(stat, git_stat.trim_end());
+}
+
+#[tokio::test]
+async fn clean_worktree_has_empty_diff_evidence_and_missing_base_is_not_found() {
+    let (repo, ws) = init_base("empty-evidence");
+    let checkout = ws
+        .create_worktree(agent_team_request(&repo, "worker-empty", "ws-worker-empty"))
+        .await
+        .expect("create worker worktree");
+
+    let changed = GitWorkspace::agent_team_worktree_changed_files(
+        &repo.root,
+        &checkout.worktree_path,
+        Some("main"),
+    )
+    .await
+    .expect("empty changed files");
+    assert!(changed.is_empty());
+    let stat = GitWorkspace::agent_team_worktree_diff_stat(
+        &repo.root,
+        &checkout.worktree_path,
+        Some("main"),
+    )
+    .await
+    .expect("empty diff stat");
+    assert_eq!(stat, "");
+
+    let missing = GitWorkspace::agent_team_worktree_diff_stat(
+        &repo.root,
+        &checkout.worktree_path,
+        Some("no-such-base"),
+    )
+    .await
+    .expect_err("missing base ref is rejected");
+    assert_eq!(missing.code(), ErrorCode::NotFound);
 }

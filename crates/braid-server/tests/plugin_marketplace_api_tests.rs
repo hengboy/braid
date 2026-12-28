@@ -28,8 +28,8 @@ use braid_protocol::domain::{InteractionMode, PermissionMode, ServerEvent};
 use braid_protocol::error::ErrorCode;
 use braid_protocol::host::ProviderCapabilities;
 use braid_protocol::rpc::{
-    AgentTeamRoleListParams, AgentTeamRunSpawnParams, AgentTeamRunSpawnResult,
-    AgentTeamRunSpawnTarget, Command, CommandEnvelope, CommandStatus, EventEnvelope,
+    AgentTeamAgentListParams, AgentTeamWorkerSpawnParams, AgentTeamWorkerSpawnResult,
+    AgentTeamWorkerSpawnTarget, Command, CommandEnvelope, CommandStatus, EventEnvelope,
     ThreadCreateParams,
 };
 use braid_server::assembly::{
@@ -433,8 +433,7 @@ fn declarative_plugin_manifest(id: &str, version: &str, capabilities: Value) -> 
             "commands": [
                 { "id": format!("{id}.run"), "title": "Run" }
             ],
-            "mcpServers": [],
-            "roles": []
+            "mcpServers": []
         }
     })
 }
@@ -510,7 +509,7 @@ async fn marketplace_api_lists_validates_installs_panels_updates_and_uninstalls(
             "capabilities": [],
             "contributes": {
                 "panels": [], "settings": [], "composerMentions": [],
-                "commands": [], "mcpServers": [], "roles": []
+                "commands": [], "mcpServers": []
             }
         })
         .to_string(),
@@ -635,7 +634,7 @@ async fn marketplace_api_lists_validates_installs_panels_updates_and_uninstalls(
             "POST",
             "/api/plugins/braid.agent-team/panels/agent-team-overview/action",
             Some(json!({
-                "action_id": "agent-team.refresh_roles",
+                "action_id": "agent-team.refresh_agents",
                 "thread_id": rig.thread_id
             })),
         )
@@ -816,7 +815,7 @@ async fn disabling_agent_team_hot_gates_rpc_http_and_mcp_then_restores() {
         tool_names(&rig, &controller_token)
             .await
             .iter()
-            .any(|name| name == "agent_team_list_roles"),
+            .any(|name| name == "agent_team_list_agents"),
         "active plugin must list agent_team tools"
     );
 
@@ -837,8 +836,8 @@ async fn disabling_agent_team_hot_gates_rpc_http_and_mcp_then_restores() {
     let rpc = rig
         .runtime
         .submit(envelope(
-            "agent-team-role-list-disabled",
-            Command::AgentTeamRoleList(AgentTeamRoleListParams::default()),
+            "agent-team-agent-list-disabled",
+            Command::AgentTeamAgentList(AgentTeamAgentListParams::default()),
         ))
         .await
         .expect("rpc answered");
@@ -851,7 +850,7 @@ async fn disabling_agent_team_hot_gates_rpc_http_and_mcp_then_restores() {
         "{rpc:?}"
     );
 
-    let (status, roles_body) = rig.http("GET", "/api/agent_team/roles", None).await;
+    let (status, roles_body) = rig.http("GET", "/api/agent_team/agents", None).await;
     assert!(!status.is_success(), "{roles_body}");
     assert!(
         roles_body["message"]
@@ -866,7 +865,7 @@ async fn disabling_agent_team_hot_gates_rpc_http_and_mcp_then_restores() {
         !names.iter().any(|name| name.starts_with("agent_team_")),
         "disabled plugin must hide every agent_team tool: {names:?}"
     );
-    let denied = call_tool(&rig, &controller_token, "agent_team_list_roles", json!({})).await;
+    let denied = call_tool(&rig, &controller_token, "agent_team_list_agents", json!({})).await;
     assert_eq!(denied["isError"], json!(true), "{denied}");
     assert!(result_text(&denied).contains("plugin_disabled"), "{denied}");
 
@@ -887,68 +886,64 @@ async fn disabling_agent_team_hot_gates_rpc_http_and_mcp_then_restores() {
     let rpc = rig
         .runtime
         .submit(envelope(
-            "agent-team-role-list-enabled",
-            Command::AgentTeamRoleList(AgentTeamRoleListParams::default()),
+            "agent-team-agent-list-enabled",
+            Command::AgentTeamAgentList(AgentTeamAgentListParams::default()),
         ))
         .await
         .expect("rpc answered");
     assert_eq!(rpc.status, CommandStatus::Accepted, "{rpc:?}");
 
-    let (status, roles_body) = rig.http("GET", "/api/agent_team/roles", None).await;
+    let (status, roles_body) = rig.http("GET", "/api/agent_team/agents", None).await;
     assert_eq!(status, StatusCode::OK, "{roles_body}");
     assert!(
-        roles_body["roles"]
+        roles_body["agents"]
             .as_array()
             .is_some_and(|roles| !roles.is_empty())
     );
 
     let names = tool_names(&rig, &controller_token).await;
     assert!(
-        names.iter().any(|name| name == "agent_team_list_roles"),
+        names.iter().any(|name| name == "agent_team_list_agents"),
         "re-enabled plugin must restore agent_team tool listing: {names:?}"
     );
-    let listed = call_tool(&rig, &controller_token, "agent_team_list_roles", json!({})).await;
+    let listed = call_tool(&rig, &controller_token, "agent_team_list_agents", json!({})).await;
     assert_eq!(listed["isError"], json!(false), "{listed}");
 
     rig.runtime.shutdown().await;
 }
 
-fn orchestrator_target() -> AgentTeamRunSpawnTarget {
-    AgentTeamRunSpawnTarget {
-        role_id: Some("orchestrator".to_owned()),
+fn orchestrator_target() -> AgentTeamWorkerSpawnTarget {
+    AgentTeamWorkerSpawnTarget {
+        agent_id: Some("orchestrator".to_owned()),
         provider: Some("alpha".to_owned()),
         model: Some("model-a".to_owned()),
         reasoning_effort: None,
         permission_policy: Some(AgentTeamPermissionPolicy::ReadOnly),
+        isolation_mode: None,
         title: Some("Root orchestrator".to_owned()),
         auto_feedback: None,
         task_packet: AgentTeamTaskPacket {
             goal: "coordinate child work".to_owned(),
             read_scope: vec!["crates/braid-server".to_owned()],
-            write_scope: Vec::new(),
-            anchor_refs: Vec::new(),
-            verify_commands: Vec::new(),
             expected_verdict: Some("done".to_owned()),
+            ..Default::default()
         },
     }
 }
 
-fn scout_target(goal: &str) -> AgentTeamRunSpawnTarget {
-    AgentTeamRunSpawnTarget {
-        role_id: Some("scout".to_owned()),
+fn scout_target(goal: &str) -> AgentTeamWorkerSpawnTarget {
+    AgentTeamWorkerSpawnTarget {
+        agent_id: Some("scout".to_owned()),
         provider: Some("alpha".to_owned()),
         model: Some("model-a".to_owned()),
         reasoning_effort: None,
         permission_policy: Some(AgentTeamPermissionPolicy::ReadOnly),
+        isolation_mode: None,
         title: None,
         auto_feedback: None,
         task_packet: AgentTeamTaskPacket {
             goal: goal.to_owned(),
-            read_scope: Vec::new(),
-            write_scope: Vec::new(),
-            anchor_refs: Vec::new(),
-            verify_commands: Vec::new(),
-            expected_verdict: None,
+            ..Default::default()
         },
     }
 }
@@ -956,13 +951,13 @@ fn scout_target(goal: &str) -> AgentTeamRunSpawnTarget {
 async fn spawn_run(
     rig: &Rig,
     command_id: &str,
-    target: AgentTeamRunSpawnTarget,
-) -> braid_protocol::agent_team::AgentTeamRunSummary {
+    target: AgentTeamWorkerSpawnTarget,
+) -> braid_protocol::agent_team::AgentTeamWorkerSummary {
     let response = rig
         .runtime
         .submit(envelope(
             command_id,
-            Command::AgentTeamRunSpawn(AgentTeamRunSpawnParams {
+            Command::AgentTeamWorkerSpawn(AgentTeamWorkerSpawnParams {
                 thread_id: rig.thread_id.clone(),
                 parent_turn_id: None,
                 trigger_source: braid_protocol::agent_team::AgentTeamTriggerSource::LeadMcp,
@@ -973,28 +968,28 @@ async fn spawn_run(
         .await
         .expect("spawn answered");
     assert_eq!(response.status, CommandStatus::Accepted, "{response:?}");
-    let mut result: AgentTeamRunSpawnResult =
+    let mut result: AgentTeamWorkerSpawnResult =
         serde_json::from_value(response.data).expect("spawn result");
-    result.runs.remove(0)
+    result.workers.remove(0)
 }
 
-async fn wait_run_running(rig: &Rig, run_id: &str) {
+async fn wait_run_running(rig: &Rig, worker_id: &str) {
     let running = wait_until(|| {
         let storage = rig.storage.clone();
-        let run_id = run_id.to_owned();
+        let worker_id = worker_id.to_owned();
         async move {
             storage
-                .get_agent_team_run(&run_id)
+                .get_agent_team_worker(&worker_id)
                 .await
                 .ok()
                 .flatten()
-                .is_some_and(|run| {
-                    run.status == braid_protocol::agent_team::AgentTeamRunStatus::Running
+                .is_some_and(|worker| {
+                    worker.status == braid_protocol::agent_team::AgentTeamWorkerStatus::Running
                 })
         }
     })
     .await;
-    assert!(running, "agent_team run {run_id} must become running");
+    assert!(running, "agent_team worker {worker_id} must become running");
 }
 
 #[tokio::test]
@@ -1009,21 +1004,21 @@ async fn orchestrator_mcp_token_scopes_agent_team_tools_to_its_child_subtree() {
     rig.provider.queue_turn(held());
     let root = spawn_run(&rig, "spawn-root-orchestrator", orchestrator_target()).await;
     assert_eq!(root.depth, 0);
-    assert!(root.parent_run_id.is_none());
-    wait_run_running(&rig, &root.run_id).await;
+    assert!(root.parent_worker_id.is_none());
+    wait_run_running(&rig, &root.worker_id).await;
 
     let orchestrator_token = rig
         .issue_mcp_token(BrowserMcpBinding {
             provider: "alpha".to_owned(),
             actor: "agent".to_owned(),
             thread_id: Some(rig.thread_id.clone()),
-            turn_id: Some(format!("turn-{}", root.run_id)),
+            turn_id: Some(format!("turn-{}", root.worker_id)),
             project_id: Some(rig.project_id.clone()),
             subagent_id: None,
             restricted_browser_only: false,
             session_ids: Vec::new(),
             agent_team_leaf: false,
-            agent_team_run_id: Some(root.run_id.clone()),
+            agent_team_run_id: Some(root.worker_id.clone()),
             agent_team_depth: 0,
             agent_team_can_delegate: true,
             agent_team_max_child_depth: 1,
@@ -1032,7 +1027,7 @@ async fn orchestrator_mcp_token_scopes_agent_team_tools_to_its_child_subtree() {
 
     let names = tool_names(&rig, &orchestrator_token).await;
     for expected in [
-        "agent_team_list_roles",
+        "agent_team_list_agents",
         "agent_team_spawn",
         "agent_team_wait",
         "agent_team_status",
@@ -1057,7 +1052,7 @@ async fn orchestrator_mcp_token_scopes_agent_team_tools_to_its_child_subtree() {
         &rig,
         &orchestrator_token,
         "agent_team_merge_worktree",
-        json!({ "run_id": root.run_id }),
+        json!({ "worker_id": root.worker_id }),
     )
     .await;
     assert_eq!(merge["isError"], json!(true), "{merge}");
@@ -1080,7 +1075,7 @@ async fn orchestrator_mcp_token_scopes_agent_team_tools_to_its_child_subtree() {
         "agent_team_spawn",
         json!({
             "targets": [{
-                "role_id": "scout",
+                "agent_id": "scout",
                 "provider": "alpha",
                 "model": "model-a",
                 "permission_policy": "read_only",
@@ -1090,27 +1085,27 @@ async fn orchestrator_mcp_token_scopes_agent_team_tools_to_its_child_subtree() {
     )
     .await;
     assert_eq!(spawned["isError"], json!(false), "{spawned}");
-    let child = &spawned["structuredContent"]["runs"][0];
+    let child = &spawned["structuredContent"]["workers"][0];
     assert_eq!(
-        child["parent_run_id"],
-        json!(root.run_id),
+        child["parent_worker_id"],
+        json!(root.worker_id),
         "child must point at the orchestrator run: {spawned}"
     );
     assert_eq!(child["depth"], json!(1), "{spawned}");
-    let child_id = child["run_id"].as_str().expect("child id").to_owned();
+    let child_id = child["worker_id"].as_str().expect("child id").to_owned();
     wait_run_running(&rig, &child_id).await;
 
     // An outside lead root run is invisible to the orchestrator subtree.
     rig.provider.queue_turn(held());
     let outside = spawn_run(&rig, "spawn-outside-root", scout_target("outside")).await;
-    assert!(outside.parent_run_id.is_none());
-    wait_run_running(&rig, &outside.run_id).await;
+    assert!(outside.parent_worker_id.is_none());
+    wait_run_running(&rig, &outside.worker_id).await;
 
     let outside_status = call_tool(
         &rig,
         &orchestrator_token,
         "agent_team_status",
-        json!({ "run_ids": [outside.run_id.clone()] }),
+        json!({ "worker_ids": [outside.worker_id.clone()] }),
     )
     .await;
     assert_eq!(outside_status["isError"], json!(true), "{outside_status}");
@@ -1121,7 +1116,7 @@ async fn orchestrator_mcp_token_scopes_agent_team_tools_to_its_child_subtree() {
 
     let scoped_status = call_tool(&rig, &orchestrator_token, "agent_team_status", json!({})).await;
     assert_eq!(scoped_status["isError"], json!(false), "{scoped_status}");
-    let runs = scoped_status["structuredContent"]["runs"]
+    let runs = scoped_status["structuredContent"]["workers"]
         .as_array()
         .expect("runs");
     assert_eq!(
@@ -1129,13 +1124,13 @@ async fn orchestrator_mcp_token_scopes_agent_team_tools_to_its_child_subtree() {
         1,
         "only direct children belong to the subtree: {scoped_status}"
     );
-    assert_eq!(runs[0]["run_id"], json!(child_id));
+    assert_eq!(runs[0]["worker_id"], json!(child_id));
 
     let steered = call_tool(
         &rig,
         &orchestrator_token,
         "agent_team_steer",
-        json!({ "run_id": child_id, "text": "scoped steer" }),
+        json!({ "worker_id": child_id, "text": "scoped steer" }),
     )
     .await;
     assert_eq!(steered["isError"], json!(false), "{steered}");
@@ -1144,7 +1139,7 @@ async fn orchestrator_mcp_token_scopes_agent_team_tools_to_its_child_subtree() {
         &rig,
         &orchestrator_token,
         "agent_team_cancel",
-        json!({ "run_id": child_id }),
+        json!({ "worker_id": child_id }),
     )
     .await;
     assert_eq!(cancelled["isError"], json!(false), "{cancelled}");
@@ -1153,12 +1148,12 @@ async fn orchestrator_mcp_token_scopes_agent_team_tools_to_its_child_subtree() {
         &rig,
         &orchestrator_token,
         "agent_team_wait",
-        json!({ "run_ids": [child_id], "timeout_ms": 10_000 }),
+        json!({ "worker_ids": [child_id], "timeout_ms": 10_000 }),
     )
     .await;
     assert_eq!(waited["isError"], json!(false), "{waited}");
     assert_eq!(
-        waited["structuredContent"]["runs"][0]["status"],
+        waited["structuredContent"]["workers"][0]["status"],
         json!("cancelled"),
         "{waited}"
     );
@@ -1167,7 +1162,7 @@ async fn orchestrator_mcp_token_scopes_agent_team_tools_to_its_child_subtree() {
         &rig,
         &orchestrator_token,
         "agent_team_cancel",
-        json!({ "run_id": outside.run_id }),
+        json!({ "worker_id": outside.worker_id }),
     )
     .await;
     assert_eq!(outside_cancel["isError"], json!(true), "{outside_cancel}");
@@ -1179,7 +1174,7 @@ async fn orchestrator_mcp_token_scopes_agent_team_tools_to_its_child_subtree() {
         &rig,
         &orchestrator_token,
         "agent_team_wait",
-        json!({ "run_ids": [outside.run_id], "timeout_ms": 500 }),
+        json!({ "worker_ids": [outside.worker_id], "timeout_ms": 500 }),
     )
     .await;
     assert_eq!(outside_wait["isError"], json!(true), "{outside_wait}");
@@ -1218,7 +1213,7 @@ async fn orchestrator_mcp_token_scopes_agent_team_tools_to_its_child_subtree() {
             .any(|name| name.starts_with("agent_team_")),
         "leaf token must not list agent_team tools: {leaf_names:?}"
     );
-    let leaf_denied = call_tool(&rig, &leaf_token, "agent_team_list_roles", json!({})).await;
+    let leaf_denied = call_tool(&rig, &leaf_token, "agent_team_list_agents", json!({})).await;
     assert_eq!(leaf_denied["isError"], json!(true), "{leaf_denied}");
     assert!(
         result_text(&leaf_denied).contains("policy_denied"),
@@ -1265,8 +1260,7 @@ async fn plugin_command_route_serves_declarative_and_sidecar_commands() {
                     "scope": "project"
                 }
             }],
-            "mcpServers": [],
-            "roles": []
+            "mcpServers": []
         }
     });
     write_plugin_package(&source, &manifest);
@@ -1364,7 +1358,7 @@ async fn plugin_command_route_serves_declarative_and_sidecar_commands() {
     let (status, agent_team) = rig
         .http(
             "POST",
-            &format!("/api/plugins/{AGENT_TEAM_KEY}/commands/agent-team.open_roles"),
+            &format!("/api/plugins/{AGENT_TEAM_KEY}/commands/agent-team.open_settings"),
             Some(json!({})),
         )
         .await;

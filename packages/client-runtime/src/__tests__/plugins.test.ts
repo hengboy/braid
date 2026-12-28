@@ -40,7 +40,7 @@ function pluginSummary(overrides: Partial<PluginSummary> = {}): PluginSummary {
       composer_mentions: [],
       commands: [],
       mcp_servers: [],
-      roles: [],
+      agents: [],
       skills: [],
     },
     release_notes: [],

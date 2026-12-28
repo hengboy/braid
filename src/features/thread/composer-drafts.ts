@@ -223,6 +223,12 @@ function parseExtensions(value: unknown): AgentExtensionEntry[] | undefined {
   return extensions;
 }
 
+const MENTION_KINDS: ReadonlySet<ComposerMention["kind"]> = new Set([
+  "agent",
+  "playbook",
+  "worker",
+]);
+
 function parseMentions(value: unknown): ComposerMention[] | undefined {
   if (!Array.isArray(value)) {
     return undefined;
@@ -234,40 +240,31 @@ function parseMentions(value: unknown): ComposerMention[] | undefined {
     if (!raw) {
       continue;
     }
-    if (raw.kind !== "role" && raw.kind !== "agent") {
+    // Legacy role-kind draft mentions are discarded without breaking the draft.
+    if (
+      raw.kind === "role" ||
+      !MENTION_KINDS.has(raw.kind as ComposerMention["kind"])
+    ) {
       continue;
     }
+    const kind = raw.kind as ComposerMention["kind"];
     const name = nonEmptyString(raw.name, MAX_SHORT_STRING);
-    if (!name) {
+    const token = nonEmptyString(raw.token, MAX_MODEL_STRING);
+    if (!name || !token) {
       continue;
     }
-    const provider = nonEmptyString(raw.provider, MAX_SHORT_STRING);
-    if (raw.kind === "agent") {
-      const token = nonEmptyString(raw.token, MAX_MODEL_STRING);
-      if (!token) {
-        continue;
-      }
-      const key = `agent:${token}`;
-      if (seen.has(key) || mentions.length >= MAX_EXTENSIONS) {
-        continue;
-      }
-      seen.add(key);
-      mentions.push({
-        kind: "agent",
-        name,
-        token,
-        ...(provider ? { provider } : {}),
-      });
-      continue;
-    }
-    const key = `role:${name}`;
+    const key = `${kind}:${token}`;
     if (seen.has(key) || mentions.length >= MAX_EXTENSIONS) {
       continue;
     }
     seen.add(key);
+    const provider = nonEmptyString(raw.provider, MAX_SHORT_STRING);
+    const label = nonEmptyString(raw.label, MAX_MODEL_STRING);
     mentions.push({
-      kind: "role",
+      kind,
       name,
+      token,
+      ...(label ? { label } : {}),
       ...(provider ? { provider } : {}),
     });
   }

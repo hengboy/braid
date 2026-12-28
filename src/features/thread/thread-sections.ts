@@ -1,7 +1,7 @@
 import { isOptimisticTurn, NO_PROJECT_ID } from "@braid/client-runtime";
 import type {
   Activity,
-  AgentTeamRunSummary,
+  AgentTeamWorkerSummary,
   Project,
   Thread,
   Turn,
@@ -65,8 +65,8 @@ export type SidebarHostGroup = {
   workspacesById?: Readonly<Record<string, Workspace>>;
   activitiesByThread?: Readonly<Record<string, readonly Activity[]>>;
   turnsByThread?: Readonly<Record<string, readonly Turn[]>>;
-  agentTeamRunsByThread?: Readonly<
-    Record<string, readonly AgentTeamRunSummary[]>
+  agentTeamWorkersByThread?: Readonly<
+    Record<string, readonly AgentTeamWorkerSummary[]>
   >;
   doneThreadTimes?: Readonly<Record<string, number>>;
   backgroundRunningThreadIds?: ReadonlySet<string>;

@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use braid_protocol::agent_team::{AgentTeamRunStatus, AgentTeamRunSummary};
+use braid_protocol::agent_team::{AgentTeamWorkerStatus, AgentTeamWorkerSummary};
 use braid_protocol::domain::{
     ActionApprovalOutcome, ActionApprovalRespondResult, ActionApprovalStatus, Activity,
     ActivityKind, Approval, ApprovalDecision, ApprovalKind, ApprovalOutcome, ApprovalRequest,
@@ -33,7 +33,7 @@ use braid_protocol::domain::{
 use braid_protocol::error::ErrorCode;
 use braid_protocol::http::{ErrorBody, PullRequestRecord, TextGenerationSource};
 use braid_protocol::rpc::{
-    AgentTeamRunSpawnParams, Command, CommandEnvelope, CommandResponse, CommandStatus,
+    AgentTeamWorkerSpawnParams, Command, CommandEnvelope, CommandResponse, CommandStatus,
     EventEnvelope, MessageSubmitParams, SubagentHistoryResult, ThreadCreateParams,
     ThreadSubscribeResult,
 };
@@ -88,6 +88,8 @@ use effects::*;
 use support::*;
 
 mod agent_team;
+mod agent_team_playbooks;
+mod agent_team_worker_turns;
 mod approvals;
 mod fork;
 mod messages;
@@ -276,6 +278,7 @@ impl Runtime {
             pending_provider_wakes: std::sync::Mutex::new(HashMap::new()),
             tool_progress_updates: std::sync::Mutex::new(HashMap::new()),
             active_turns: std::sync::Mutex::new(HashMap::new()),
+            worker_turn_states: std::sync::Mutex::new(HashMap::new()),
             operation_reservations: std::sync::Mutex::new(HashMap::new()),
         };
         tokio::spawn(async move { actor.run(rx).await });
@@ -553,13 +556,13 @@ async fn run_metrics_loop(mut stop: tokio::sync::watch::Receiver<bool>) {
 }
 
 /// Whether an Agent Team child run already reached a terminal lifecycle state.
-pub(crate) fn agent_team_run_is_terminal(status: AgentTeamRunStatus) -> bool {
+pub(crate) fn agent_team_worker_is_terminal(status: AgentTeamWorkerStatus) -> bool {
     matches!(
         status,
-        AgentTeamRunStatus::Completed
-            | AgentTeamRunStatus::Failed
-            | AgentTeamRunStatus::Cancelled
-            | AgentTeamRunStatus::Interrupted
+        AgentTeamWorkerStatus::Completed
+            | AgentTeamWorkerStatus::Failed
+            | AgentTeamWorkerStatus::Cancelled
+            | AgentTeamWorkerStatus::Interrupted
     )
 }
 
@@ -631,101 +634,128 @@ impl RuntimeHandle {
             .map_err(|_| CoreError::InvalidState("runtime stopped before replying".to_owned()))?
     }
 
-    /// Spawn Agent Team child runs on behalf of a delegating child run, or the lead when `None`.
-    pub async fn spawn_agent_team_runs_for_caller(
+    /// Spawn Agent Team workers on behalf of a delegating worker, or the lead when `None`.
+    pub async fn spawn_agent_team_workers_for_caller(
         &self,
-        params: AgentTeamRunSpawnParams,
-        caller_run_id: Option<String>,
+        params: AgentTeamWorkerSpawnParams,
+        caller_worker_id: Option<String>,
     ) -> Result<CommandResponse, CoreError> {
         self.submit_with_caller(
             CommandEnvelope {
                 command_id: uuid::Uuid::now_v7().to_string(),
-                command: Command::AgentTeamRunSpawn(params),
+                command: Command::AgentTeamWorkerSpawn(params),
             },
-            caller_run_id,
+            caller_worker_id,
         )
         .await
     }
 
-    /// List Agent Team child runs, restricted to the direct children of `caller_run_id` when set.
-    pub async fn list_agent_team_runs_scoped(
+    /// List Agent Team workers, restricted to the direct children of `caller_worker_id` when set.
+    pub async fn list_agent_team_workers_scoped(
         &self,
         thread_id: &str,
-        caller_run_id: Option<&str>,
-    ) -> Result<Vec<AgentTeamRunSummary>, CoreError> {
-        match caller_run_id {
-            Some(parent_run_id) => {
+        caller_worker_id: Option<&str>,
+    ) -> Result<Vec<AgentTeamWorkerSummary>, CoreError> {
+        match caller_worker_id {
+            Some(parent_worker_id) => {
                 self.storage
-                    .list_agent_team_child_runs(thread_id, parent_run_id)
+                    .list_agent_team_child_workers(thread_id, parent_worker_id)
                     .await
             }
-            None => self.storage.list_agent_team_runs(thread_id).await,
+            None => self.storage.list_agent_team_workers(thread_id).await,
         }
     }
 
-    /// Read one Agent Team child run, returning `None` outside the caller's scoped subtree.
-    pub async fn get_agent_team_run_scoped(
+    /// Read one Agent Team worker, returning `None` outside the caller's scoped subtree.
+    pub async fn get_agent_team_worker_scoped(
         &self,
         thread_id: &str,
-        run_id: &str,
-        caller_run_id: Option<&str>,
-    ) -> Result<Option<AgentTeamRunSummary>, CoreError> {
-        let Some(run) = self.storage.get_agent_team_run(run_id).await? else {
+        worker_id: &str,
+        caller_worker_id: Option<&str>,
+    ) -> Result<Option<AgentTeamWorkerSummary>, CoreError> {
+        let Some(worker) = self.storage.get_agent_team_worker(worker_id).await? else {
             return Ok(None);
         };
-        if run.parent_thread_id != thread_id {
+        if worker.parent_thread_id != thread_id {
             return Ok(None);
         }
-        if let Some(parent_run_id) = caller_run_id
-            && run.parent_run_id.as_deref() != Some(parent_run_id)
+        if let Some(parent_worker_id) = caller_worker_id
+            && worker.parent_worker_id.as_deref() != Some(parent_worker_id)
         {
             return Ok(None);
         }
-        Ok(Some(run))
+        Ok(Some(worker))
     }
 
-    /// Wait until every named Agent Team child run reached a terminal state.
-    pub async fn wait_agent_team_runs(
+    /// Wait until every named Agent Team worker reached a terminal state.
+    pub async fn wait_agent_team_workers(
         &self,
         thread_id: &str,
-        run_ids: &[String],
+        worker_ids: &[String],
         timeout: Duration,
-    ) -> Result<Vec<AgentTeamRunSummary>, CoreError> {
-        self.wait_agent_team_runs_scoped(thread_id, run_ids, None, timeout)
+    ) -> Result<Vec<AgentTeamWorkerSummary>, CoreError> {
+        self.wait_agent_team_workers_scoped(thread_id, worker_ids, None, timeout)
             .await
     }
 
-    /// Wait for child runs restricted to the caller's direct subtree when `caller_run_id` is set.
-    pub async fn wait_agent_team_runs_scoped(
+    /// Wait for workers restricted to the caller's direct subtree when `caller_worker_id` is set.
+    ///
+    /// Terminal results consumed by the wait are marked `consumed_by_wait` and
+    /// `summarized_to_lead` so a repeated terminal projection cannot emit a duplicate wake.
+    pub async fn wait_agent_team_workers_scoped(
         &self,
         thread_id: &str,
-        run_ids: &[String],
-        caller_run_id: Option<&str>,
+        worker_ids: &[String],
+        caller_worker_id: Option<&str>,
         timeout: Duration,
-    ) -> Result<Vec<AgentTeamRunSummary>, CoreError> {
-        if run_ids.is_empty() {
+    ) -> Result<Vec<AgentTeamWorkerSummary>, CoreError> {
+        if worker_ids.is_empty() {
             return Ok(Vec::new());
         }
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
-            let mut runs = Vec::with_capacity(run_ids.len());
+            let mut workers = Vec::with_capacity(worker_ids.len());
             let mut all_terminal = true;
-            for run_id in run_ids {
-                let run = self
-                    .get_agent_team_run_scoped(thread_id, run_id, caller_run_id)
+            for worker_id in worker_ids {
+                let mut worker = self
+                    .get_agent_team_worker_scoped(thread_id, worker_id, caller_worker_id)
                     .await?
                     .ok_or(CoreError::NotFound)?;
-                if !agent_team_run_is_terminal(run.status) {
+                let terminal = agent_team_worker_is_terminal(worker.status);
+                if !terminal {
                     all_terminal = false;
                 }
-                runs.push(run);
+                let need_consumed = terminal && !worker.consumed_by_wait;
+                let need_summarized = terminal && !worker.summarized_to_lead;
+                if need_consumed || need_summarized {
+                    if let Some(updated) = self
+                        .storage
+                        .update_agent_team_worker(
+                            worker_id,
+                            &crate::storage::AgentTeamWorkerPatch {
+                                consumed_by_wait: Some(true),
+                                summarized_to_lead: need_summarized.then_some(true),
+                                ..crate::storage::AgentTeamWorkerPatch::default()
+                            },
+                        )
+                        .await?
+                    {
+                        worker = updated;
+                    } else {
+                        worker.consumed_by_wait = true;
+                        if need_summarized {
+                            worker.summarized_to_lead = true;
+                        }
+                    }
+                }
+                workers.push(worker);
             }
             if all_terminal {
-                return Ok(runs);
+                return Ok(workers);
             }
             if tokio::time::Instant::now() >= deadline {
                 return Err(CoreError::InvalidState(
-                    "timed out waiting for Agent Team child runs".to_owned(),
+                    "timed out waiting for Agent Team workers".to_owned(),
                 ));
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1161,15 +1191,15 @@ enum RuntimeRequest {
         turn_id: String,
         event: NormalizedAgentEvent,
     },
-    /// A normalised provider event for one Agent Team child run.
+    /// A normalised provider event for one Agent Team worker.
     AgentTeamAgent {
-        run_id: String,
+        worker_id: String,
         event: NormalizedAgentEvent,
     },
-    /// Notice from a agent_team worker that its scheduler slot ended.
+    /// Notice from an Agent Team worker that its scheduler slot ended.
     AgentTeamSlotReleased {
         parent_thread_id: String,
-        run_id: String,
+        worker_id: String,
     },
     /// Rewrite a thread's title and publish the committed update.
     RenameThread {
@@ -1450,17 +1480,17 @@ impl RuntimeSink for ChannelSink {
         }
     }
 
-    async fn agent_team_agent_event(&self, run_id: String, event: NormalizedAgentEvent) {
+    async fn agent_team_agent_event(&self, worker_id: String, event: NormalizedAgentEvent) {
         let _ = self
             .tx
-            .send(RuntimeRequest::AgentTeamAgent { run_id, event })
+            .send(RuntimeRequest::AgentTeamAgent { worker_id, event })
             .await;
     }
 
-    async fn agent_team_slot_released(&self, parent_thread_id: String, run_id: String) {
+    async fn agent_team_slot_released(&self, parent_thread_id: String, worker_id: String) {
         match self.tx.try_send(RuntimeRequest::AgentTeamSlotReleased {
             parent_thread_id,
-            run_id,
+            worker_id,
         }) {
             Ok(()) => {}
             Err(mpsc::error::TrySendError::Full(request)) => {
@@ -1530,16 +1560,16 @@ enum Action {
     },
     /// Forward a committed steering message to one Agent Team child run.
     AgentTeamSteer {
-        run_id: String,
+        worker_id: String,
         text: String,
     },
     /// Cancel one committed Agent Team child run in the supervisor.
     AgentTeamCancel {
-        run_id: String,
+        worker_id: String,
     },
     /// Deliver one committed approval decision to an Agent Team child run.
     AgentTeamRespondApproval {
-        run_id: String,
+        worker_id: String,
         request_id: String,
         decision: ApprovalDecision,
     },
@@ -1550,7 +1580,7 @@ enum Action {
     },
     /// Dispatch one committed Agent Team child run that entered `preparing`.
     AgentTeamDispatch {
-        run_id: String,
+        worker_id: String,
     },
     /// Promote the oldest queued Agent Team child run when a slot is free.
     DrainAgentTeamQueue {
@@ -1834,21 +1864,35 @@ const BUILTIN_SUBSCRIBERS: &[BuiltinSubscriber] = &[
 fn is_agent_team_command(command: &Command) -> bool {
     matches!(
         command,
-        Command::AgentTeamRoleList(_)
-            | Command::AgentTeamRoleUpsert(_)
-            | Command::AgentTeamRoleReset(_)
-            | Command::AgentTeamRoleDelete(_)
-            | Command::AgentTeamRolePreviewPrompt(_)
-            | Command::AgentTeamRunSpawn(_)
-            | Command::AgentTeamRunHistory(_)
-            | Command::AgentTeamRunSteer(_)
-            | Command::AgentTeamRunFollowup(_)
-            | Command::AgentTeamRunCancel(_)
-            | Command::AgentTeamRunRetry(_)
-            | Command::AgentTeamRunHandoff(_)
+        Command::AgentTeamAgentList(_)
+            | Command::AgentTeamAgentUpsert(_)
+            | Command::AgentTeamAgentReset(_)
+            | Command::AgentTeamAgentDelete(_)
+            | Command::AgentTeamAgentPreviewPrompt(_)
+            | Command::AgentTeamWorkerSpawn(_)
+            | Command::AgentTeamWorkerHistory(_)
+            | Command::AgentTeamWorkerTurns(_)
+            | Command::AgentTeamWorkerSteer(_)
+            | Command::AgentTeamWorkerFollowup(_)
+            | Command::AgentTeamWorkerCancel(_)
+            | Command::AgentTeamWorkerRetry(_)
+            | Command::AgentTeamWorkerHandoff(_)
             | Command::AgentTeamWorktreeMerge(_)
             | Command::AgentTeamWorktreeDiscard(_)
             | Command::AgentTeamPolicyUpdate(_)
+            | Command::AgentTeamPlaybookList(_)
+            | Command::AgentTeamPlaybookRunList(_)
+            | Command::AgentTeamPlaybookRunStart(_)
+            | Command::AgentTeamPlaybookRunAdvance(_)
+            | Command::AgentTeamPlaybookRunCancel(_)
+    )
+}
+
+/// Historical worker reads remain available while the plugin is disabled.
+fn is_agent_team_read_only_command(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::AgentTeamWorkerHistory(_) | Command::AgentTeamWorkerTurns(_)
     )
 }
 
@@ -1894,6 +1938,9 @@ struct Actor {
     tool_progress_updates: std::sync::Mutex<HashMap<(String, String), i64>>,
     /// Live turns consulted by streaming agent events without a SQLite read.
     active_turns: std::sync::Mutex<HashMap<String, ActiveTurnMeta>>,
+    /// In-memory structured worker turn buffers keyed by worker id.
+    worker_turn_states:
+        std::sync::Mutex<HashMap<String, agent_team_worker_turns::ActiveWorkerTurn>>,
     /// In-flight external operations keyed by command and resource reservation.
     operation_reservations: std::sync::Mutex<HashMap<String, String>>,
 }
@@ -2256,23 +2303,25 @@ impl Actor {
                         tracing::warn!(%error, "agent event was not applied");
                     }
                 }
-                RuntimeRequest::AgentTeamAgent { run_id, event } => {
-                    if let Err(error) = Box::pin(self.handle_agent_team_agent(run_id, event)).await
+                RuntimeRequest::AgentTeamAgent { worker_id, event } => {
+                    if let Err(error) =
+                        Box::pin(self.handle_agent_team_agent(worker_id, event)).await
                     {
-                        tracing::warn!(%error, "agent_team agent event was not applied");
+                        tracing::warn!(%error, "agent_team worker event was not applied");
                     }
                 }
                 RuntimeRequest::AgentTeamSlotReleased {
                     parent_thread_id,
-                    run_id,
+                    worker_id,
                 } => {
-                    if let Err(error) =
-                        Box::pin(self.handle_agent_team_slot_released(&parent_thread_id, &run_id))
-                            .await
+                    if let Err(error) = Box::pin(
+                        self.handle_agent_team_slot_released(&parent_thread_id, &worker_id),
+                    )
+                    .await
                     {
                         tracing::warn!(
                             %parent_thread_id,
-                            %run_id,
+                            %worker_id,
                             %error,
                             "releasing an Agent Team slot failed"
                         );
@@ -2660,7 +2709,7 @@ impl Actor {
                     let _ = reply.send(result);
                 }
                 RuntimeRequest::ScheduleQueuedAgentTeamRuns { reply } => {
-                    let result = Box::pin(self.schedule_queued_agent_team_runs()).await;
+                    let result = Box::pin(self.schedule_queued_agent_team_workers()).await;
                     let _ = reply.send(result);
                 }
                 RuntimeRequest::TurnSlotReleased { thread_id } => {
@@ -2909,7 +2958,10 @@ impl Actor {
         caller_run_id: Option<String>,
     ) -> Result<CommandResponse, CoreError> {
         let command_id = envelope.command_id.clone();
-        if is_agent_team_command(&envelope.command) && !self.agent_team_plugin_active() {
+        if is_agent_team_command(&envelope.command)
+            && !is_agent_team_read_only_command(&envelope.command)
+            && !self.agent_team_plugin_active()
+        {
             return Ok(CommandResponse {
                 command_id,
                 status: CommandStatus::Rejected,
@@ -2966,19 +3018,47 @@ impl Actor {
                 Err(error) => Err(error),
             };
         }
-        if let Command::AgentTeamRoleList(params) = &envelope.command {
+        if let Command::AgentTeamAgentList(params) = &envelope.command {
             return self
-                .handle_agent_team_role_list(command_id, params.clone())
+                .handle_agent_team_agent_list(command_id, params.clone())
                 .await;
         }
-        if let Command::AgentTeamRolePreviewPrompt(params) = &envelope.command {
+        if let Command::AgentTeamAgentPreviewPrompt(params) = &envelope.command {
             return self
-                .handle_agent_team_role_preview_prompt(command_id, params.clone())
+                .handle_agent_team_agent_preview_prompt(command_id, params.clone())
                 .await;
         }
-        if let Command::AgentTeamRunHistory(params) = &envelope.command {
+        if let Command::AgentTeamWorkerHistory(params) = &envelope.command {
             return self
-                .handle_agent_team_run_history(command_id, params.clone(), caller_run_id.as_deref())
+                .handle_agent_team_worker_history(
+                    command_id,
+                    params.clone(),
+                    caller_run_id.as_deref(),
+                )
+                .await;
+        }
+        if let Command::AgentTeamWorkerTurns(params) = &envelope.command {
+            return self
+                .handle_agent_team_worker_turns(
+                    command_id,
+                    params.clone(),
+                    caller_run_id.as_deref(),
+                )
+                .await;
+        }
+        if let Command::ThreadArtifactList(params) = &envelope.command {
+            return self
+                .handle_thread_artifact_list(command_id, params.clone())
+                .await;
+        }
+        if let Command::AgentTeamPlaybookList(params) = &envelope.command {
+            return self
+                .handle_agent_team_playbook_list(command_id, params.clone())
+                .await;
+        }
+        if let Command::AgentTeamPlaybookRunList(params) = &envelope.command {
+            return self
+                .handle_agent_team_playbook_run_list(command_id, params.clone())
                 .await;
         }
         if let Some(data) = self.storage.command_receipt(&command_id).await? {
@@ -3136,79 +3216,107 @@ impl Actor {
             | Command::CheckpointUndoRestore { .. }
             | Command::QuickActionRun { .. }
             | Command::ActionApprovalRespond { .. } => not_handled_by_runtime(),
-            Command::AgentTeamRunSpawn(params) => {
-                self.plan_agent_team_run_spawn(&mut transaction, params, now, caller_run_id)
+            Command::AgentTeamAgentUpsert(params) => {
+                self.plan_agent_team_agent_upsert(&mut transaction, params, now)
                     .await?
             }
-            Command::AgentTeamRunSteer(params) => {
-                self.plan_agent_team_run_steer(
-                    &mut transaction,
-                    params,
-                    now,
-                    caller_run_id.as_deref(),
-                )
-                .await?
-            }
-            Command::AgentTeamRunFollowup(params) => {
-                self.plan_agent_team_run_followup(
-                    &mut transaction,
-                    params,
-                    now,
-                    caller_run_id.as_deref(),
-                )
-                .await?
-            }
-            Command::AgentTeamRunCancel(params) => {
-                self.plan_agent_team_run_cancel(
-                    &mut transaction,
-                    params,
-                    now,
-                    caller_run_id.as_deref(),
-                )
-                .await?
-            }
-            Command::AgentTeamRunRetry(params) => {
-                self.plan_agent_team_run_retry(
-                    &mut transaction,
-                    params,
-                    now,
-                    caller_run_id.as_deref(),
-                )
-                .await?
-            }
-            Command::AgentTeamRunHandoff(params) => {
-                self.plan_agent_team_run_handoff(
-                    &mut transaction,
-                    params,
-                    now,
-                    caller_run_id.as_deref(),
-                )
-                .await?
-            }
-            Command::AgentTeamWorktreeMerge(_)
-            | Command::AgentTeamWorktreeDiscard(_)
-            | Command::GlobalSubscribe
-            | Command::SessionPing
-            | Command::AgentTeamRoleList(_)
-            | Command::AgentTeamRolePreviewPrompt(_)
-            | Command::AgentTeamRunHistory(_)
-            | Command::Unknown => not_handled_by_runtime(),
-            Command::AgentTeamRoleUpsert(params) => {
-                self.plan_agent_team_role_upsert(&mut transaction, params, now)
+            Command::AgentTeamAgentReset(params) => {
+                self.plan_agent_team_agent_reset(&mut transaction, params)
                     .await?
             }
-            Command::AgentTeamRoleReset(params) => {
-                self.plan_agent_team_role_reset(&mut transaction, params)
+            Command::AgentTeamAgentDelete(params) => {
+                self.plan_agent_team_agent_delete(&mut transaction, params)
                     .await?
             }
-            Command::AgentTeamRoleDelete(params) => {
-                self.plan_agent_team_role_delete(&mut transaction, params)
+            Command::AgentTeamWorkerSpawn(params) => {
+                self.plan_agent_team_worker_spawn(&mut transaction, params, now, caller_run_id)
                     .await?
+            }
+            Command::AgentTeamWorkerSteer(params) => {
+                self.plan_agent_team_worker_steer(
+                    &mut transaction,
+                    params,
+                    now,
+                    caller_run_id.as_deref(),
+                )
+                .await?
+            }
+            Command::AgentTeamWorkerFollowup(params) => {
+                self.plan_agent_team_worker_followup(
+                    &mut transaction,
+                    params,
+                    now,
+                    caller_run_id.as_deref(),
+                )
+                .await?
+            }
+            Command::AgentTeamWorkerCancel(params) => {
+                self.plan_agent_team_worker_cancel(
+                    &mut transaction,
+                    params,
+                    now,
+                    caller_run_id.as_deref(),
+                )
+                .await?
+            }
+            Command::AgentTeamWorkerRetry(params) => {
+                self.plan_agent_team_worker_retry(
+                    &mut transaction,
+                    params,
+                    now,
+                    caller_run_id.as_deref(),
+                )
+                .await?
+            }
+            Command::AgentTeamWorkerHandoff(params) => {
+                self.plan_agent_team_worker_handoff(
+                    &mut transaction,
+                    params,
+                    now,
+                    caller_run_id.as_deref(),
+                )
+                .await?
             }
             Command::AgentTeamPolicyUpdate(params) => {
                 self.plan_agent_team_policy_update(&mut transaction, params, now)
                     .await?
             }
+            Command::AgentTeamPlaybookRunStart(params) => {
+                self.plan_agent_team_playbook_run_start(&mut transaction, params, now)
+                    .await?
+            }
+            Command::AgentTeamPlaybookRunAdvance(params) => {
+                self.plan_agent_team_playbook_run_advance(&mut transaction, params, now)
+                    .await?
+            }
+            Command::AgentTeamPlaybookRunCancel(params) => {
+                self.plan_agent_team_playbook_run_cancel(&mut transaction, params, now)
+                    .await?
+            }
+            Command::ThreadArtifactUpsert(params) => {
+                self.plan_thread_artifact_upsert(&mut transaction, params, now)
+                    .await?
+            }
+            Command::ThreadArtifactSetPinned(params) => {
+                self.plan_thread_artifact_set_pinned(&mut transaction, params, now)
+                    .await?
+            }
+            Command::ThreadArtifactDelete(params) => {
+                self.plan_thread_artifact_delete(&mut transaction, params, now)
+                    .await?
+            }
+            Command::AgentTeamAgentList(_)
+            | Command::AgentTeamAgentPreviewPrompt(_)
+            | Command::AgentTeamWorkerHistory(_)
+            | Command::AgentTeamWorkerTurns(_)
+            | Command::AgentTeamPlaybookList(_)
+            | Command::AgentTeamPlaybookRunList(_)
+            | Command::ThreadArtifactList(_)
+            | Command::AgentTeamWorktreeMerge(_)
+            | Command::AgentTeamWorktreeDiscard(_)
+            | Command::GlobalSubscribe
+            | Command::SessionPing
+            | Command::Unknown => not_handled_by_runtime(),
             Command::ThreadRename { thread_id, title } => {
                 self.plan_thread_rename(&mut transaction, &thread_id, title, now)
                     .await?
@@ -4380,19 +4488,19 @@ impl Actor {
                         }
                     }
                 }
-                Action::AgentTeamSteer { run_id, text } => {
-                    self.supervisor.steer_agent_team(&run_id, &text);
+                Action::AgentTeamSteer { worker_id, text } => {
+                    self.supervisor.steer_agent_team(&worker_id, &text);
                 }
-                Action::AgentTeamCancel { run_id } => {
-                    self.supervisor.cancel_agent_team(&run_id);
+                Action::AgentTeamCancel { worker_id } => {
+                    self.supervisor.cancel_agent_team(&worker_id);
                 }
                 Action::AgentTeamRespondApproval {
-                    run_id,
+                    worker_id,
                     request_id,
                     decision,
                 } => {
                     self.supervisor
-                        .respond_agent_team_approval(&run_id, &request_id, decision);
+                        .respond_agent_team_approval(&worker_id, &request_id, decision);
                 }
                 Action::ReleaseAgentTeamApprovals {
                     thread_id,
@@ -4412,9 +4520,9 @@ impl Actor {
                         .collect();
                     self.bus.remove_pending_approvals(&thread_id, &ids);
                 }
-                Action::AgentTeamDispatch { run_id } => {
-                    if let Err(error) = self.dispatch_agent_team_run_by_id(&run_id).await {
-                        tracing::warn!(%run_id, %error, "dispatching Agent Team child run failed");
+                Action::AgentTeamDispatch { worker_id } => {
+                    if let Err(error) = self.dispatch_agent_team_worker_by_id(&worker_id).await {
+                        tracing::warn!(%worker_id, %error, "dispatching Agent Team worker failed");
                     }
                 }
                 Action::DrainAgentTeamQueue { thread_id } => {

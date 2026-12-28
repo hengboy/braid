@@ -1,12 +1,16 @@
 import type {
+  AgentTeamPolicy,
+  AgentTeamWorkerSummary,
   BackgroundTaskSummary,
   Thread,
   ToolTodoItem,
   Turn,
 } from "@braid/protocol-ts";
-import { act, screen, waitFor, within } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { I18nProvider } from "@/lib/i18n";
+import { SessionContextPanel } from "../features/thread/SessionContextPanel";
 import { makeHostDescriptor } from "./host-fixtures";
 import {
   backgroundTaskSummary,
@@ -2616,5 +2620,172 @@ describe("artifacts", () => {
       "aria-selected",
       "true",
     );
+  });
+});
+
+describe("U7 Agent Workers split with preserved context usage", () => {
+  const workerFixtures: AgentTeamWorkerSummary[] = [
+    {
+      worker_id: "worker-run",
+      short_id: "impl-2",
+      parent_thread_id: "thread-1",
+      parent_turn_id: "turn-1",
+      trigger_source: "user_mention",
+      agent_id: "implementer",
+      title: "Implement cursor export",
+      provider: "claude",
+      provider_session_id: null,
+      model: "claude-sonnet-4.6",
+      reasoning_effort: "high",
+      permission_policy: "isolated_write",
+      isolation_mode: "isolated_worktree",
+      workspace_id: "ws-child",
+      worktree_branch: "braid/agent-team-w2",
+      worktree_merge_state: "pending",
+      merge_conflict: null,
+      task_packet: {
+        goal: "Implement cursor export",
+        read_scope: [],
+        write_scope: [],
+        anchor_refs: [],
+        verify_commands: [],
+        expected_verdict: null,
+        upstream_worker_ids: [],
+        parent_context_mode: "none",
+        handoff_digest: null,
+        artifact_refs: [],
+        attachment_ids: [],
+        workspace_from_worker_id: null,
+      },
+      status: "running",
+      verdict: null,
+      result_summary: null,
+      error_code: null,
+      error_message: null,
+      usage: null,
+      total_usage: {
+        input_tokens: 300,
+        output_tokens: 100,
+        total_tokens: 400,
+        cost_usd: 0.25,
+      },
+      changed_files: [],
+      verification_results: [],
+      routing_note: null,
+      review_round: 0,
+      summarized_to_lead: false,
+      consumed_by_wait: false,
+      item_count: 0,
+      turn_count: 1,
+      last_sequence: 0,
+      created_at: 1,
+      started_at: 1,
+      finished_at: null,
+      parent_worker_id: null,
+      depth: 1,
+      auto_feedback: true,
+      playbook_run_id: null,
+    },
+  ];
+  const teamPolicy: AgentTeamPolicy = {
+    max_concurrency: 4,
+    auto_merge_if_clean: false,
+    review_rounds_limit: 2,
+  };
+
+  function renderDirect(
+    extra: Partial<Parameters<typeof SessionContextPanel>[0]> = {},
+  ) {
+    return render(
+      <I18nProvider>
+        <SessionContextPanel
+          hostName="Local Host"
+          hostStatus="connected"
+          subagents={[]}
+          onOpenSubagent={vi.fn()}
+          {...extra}
+        />
+      </I18nProvider>,
+    );
+  }
+
+  it("keeps the main-session context occupancy section while splitting Agent Workers and Native Subagents", () => {
+    renderDirect({
+      contextUsage: { used_tokens: 42_100, window_tokens: 200_000 },
+      contextUsageLive: true,
+      turns: [usageTurn()],
+      agentTeamWorkers: workerFixtures,
+      agentTeamPolicy: teamPolicy,
+      agentTeamEnabled: true,
+      subagents: [
+        subagentSummary({
+          subagent_id: "sa-native",
+          title: "Native audit",
+          status: "running",
+        }),
+      ],
+    });
+    expect(screen.getByTestId("session-context-context")).toBeVisible();
+    expect(
+      screen.getByTestId("session-context-context-value"),
+    ).toHaveTextContent("42.1k / 200k");
+    expect(
+      screen.getByTestId("session-context-agent-workers"),
+    ).toHaveTextContent("Agent Workers");
+    expect(
+      screen.getByTestId("session-context-agent-team-slots"),
+    ).toHaveTextContent("1/4");
+    expect(screen.getByTestId("session-context-subagents")).toHaveTextContent(
+      "Native Subagents",
+    );
+    expect(screen.getByTestId("session-context-subagents")).toHaveTextContent(
+      "Native audit",
+    );
+    expect(screen.getByTestId("session-context-cost-total")).toHaveTextContent(
+      "$0.25 · 600 tok",
+    );
+    expect(
+      screen.getByTestId("session-context-cost-partial"),
+    ).toHaveTextContent("Partial cost");
+    const workers = screen.getByTestId("session-context-agent-workers");
+    expect(within(workers).queryByText("Native audit")).toBeNull();
+  });
+
+  it("hides Agent Workers for a plugin-disabled host with no history and keeps historical workers read-only", async () => {
+    const user = userEvent.setup();
+    const onOpen = vi.fn();
+    const first = renderDirect({
+      contextUsage: { used_tokens: 10_000, window_tokens: 200_000 },
+      agentTeamEnabled: false,
+    });
+    expect(screen.queryByTestId("session-context-agent-workers")).toBeNull();
+    expect(screen.getByTestId("session-context-context")).toBeVisible();
+
+    first.unmount();
+    renderDirect({
+      contextUsage: { used_tokens: 10_000, window_tokens: 200_000 },
+      agentTeamEnabled: false,
+      agentTeamWorkers: workerFixtures,
+      agentTeamPolicy: teamPolicy,
+      onOpenAgentTeamWorker: onOpen,
+    });
+    const workers = screen.getByTestId("session-context-agent-workers");
+    expect(workers).toBeVisible();
+    expect(
+      screen.getByTestId("session-context-agent-workers-readonly"),
+    ).toHaveTextContent("Read-only");
+    expect(
+      screen.getByTestId("session-context-agent-team-slots"),
+    ).toHaveTextContent("0/4");
+    const row = workers.querySelector(
+      '[data-session-context-agent-worker="worker-run"]',
+    ) as HTMLElement;
+    expect(row).not.toBeNull();
+    await user.click(row);
+    expect(onOpen).toHaveBeenCalledWith(
+      "worker-run",
+      "Implement cursor export",
+    );
+    expect(screen.getByTestId("session-context-context")).toBeVisible();
   });
 });

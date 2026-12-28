@@ -74,14 +74,20 @@ pub(crate) fn user_frame_with_content(content: Vec<Value>, session: Option<&str>
 }
 
 pub(crate) fn control_response(request_id: &str, allow: bool, answer: Option<&str>) -> Value {
+    let decision = if allow {
+        json!({ "behavior": "allow" })
+    } else {
+        json!({
+            "behavior": "deny",
+            "message": "Permission denied by Braid host policy.",
+        })
+    };
     let mut response = json!({
         "type": "control_response",
         "response": {
             "subtype": "success",
             "request_id": request_id,
-            "response": {
-                "behavior": if allow { "allow" } else { "deny" },
-            },
+            "response": decision,
         },
     });
     if let Some(answer) = answer {
@@ -311,4 +317,46 @@ pub(crate) fn mentions_auth(message: &str) -> bool {
     ["login", "api key", "auth"]
         .iter()
         .any(|needle| lowered.contains(needle))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deny_control_response_carries_the_policy_message() {
+        let denied = control_response("req-deny", false, None);
+        assert_eq!(denied["type"], json!("control_response"));
+        assert_eq!(denied["response"]["subtype"], json!("success"));
+        assert_eq!(denied["response"]["request_id"], json!("req-deny"));
+        assert_eq!(denied["response"]["response"]["behavior"], json!("deny"));
+        assert_eq!(
+            denied["response"]["response"]["message"],
+            json!("Permission denied by Braid host policy.")
+        );
+        assert!(
+            denied["response"]["response"]
+                .get("updatedPermissions")
+                .is_none()
+        );
+
+        let answered_denial = control_response("req-deny-answer", false, Some("blocked by user"));
+        assert_eq!(
+            answered_denial["response"]["response"]["message"],
+            json!("blocked by user")
+        );
+    }
+
+    #[test]
+    fn allow_control_response_keeps_its_shape() {
+        let allowed = control_response("req-allow", true, None);
+        assert_eq!(allowed["response"]["response"]["behavior"], json!("allow"));
+        assert!(allowed["response"]["response"].get("message").is_none());
+
+        let answered = control_response("req-answered", true, Some("Use staging"));
+        assert_eq!(
+            answered["response"]["response"]["message"],
+            json!("Use staging")
+        );
+    }
 }

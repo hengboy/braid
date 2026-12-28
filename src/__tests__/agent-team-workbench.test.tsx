@@ -1,868 +1,892 @@
 import type {
-  AgentTeamRoleProfile,
-  AgentTeamRunItem,
-  AgentTeamRunSummary,
+  AgentTeamPolicy,
+  AgentTeamWorkerSummary,
   Approval,
-  HostDescriptor,
-  ProviderSummary,
-  Thread,
+  SubagentSummary,
+  ThreadArtifact,
+  ToolCallProgress,
+  Turn,
+  TurnUsage,
 } from "@braid/protocol-ts";
-import {
-  fireEvent,
-  render,
-  screen,
-  waitFor,
-  within,
-} from "@testing-library/react";
+import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { ActivePluginCommand } from "../features/plugins";
-import { agentTeamTabId, upsertTab } from "../features/review/tabs";
+import { describe, expect, it, vi } from "vitest";
+import { I18nProvider } from "@/lib/i18n";
+import type { ReviewClient } from "../features/review/DiffViewer";
+import { agentTeamWorkerTabId, upsertTab } from "../features/review/tabs";
+import { WorkbenchPanel } from "../features/review/WorkbenchPanel";
+import { AgentTeamWorkerRow } from "../features/thread/AgentTeamWorkerRow";
 import {
-  AgentTeamDiffPanel,
-  AgentTeamRunPanel,
-} from "../features/thread/AgentTeamRunPanel";
-import { AgentTeamRunRow } from "../features/thread/AgentTeamRunRow";
-import { agentTeamPermissionPolicyForMode } from "../features/thread/agent-team-runs";
-import { Composer } from "../features/thread/Composer";
+  shortIdFromWorkerId,
+  workerIdForShortId,
+  workerShortId,
+} from "../features/thread/agent-team-runs";
 import { SessionContextPanel } from "../features/thread/SessionContextPanel";
-import { ThreadRow } from "../features/thread/ThreadRow";
-import { ThreadWorkspace } from "../features/thread/ThreadWorkspace";
-import { makeHostDescriptor } from "./host-fixtures";
-import {
-  createFakeClient,
-  dispatched,
-  thread as harnessThread,
-  hostDescriptor,
-  openThread,
-  project,
-  renderApp,
-  seedThread,
-  workspaceFixture,
-} from "./support/app-flow-harness";
+import { VirtualTimeline } from "../features/thread/VirtualTimeline";
 
-function agentTeamRun(
-  overrides: Partial<AgentTeamRunSummary> = {},
-): AgentTeamRunSummary {
+function worker(
+  overrides: Partial<AgentTeamWorkerSummary> = {},
+): AgentTeamWorkerSummary {
   return {
-    run_id: "run-1",
+    worker_id: "worker-1",
+    short_id: "impl-2",
     parent_thread_id: "thread-1",
-    parent_turn_id: null,
+    parent_turn_id: "turn-1",
     trigger_source: "user_mention",
-    role_id: "reviewer",
-    title: "Review auth flow",
+    agent_id: "implementer",
+    title: "Implement cursor export",
     provider: "claude",
-    provider_session_id: null,
-    model: "claude-sonnet-4-20250514",
+    provider_session_id: "session-1",
+    model: "claude-sonnet-4.6",
     reasoning_effort: "high",
     permission_policy: "isolated_write",
     isolation_mode: "isolated_worktree",
     workspace_id: "ws-child",
-    worktree_branch: "braid/agent-team-run-1",
+    worktree_branch: "braid/agent-team-w2",
     worktree_merge_state: "pending",
     merge_conflict: null,
     task_packet: {
-      goal: "Review the auth flow for regressions",
-      read_scope: ["src/auth"],
-      write_scope: ["src/auth/fix.ts"],
-      anchor_refs: ["src/auth/login.ts"],
-      verify_commands: ["pnpm test auth"],
-      expected_verdict: "approved",
+      goal: "Implement cursor streaming export",
+      read_scope: ["src/export"],
+      write_scope: ["src/export/**"],
+      anchor_refs: [],
+      verify_commands: ["cargo test -p order-export"],
+      expected_verdict: "done",
+      upstream_worker_ids: [],
+      parent_context_mode: "none",
+      handoff_digest: null,
+      artifact_refs: [],
+      attachment_ids: [],
+      workspace_from_worker_id: null,
     },
     status: "completed",
-    verdict: "approved",
-    result_summary: "Found one issue and fixed it.",
+    verdict: "done",
+    result_summary: "Implemented cursor export.",
     error_code: null,
     error_message: null,
     usage: null,
-    changed_files: [],
-    review_round: 0,
+    total_usage: {
+      input_tokens: 1200,
+      output_tokens: 600,
+      total_tokens: 1800,
+      cost_usd: 0.31,
+    },
+    changed_files: [
+      { path: "src/export/order_query.rs", additions: 96, deletions: 28 },
+      { path: "src/export/csv_stream.rs", additions: 74, deletions: 6 },
+    ],
+    verification_results: [
+      {
+        command: "cargo test -p order-export",
+        exit_code: 0,
+        passed: true,
+        timed_out: false,
+        duration_ms: 3400,
+        output_preview: "ok",
+        log_blob_sha256: null,
+      },
+    ],
+    routing_note: "Switched to Codex / gpt-5.4 to avoid Claude upstream.",
+    review_round: 1,
     summarized_to_lead: false,
-    item_count: 2,
-    last_sequence: 2,
-    created_at: 1_700_000_100_000,
-    started_at: 1_700_000_110_000,
-    finished_at: 1_700_000_200_000,
-    parent_run_id: null,
-    depth: 0,
-    auto_feedback: false,
+    consumed_by_wait: false,
+    item_count: 0,
+    turn_count: 2,
+    last_sequence: 0,
+    created_at: 1_700_000_000_000,
+    started_at: 1_700_000_010_000,
+    finished_at: 1_700_000_112_000,
+    parent_worker_id: null,
+    depth: 1,
+    auto_feedback: true,
+    playbook_run_id: null,
     ...overrides,
   };
 }
 
-function agentTeamItem(
-  sequence: number,
-  overrides: Partial<AgentTeamRunItem> = {},
-): AgentTeamRunItem {
-  return {
-    run_id: "run-1",
-    sequence,
-    kind: "assistant_text",
-    text: `trace item ${sequence}`,
-    tool_name: null,
-    created_at: 1_700_000_100_000 + sequence,
-    ...overrides,
-  };
+function scoutWorker(): AgentTeamWorkerSummary {
+  return worker({
+    worker_id: "worker-scout",
+    short_id: "scout-1",
+    agent_id: "scout",
+    title: "Research export bottleneck",
+    isolation_mode: "shared_read",
+    worktree_branch: null,
+    worktree_merge_state: "none",
+    changed_files: [
+      {
+        path: "docs/scout-report-w1.md",
+        additions: 64,
+        deletions: 0,
+        is_new: true,
+      },
+    ],
+    total_usage: {
+      input_tokens: 1000,
+      output_tokens: 500,
+      total_tokens: 18400,
+      cost_usd: 0.012,
+    },
+  });
 }
 
-function agentTeamApproval(overrides: Partial<Approval> = {}): Approval {
+function reviewerWorker(
+  overrides: Partial<AgentTeamWorkerSummary> = {},
+): AgentTeamWorkerSummary {
+  return worker({
+    worker_id: "worker-reviewer",
+    short_id: "rev-3",
+    agent_id: "reviewer",
+    title: "Review cursor export",
+    isolation_mode: "shared_read",
+    permission_policy: "read_only",
+    worktree_branch: null,
+    worktree_merge_state: "none",
+    provider: "codex",
+    model: "gpt-5.4",
+    verdict: "changes_requested",
+    changed_files: [],
+    total_usage: {
+      input_tokens: 2000,
+      output_tokens: 800,
+      total_tokens: 28100,
+      cost_usd: 0.14,
+    },
+    task_packet: {
+      ...worker().task_packet,
+      goal: "Review @worker:impl-2",
+      workspace_from_worker_id: "worker-1",
+      upstream_worker_ids: ["worker-1"],
+    },
+    ...overrides,
+  });
+}
+
+function approval(overrides: Partial<Approval> = {}): Approval {
   return {
-    approval_id: "approval-agent_team",
+    approval_id: "approval-worker-1",
     thread_id: "thread-1",
     turn_id: "turn-1",
     subagent_id: null,
-    agent_team_run_id: "run-1",
+    agent_team_worker_id: "worker-1",
     kind: "tool_approval",
     status: "pending",
     request: {
-      tool_name: "write_file",
-      command: "write src/auth/fix.ts",
-      payload: { path: "src/auth/fix.ts" },
+      tool_name: "run_command",
+      command: "cargo test -p order-export",
+      payload: null,
     },
     decision: null,
     resolved_by_client: null,
-    created_at: 1_700_000_120_000,
+    created_at: 1_000,
     resolved_at: null,
     ...overrides,
   };
 }
 
-function providerSummary(
-  providerId: string,
-  displayName: string,
-): ProviderSummary {
+function usage(totalTokens: number, cost: number | null): TurnUsage {
   return {
-    provider_id: providerId,
-    display_name: displayName,
-    version: null,
-    health: { status: "ready", detail: null },
-    capabilities: {
-      supports_active_steering: true,
-      supports_queued_messages: true,
-      supports_interrupt_restart: true,
-      supports_active_approval: true,
-      supports_reasoning_effort: false,
-      supports_plan_mode: true,
-      supports_session_resume: true,
-      supports_agent_extensions: false,
-      supports_subagent_events: false,
-      supports_subagent_steer: false,
-      supports_subagent_cancel: false,
-      supports_child_approval: false,
-      supports_session_fork: false,
-      permission_modes: ["supervised", "full_access"],
-    },
-    models: [
-      {
-        model_id: `${providerId}-model`,
-        display_name: `${displayName} Model`,
-        reasoning_efforts: [],
-        default_reasoning_effort: null,
-      },
-    ],
+    input_tokens: totalTokens / 2,
+    output_tokens: totalTokens / 2,
+    total_tokens: totalTokens,
+    cost_usd: cost,
   };
 }
 
-function composerDescriptor(): HostDescriptor {
-  return makeHostDescriptor({
-    host_id: "host-1",
-    display_name: "Local",
-    available_providers: [
-      providerSummary("codex", "Codex"),
-      providerSummary("claude", "Claude"),
-    ],
-  });
-}
-
-function composerThread(): Thread {
+function mainTurn(overrides: Partial<Turn> = {}): Turn {
   return {
+    turn_id: "turn-1",
     thread_id: "thread-1",
-    project_id: "proj-1",
-    workspace_id: "ws-1",
-    title: "Agent Team composer",
-    status: "idle",
-    provider: "codex",
-    provider_session_id: null,
-    model: "codex-model",
+    ordinal: 1,
+    status: "completed",
+    queue_position: null,
+    steer_when_ready_turn_id: null,
+    provider: "claude",
+    model: "claude-sonnet-4.6",
     reasoning_effort: null,
-    permission_mode: "supervised",
-    interaction_mode: "normal",
-    queue_held: false,
-    queued_count: 0,
-    last_event_seq: 0,
-    updated_at: 1,
+    user_message: { text: "hello", attachments: [] },
+    usage: usage(1000, 0.1),
+    error_code: null,
+    error_message: null,
+    wait: null,
+    created_at: 1_700_000_000_000,
+    started_at: 1_700_000_001_000,
+    finished_at: 1_700_000_011_000,
+    assistant_message: null,
+    reasoning_summary: null,
+    assistant_blob_sha256: null,
+    checkpoint_id: null,
+    tool_calls: [],
+    items: [],
+    rolled_back_at: null,
+    rolled_back_by_checkpoint_id: null,
+    ...overrides,
   };
 }
 
-const scoutRole: AgentTeamRoleProfile = {
-  role_id: "scout",
-  display_name: "Scout",
-  builtin: true,
-  provider: "claude",
-  model: "claude-model",
-  reasoning_effort: "high",
-  permission_policy: "read_only",
-  prefer_heterogeneous: true,
-  system_prompt: "Scout the codebase.",
-  updated_at: 1,
-  can_delegate: false,
-  max_child_depth: 0,
+function subagent(overrides: Partial<SubagentSummary> = {}): SubagentSummary {
+  return {
+    subagent_id: "sa-1",
+    thread_id: "thread-1",
+    parent_turn_id: "turn-1",
+    parent_tool_call_id: null,
+    provider: "codex",
+    model: "gpt-5",
+    title: "Native child audit",
+    status: "running",
+    progress: "Reading files",
+    result_preview: null,
+    error_code: null,
+    started_at: 1_000,
+    finished_at: null,
+    capabilities: {
+      native_child_events: true,
+      steer: false,
+      cancel: false,
+      child_approval: false,
+      session_fork: false,
+    },
+    item_count: 0,
+    last_sequence: 0,
+    isolated_browser_only: false,
+    ...overrides,
+  };
+}
+
+const policy: AgentTeamPolicy = {
+  max_concurrency: 3,
+  auto_merge_if_clean: false,
+  review_rounds_limit: 2,
 };
 
-describe("agent-team workbench UI", () => {
-  beforeEach(() => {
-    localStorage.clear();
-  });
-
-  it("maps every composer permission mode to its matching agent team policy", () => {
-    expect(agentTeamPermissionPolicyForMode("supervised")).toBe("read_only");
-    expect(agentTeamPermissionPolicyForMode("auto_accept_edits")).toBe(
-      "isolated_write",
+describe("AgentTeamWorkerRow card and relay actions", () => {
+  it("renders changed files, verification gate, routing note and usage", () => {
+    render(<AgentTeamWorkerRow worker={worker()} />);
+    const card = screen.getByTestId("agent-team-worker-worker-1");
+    expect(card).toHaveTextContent("Implemented cursor export.");
+    expect(card).toHaveTextContent("src/export/order_query.rs");
+    expect(card).toHaveTextContent("+170");
+    expect(card).toHaveTextContent("-34");
+    expect(screen.getByTestId("agent-worker-verification")).toHaveTextContent(
+      "Verification Gate passed",
     );
-    expect(agentTeamPermissionPolicyForMode("auto")).toBe("auto_write");
-    expect(agentTeamPermissionPolicyForMode("full_access")).toBe("full_access");
-    expect(agentTeamPermissionPolicyForMode("unknown")).toBe("read_only");
+    expect(screen.getByTestId("agent-worker-verification")).toHaveTextContent(
+      "cargo test -p order-export",
+    );
+    expect(screen.getByTestId("agent-worker-routing-note")).toHaveTextContent(
+      "Switched to Codex / gpt-5.4",
+    );
+    expect(card).toHaveTextContent("1.8k tok");
+    expect(card).toHaveTextContent("$0.31");
   });
 
-  it("renders one flat agent session row per involved agent_team child", async () => {
-    const user = userEvent.setup();
-    const onOpenAgentTeamRun = vi.fn();
-    const now = 1_700_000_260_000;
+  it("derives distinct short ids from same-prefix UUIDv7 worker ids", () => {
+    const firstId = "0195f8c2-1234-7000-8000-00000000a1b2";
+    const secondId = "0195f8c2-1234-7000-8000-00000000c3d4";
+    expect(shortIdFromWorkerId(firstId)).toBe("0000a1b2");
+    expect(shortIdFromWorkerId(secondId)).toBe("0000c3d4");
+    expect(shortIdFromWorkerId(firstId)).not.toBe(
+      shortIdFromWorkerId(secondId),
+    );
+    expect(shortIdFromWorkerId(firstId)).toHaveLength(8);
+    expect(shortIdFromWorkerId("0195F8C2-1234-7000-8000-00000000ABCD")).toBe(
+      "0000abcd",
+    );
+
+    const first = worker({ worker_id: firstId, short_id: "" });
+    const second = worker({ worker_id: secondId, short_id: "" });
+    expect(workerShortId(first)).toBe("0000a1b2");
+    expect(workerShortId(second)).toBe("0000c3d4");
+    expect(workerShortId(first)).not.toBe(workerShortId(second));
+    expect(workerIdForShortId("0000c3d4", [first, second])).toBe(secondId);
+  });
+
+  it("renders worker result_summary Markdown as semantic HTML", () => {
+    const markdown = [
+      "## Delivery summary",
+      "",
+      "Use **verified output** in the report.",
+      "",
+      "| Item | Value |",
+      "| --- | --- |",
+      "| checks | 2 |",
+      "",
+      "```ts",
+      "const answer = 42;",
+      "```",
+    ].join("\n");
     const { container } = render(
-      <ThreadRow
-        thread={harnessThread({
-          thread_id: "thread-1",
-          title: "Lead session",
-          updated_at: now - 60_000,
-        })}
-        projectId="proj-1"
-        projectName="braid"
-        projectPath="/work/braid"
-        branchName="braid/review"
-        modelLabel="Codex Model"
-        agentTeamRuns={[
-          agentTeamRun({
-            run_id: "run-1",
-            title: "Review auth flow",
-            status: "running",
-            started_at: now - 120_000,
-            finished_at: null,
-          }),
-          agentTeamRun({
-            run_id: "run-2",
-            title: "Scout routes",
-            provider: "codex",
-            model: "codex-model",
-            status: "completed",
-            finished_at: now - 90_000,
-          }),
-        ]}
-        onOpenAgentTeamRun={onOpenAgentTeamRun}
-        selected={false}
-        nowMs={now}
-      />,
+      <AgentTeamWorkerRow worker={worker({ result_summary: markdown })} />,
     );
-
-    const lines = container.querySelectorAll("[data-agent-team-agent-line]");
-    expect(lines).toHaveLength(3);
-    const linesRoot = container.querySelector("[data-agent-team-agent-lines]");
-    expect(linesRoot).not.toBeNull();
-    expect(linesRoot?.textContent).toContain("Lead session");
-    expect(linesRoot?.textContent).toContain("Review auth flow");
-    expect(linesRoot?.textContent).toContain("Scout routes");
-    expect(
-      linesRoot?.querySelectorAll("[data-status-ring]").length,
-    ).toBeGreaterThanOrEqual(3);
-    expect(
-      linesRoot?.querySelectorAll("[data-agent-logo]").length,
-    ).toBeGreaterThanOrEqual(3);
-
-    const child = container.querySelector(
-      '[data-agent-team-agent-line="run-1"]',
+    const result = container.querySelector(
+      "[data-agent-team-worker-result]",
     ) as HTMLElement | null;
-    expect(child).not.toBeNull();
-    expect(child?.textContent).toContain("claude-sonnet-4-20250514");
-    await user.click(child as HTMLElement);
-    expect(onOpenAgentTeamRun).toHaveBeenCalledWith(
-      "thread-1",
-      "run-1",
-      "Review auth flow",
+    expect(result).not.toBeNull();
+    expect(
+      within(result as HTMLElement).getByRole("heading", {
+        name: "Delivery summary",
+        level: 2,
+      }),
+    ).toBeVisible();
+    expect(
+      within(result as HTMLElement).getByText("verified output").tagName,
+    ).toBe("STRONG");
+    expect(
+      within(result as HTMLElement).getByRole("table"),
+    ).toBeInTheDocument();
+    expect(result?.querySelector("pre code")?.textContent).toContain(
+      "const answer = 42;",
     );
+    expect(result?.textContent).not.toContain("## Delivery summary");
+    expect(result?.textContent).not.toContain("**verified output**");
   });
 
-  it("keeps the ordinary single-agent ThreadRow rendering unchanged", () => {
-    const { container } = render(
-      <ThreadRow
-        thread={harnessThread({ title: "Solo thread" })}
-        projectId="proj-1"
-        projectName="braid"
-        projectPath="/work/braid"
-        branchName="braid/review"
-        modelLabel="Codex Model"
-        selected={false}
-        nowMs={1_700_000_260_000}
-      />,
-    );
-    expect(container.querySelector("[data-agent-team-agent-lines]")).toBeNull();
-    expect(container.querySelector('[data-agent-line="codex"]')).not.toBeNull();
-    expect(
-      container.querySelectorAll("[data-agent-lines] [data-agent-line]"),
-    ).toHaveLength(1);
-  });
-
-  it("folds an archived multi-agent card into two lines with a capped icon stack and full hover detail", async () => {
-    const now = 1_700_000_260_000;
-    const { container } = render(
-      <ThreadRow
-        thread={harnessThread({
-          thread_id: "archived-multi",
-          title: "Archived multi-agent thread",
-          archived_at: now - 60_000,
-          updated_at: now - 60_000,
-          provider: "codex",
-          model: "codex-model",
-          reasoning_effort: "high",
-          forked_from_thread_id: "source-thread",
-        })}
-        projectId="proj-1"
-        projectName="braid"
-        projectPath="/work/braid"
-        branchName="fix/ci-flaky"
-        modelLabel="Codex Model"
-        reasoningEffortLabel="High"
-        hostName="Build Mac"
-        handedOffFromProvider="claude"
-        handedOffFromLabel="Claude Code"
-        forkSourceTitle="Refactor pipeline"
-        involvedAgents={[
-          {
-            providerId: "claude",
-            modelLabel: "Claude Sonnet 4.6",
-            displayName: "Claude Code",
-            current: false,
-          },
-          {
-            providerId: "gemini",
-            modelLabel: "Gemini 3 Pro",
-            displayName: "Gemini CLI",
-            current: false,
-          },
-          {
-            providerId: "opencode",
-            modelLabel: "Qwen Coder",
-            displayName: "OpenCode",
-            current: false,
-          },
-          {
-            providerId: "codex",
-            modelLabel: "Codex Model",
-            displayName: "Codex",
-            current: true,
-          },
-        ]}
-        agentTeamRuns={[
-          agentTeamRun({
-            run_id: "run-antigravity",
-            provider: "antigravity",
-            model: "antigravity-model",
-            title: "Audit the retry queue",
-          }),
-        ]}
-        compact
-        selected={false}
-        nowMs={now}
-      />,
-    );
-
-    const card = container.querySelector(
-      '[data-thread-id="archived-multi"]',
-    ) as HTMLElement;
-    expect(card).toHaveAttribute("data-archived", "true");
-    expect(card.querySelector("[data-agent-line]")).toBeNull();
-    expect(card.querySelector("[data-agent-team-agent-lines]")).toBeNull();
-    expect(card).not.toHaveTextContent("Claude Sonnet 4.6");
-    expect(card).not.toHaveTextContent("Codex Model");
-    expect(card.querySelector("[data-compact-project]")).toHaveTextContent(
-      "braid",
-    );
-    expect(card.querySelector("[data-compact-branch]")).toHaveTextContent(
-      "fix/ci-flaky",
-    );
-    expect(card.querySelector("[data-compact-time]")).toHaveTextContent("1m");
-
-    const stack = card.querySelector("[data-compact-agents]") as HTMLElement;
-    expect(stack.getAttribute("aria-label")).toContain("Involves 5 agents");
-    expect(
-      [...stack.querySelectorAll("[data-compact-agent]")].map((node) =>
-        node.getAttribute("data-compact-agent"),
-      ),
-    ).toEqual(["codex", "claude", "gemini"]);
-    expect(
-      stack.querySelector(
-        '[data-compact-agent="codex"] [data-agent-logo="codex"]',
-      ),
-    ).not.toBeNull();
-    expect(
-      stack.querySelector("[data-compact-agent-overflow]"),
-    ).toHaveTextContent("+2");
-
-    const trigger = card.parentElement as HTMLElement;
-    fireEvent.mouseMove(trigger);
-    fireEvent.pointerMove(trigger);
-    fireEvent.mouseEnter(trigger);
-    fireEvent.pointerEnter(trigger);
-
-    const popup = await waitFor(
-      () => {
-        const el = document.querySelector(
-          '[data-thread-preview-card="archived-multi"]',
-        ) as HTMLElement | null;
-        expect(el).not.toBeNull();
-        return el as HTMLElement;
-      },
-      { timeout: 1500 },
-    );
-    expect(
-      popup.querySelector('[data-preview-field="model"]'),
-    ).toHaveTextContent("Codex Model");
-    expect(
-      popup.querySelector('[data-preview-field="reasoning-effort"]'),
-    ).toHaveTextContent("High");
-    expect(
-      popup.querySelector('[data-preview-field="archived-at"]'),
-    ).toHaveTextContent("Archived");
-    expect(
-      popup.querySelector('[data-preview-field="agents"]'),
-    ).toHaveTextContent("Claude Sonnet 4.6");
-    expect(
-      popup.querySelector('[data-preview-field="agents"]'),
-    ).toHaveTextContent("Gemini 3 Pro");
-    expect(
-      popup.querySelector('[data-preview-field="agents"]'),
-    ).toHaveTextContent("Qwen Coder");
-    expect(popup.querySelectorAll("[data-preview-agent]")).toHaveLength(5);
-    expect(
-      popup.querySelector(
-        '[data-preview-agent="antigravity"] [data-preview-agent-model]',
-      ),
-    ).toHaveTextContent("antigravity-model");
-    expect(
-      popup.querySelector(
-        '[data-preview-agent="codex"] [data-preview-current]',
-      ),
-    ).toHaveTextContent("Current");
-    expect(
-      popup.querySelector(
-        '[data-preview-agent="claude"] [data-preview-current]',
-      ),
-    ).toBeNull();
-    expect(popup).toHaveTextContent("Handed off from Claude Code");
-    expect(popup).toHaveTextContent("Forked from Refactor pipeline");
-  });
-
-  it("shows the localized no-branch label on a compact archived card", () => {
-    const now = 1_700_000_260_000;
-    const { container } = render(
-      <ThreadRow
-        thread={harnessThread({
-          thread_id: "archived-no-branch",
-          title: "Archived no-branch thread",
-          archived_at: now - 60_000,
-          updated_at: now - 60_000,
-        })}
-        projectId="proj-1"
-        projectName="braid"
-        projectPath="/work/braid"
-        branchName={null}
-        modelLabel="Codex Model"
-        compact
-        selected={false}
-        nowMs={now}
-      />,
-    );
-
-    const card = container.querySelector(
-      '[data-thread-id="archived-no-branch"]',
-    ) as HTMLElement;
-    expect(card.querySelector("[data-compact-project]")).toHaveTextContent(
-      "braid",
-    );
-    expect(card.querySelector("[data-compact-branch]")).toHaveTextContent(
-      "No branch",
-    );
-    expect(card.querySelector("[data-agent-line]")).toBeNull();
-    expect(
-      card.querySelector(
-        '[data-compact-agent="codex"] [data-agent-logo="codex"]',
-      ),
-    ).not.toBeNull();
-    expect(card.querySelector("[data-compact-agent-overflow]")).toBeNull();
-  });
-
-  it("answers agent-team approvals and merges, discards or hands off a run", async () => {
+  it("offers implementer relay actions: dispatch reviewer, view diff and merge", async () => {
     const user = userEvent.setup();
-    const onCommand = vi.fn(async () => ({ ok: true }));
-    const onOpenTrace = vi.fn();
+    const onPrefillComposer = vi.fn();
     const onOpenDiff = vi.fn();
-    const approval = agentTeamApproval();
-    const { rerender } = render(
-      <AgentTeamRunRow
-        run={agentTeamRun({ status: "waiting_approval", finished_at: null })}
-        approvals={[approval]}
-        onOpenTrace={onOpenTrace}
+    const onCommand = vi.fn(async () => ({ ok: true }));
+    render(
+      <AgentTeamWorkerRow
+        worker={worker()}
+        onPrefillComposer={onPrefillComposer}
         onOpenDiff={onOpenDiff}
         onCommand={onCommand}
       />,
     );
-    expect(screen.getByRole("button", { name: "Open trace" })).toBeVisible();
+    await user.click(
+      screen.getByRole("button", { name: "Dispatch @reviewer" }),
+    );
+    expect(onPrefillComposer).toHaveBeenCalledWith({
+      agentId: "reviewer",
+      workerShortId: "impl-2",
+      text: expect.stringContaining("@worker:impl-2"),
+    });
+    await user.click(screen.getByRole("button", { name: "View diff" }));
+    expect(onOpenDiff).toHaveBeenCalledWith(
+      "worker-1",
+      "Implement cursor export",
+    );
+    await user.click(
+      screen.getByRole("button", { name: "Merge to workspace" }),
+    );
+    await waitFor(() =>
+      expect(onCommand).toHaveBeenCalledWith({
+        method: "agent_team_worktree_merge",
+        thread_id: "thread-1",
+        worker_id: "worker-1",
+      }),
+    );
+  });
+
+  it("offers scout Pin and Dispatch @implementer relay actions", async () => {
+    const user = userEvent.setup();
+    const onSetArtifactPinned = vi.fn();
+    const onPrefillComposer = vi.fn();
+    const scoutArtifact = {
+      path: "/work/docs/scout-report-w1.md",
+      updatedAt: 100,
+      title: "Scout report",
+      kind: "report" as const,
+      pinned: false,
+    };
+    const { rerender } = render(
+      <AgentTeamWorkerRow
+        worker={scoutWorker()}
+        artifact={scoutArtifact}
+        onSetArtifactPinned={onSetArtifactPinned}
+        onPrefillComposer={onPrefillComposer}
+      />,
+    );
+    await user.click(screen.getByRole("button", { name: "Pin" }));
+    expect(onSetArtifactPinned).toHaveBeenCalledWith(scoutArtifact, true);
+    await user.click(
+      screen.getByRole("button", { name: "Dispatch @implementer" }),
+    );
+    expect(onPrefillComposer).toHaveBeenCalledWith({
+      agentId: "implementer",
+      text: expect.stringContaining("@worker:scout-1"),
+    });
+    rerender(
+      <AgentTeamWorkerRow
+        worker={scoutWorker()}
+        artifact={{ ...scoutArtifact, pinned: true }}
+        onSetArtifactPinned={onSetArtifactPinned}
+        onPrefillComposer={onPrefillComposer}
+      />,
+    );
+    await user.click(screen.getByRole("button", { name: "Pinned" }));
+    expect(onSetArtifactPinned).toHaveBeenLastCalledWith(
+      { ...scoutArtifact, pinned: true },
+      false,
+    );
+  });
+
+  it("sends reviewer changes_requested back to the original implementer worker", async () => {
+    const user = userEvent.setup();
+    const onPrefillComposer = vi.fn();
+    const implementer = worker();
+    render(
+      <AgentTeamWorkerRow
+        worker={reviewerWorker()}
+        relatedWorkers={[implementer, reviewerWorker()]}
+        onPrefillComposer={onPrefillComposer}
+      />,
+    );
+    await user.click(
+      screen.getByRole("button", {
+        name: "Send back to @implementer (#Wimpl-2)",
+      }),
+    );
+    expect(onPrefillComposer).toHaveBeenCalledWith({
+      workerShortId: "impl-2",
+      text: expect.stringContaining("@worker:rev-3"),
+    });
+  });
+
+  it("merges the reviewed implementer worktree when a reviewer is approved", async () => {
+    const user = userEvent.setup();
+    const onCommand = vi.fn(async () => ({ ok: true }));
+    const implementer = worker();
+    render(
+      <AgentTeamWorkerRow
+        worker={reviewerWorker({ verdict: "approved" })}
+        relatedWorkers={[implementer]}
+        onCommand={onCommand}
+      />,
+    );
+    await user.click(
+      screen.getByRole("button", { name: "Merge to workspace" }),
+    );
+    await waitFor(() =>
+      expect(onCommand).toHaveBeenCalledWith({
+        method: "agent_team_worktree_merge",
+        thread_id: "thread-1",
+        worker_id: "worker-1",
+      }),
+    );
+  });
+
+  it("disables relay actions while the plugin is disabled and keeps history readable", () => {
+    render(
+      <AgentTeamWorkerRow
+        worker={worker()}
+        pluginEnabled={false}
+        onPrefillComposer={vi.fn()}
+        onOpenDiff={vi.fn()}
+        onCommand={vi.fn()}
+      />,
+    );
+    expect(
+      screen.getByRole("button", { name: "Dispatch @reviewer" }),
+    ).toBeDisabled();
+    expect(screen.getByRole("button", { name: "View diff" })).toBeEnabled();
+    expect(
+      screen.getByRole("button", { name: "Merge to workspace" }),
+    ).toBeDisabled();
+    expect(screen.getByTestId("agent-worker-relay")).toHaveTextContent(
+      "relay actions are read-only",
+    );
+  });
+
+  it("renders pending worker approvals with respond controls", async () => {
+    const user = userEvent.setup();
+    const onCommand = vi.fn(async () => ({ ok: true }));
+    render(
+      <AgentTeamWorkerRow
+        worker={worker()}
+        approvals={[approval()]}
+        onCommand={onCommand}
+      />,
+    );
     await user.click(screen.getByRole("button", { name: "Approve" }));
     await waitFor(() =>
       expect(onCommand).toHaveBeenCalledWith(
         expect.objectContaining({
           method: "approval_respond",
-          approval_id: "approval-agent_team",
-          decision: expect.objectContaining({ outcome: "approved" }),
-        }),
-      ),
-    );
-    await user.click(screen.getByRole("button", { name: "Open trace" }));
-    expect(onOpenTrace).toHaveBeenCalledWith("run-1", "Review auth flow");
-
-    rerender(<div />);
-    const completed = agentTeamRun();
-    const completedView = render(
-      <AgentTeamRunRow
-        run={completed}
-        approvals={[]}
-        onOpenTrace={onOpenTrace}
-        onOpenDiff={onOpenDiff}
-        onCommand={onCommand}
-      />,
-    );
-    const scope = within(completedView.container);
-    await user.click(
-      scope.getByRole("button", { name: "Expand Agent Team details" }),
-    );
-    expect(
-      scope.getByText("Review the auth flow for regressions"),
-    ).toBeVisible();
-    expect(screen.getByText("Found one issue and fixed it.")).toBeVisible();
-    await user.click(screen.getByRole("button", { name: "View diff" }));
-    expect(onOpenDiff).toHaveBeenCalledWith("run-1", "Review auth flow");
-    await user.click(
-      screen.getByRole("button", { name: "Merge to workspace" }),
-    );
-    await waitFor(() =>
-      expect(onCommand).toHaveBeenCalledWith(
-        expect.objectContaining({
-          method: "agent_team_worktree_merge",
-          thread_id: "thread-1",
-          run_id: "run-1",
-        }),
-      ),
-    );
-    await user.click(screen.getByRole("button", { name: "Discard" }));
-    await waitFor(() =>
-      expect(onCommand).toHaveBeenCalledWith(
-        expect.objectContaining({
-          method: "agent_team_worktree_discard",
-          run_id: "run-1",
-        }),
-      ),
-    );
-    await user.click(
-      screen.getByRole("button", { name: "Send summary to lead" }),
-    );
-    await waitFor(() =>
-      expect(onCommand).toHaveBeenCalledWith(
-        expect.objectContaining({
-          method: "agent_team_run_handoff",
-          thread_id: "thread-1",
-          run_id: "run-1",
+          approval_id: "approval-worker-1",
         }),
       ),
     );
   });
+});
 
-  it("inserts a @role inline pill with its agent tool icon and extracts spawn targets on submit", async () => {
+describe("SessionContextPanel Agent Workers split", () => {
+  it("shows concurrency slots, conversation-wide cost breakdown and worker list", async () => {
     const user = userEvent.setup();
-    const onSubmit = vi.fn(() => true);
-    const { container } = render(
-      <Composer
-        thread={composerThread()}
-        descriptor={composerDescriptor()}
-        running={false}
-        onSubmit={onSubmit}
-        workspace={workspaceFixture()}
-        agentTeamRoles={[scoutRole]}
-      />,
-    );
-    const composer = screen.getByLabelText("Message");
-    await user.click(composer);
-    await user.keyboard("@");
-    const roleList = await screen.findByRole("listbox", {
-      name: "Skills and commands",
-    });
-    expect(
-      within(roleList).queryByRole("group", { name: "Agents" }),
-    ).toBeNull();
-    expect(
-      within(roleList).getByRole("group", { name: "Roles" }),
-    ).toBeVisible();
-    const scoutOption = within(roleList).getByRole("option", {
-      name: /@role:scout/,
-    });
-    expect(
-      scoutOption.querySelector('[data-agent-logo="claude"]'),
-    ).not.toBeNull();
-    await user.click(scoutOption);
-    const rolePill = composer.querySelector('[data-token="@role:scout"]');
-    expect(rolePill).not.toBeNull();
-    expect(rolePill).toHaveAttribute("data-extension-kind", "role");
-    expect(
-      rolePill?.querySelector('[data-agent-logo="claude"]'),
-    ).not.toBeNull();
-
-    await user.keyboard("audit auth{Enter}");
-    expect(onSubmit).toHaveBeenCalledTimes(1);
-    const draft = (
-      onSubmit.mock.calls as unknown as Array<
-        [{ text: string; agentTeamTargets?: Array<Record<string, unknown>> }]
-      >
-    )[0]?.[0];
-    expect(draft?.text).toContain("@role:scout");
-    expect(draft?.text).toContain("audit auth");
-    expect(draft?.agentTeamTargets).toHaveLength(1);
-    expect(draft?.agentTeamTargets?.[0]).toMatchObject({
-      role_id: "scout",
-      permission_policy: "read_only",
-      task_packet: expect.objectContaining({ goal: "audit auth" }),
-    });
-    expect(container.querySelectorAll("[data-extension-kind]")).toHaveLength(0);
-  });
-
-  it("dispatches agent_team_run_spawn from the App composer instead of message_submit", async () => {
-    const user = userEvent.setup();
-    const client = createFakeClient();
-    client.store.setHostDescriptor(client.hostId, hostDescriptor());
-    client.http.listProjects.mockResolvedValue([project()]);
-    client.http.listThreads.mockResolvedValue([harnessThread()]);
-    (
-      client.http as unknown as {
-        listAgentTeamRoles: ReturnType<typeof vi.fn>;
-      }
-    ).listAgentTeamRoles = vi.fn(async () => [scoutRole]);
-    seedThread(client, {}, { turns: [] });
-    renderApp(client);
-    await openThread("Auth refactor");
-
-    const composer = screen.getByLabelText("Message");
-    await user.click(composer);
-    await user.keyboard("@role:scout");
-    const list = await screen.findByRole("listbox", {
-      name: "Skills and commands",
-    });
-    await user.click(within(list).getByRole("option", { name: /@role:scout/ }));
-    await user.keyboard(" audit auth{Enter}");
-    await waitFor(() =>
-      expect(dispatched(client, "agent_team_run_spawn")).toHaveLength(1),
-    );
-    expect(dispatched(client, "message_submit")).toHaveLength(0);
-    expect(dispatched(client, "agent_team_run_spawn")[0]).toMatchObject({
-      method: "agent_team_run_spawn",
-      thread_id: "thread-1",
-      trigger_source: "user_mention",
-      permission_mode: "supervised",
-      targets: [
-        expect.objectContaining({
-          role_id: "scout",
-          permission_policy: "read_only",
-        }),
-      ],
-    });
-  });
-
-  it("reports a rejected agent_team_run_spawn instead of swallowing it", async () => {
-    const user = userEvent.setup();
-    const client = createFakeClient();
-    client.store.setHostDescriptor(client.hostId, hostDescriptor());
-    client.http.listProjects.mockResolvedValue([project()]);
-    client.http.listThreads.mockResolvedValue([harnessThread()]);
-    (
-      client.http as unknown as {
-        listAgentTeamRoles: ReturnType<typeof vi.fn>;
-      }
-    ).listAgentTeamRoles = vi.fn(async () => [scoutRole]);
-    seedThread(client, {}, { turns: [] });
-    renderApp(client);
-    await openThread("Auth refactor");
-    client.failMethod = "agent_team_run_spawn";
-    client.failMessage = "agent_team host refused";
-
-    const composer = screen.getByLabelText("Message");
-    await user.click(composer);
-    await user.keyboard("@role:scout");
-    const list = await screen.findByRole("listbox", {
-      name: "Skills and commands",
-    });
-    await user.click(within(list).getByRole("option", { name: /@role:scout/ }));
-    await user.keyboard(" audit auth{Enter}");
-    await waitFor(() =>
-      expect(dispatched(client, "agent_team_run_spawn")).toHaveLength(1),
-    );
-    expect(await screen.findByRole("alert")).toHaveTextContent(
-      "agent_team host refused",
-    );
-  });
-
-  it("steers, cancels, follows up and retries a run from AgentTeamRunPanel", async () => {
-    const user = userEvent.setup();
-    const onCommand = vi.fn(async () => ({ ok: true }));
-    const onLoadHistory = vi.fn(async () => ({ items: [] }));
-    const running = agentTeamRun({
+    const onOpenWorker = vi.fn();
+    const running = worker({
+      worker_id: "worker-run",
+      short_id: "impl-2",
       status: "running",
       finished_at: null,
-      item_count: 2,
-      last_sequence: 2,
     });
-    const { container, rerender } = render(
-      <AgentTeamRunPanel
-        threadId="thread-1"
-        runId="run-1"
-        run={running}
-        items={[agentTeamItem(1, { text: "Reading auth files" })]}
-        approvals={[]}
-        roles={[scoutRole]}
-        onCommand={onCommand}
-        onLoadHistory={onLoadHistory}
-      />,
-    );
-    await waitFor(() =>
-      expect(onLoadHistory).toHaveBeenCalledWith("thread-1", "run-1"),
-    );
-    expect(screen.getByText("Reading auth files")).toBeVisible();
-    await user.click(screen.getByRole("button", { name: "Task Packet" }));
-    expect(
-      screen.getByText("Review the auth flow for regressions"),
-    ).toBeVisible();
-    expect(container.querySelector('[data-primary-scroll="true"]')).toBeNull();
-    await user.type(
-      screen.getByLabelText("Steer Agent Team run"),
-      "focus on tests",
-    );
-    await user.click(screen.getByRole("button", { name: "Send steer" }));
-    await waitFor(() =>
-      expect(onCommand).toHaveBeenCalledWith(
-        expect.objectContaining({
-          method: "agent_team_run_steer",
-          thread_id: "thread-1",
-          run_id: "run-1",
-          text: "focus on tests",
-        }),
-      ),
-    );
-    await user.click(
-      screen.getByRole("button", { name: "Cancel Agent Team run" }),
-    );
-    await waitFor(() =>
-      expect(onCommand).toHaveBeenCalledWith(
-        expect.objectContaining({ method: "agent_team_run_cancel" }),
-      ),
-    );
-
-    const completed = agentTeamRun({
+    const partial = worker({
+      worker_id: "worker-reviewer",
+      short_id: "rev-3",
+      agent_id: "reviewer",
+      title: "Review cursor export",
       status: "completed",
-      item_count: 2,
-      last_sequence: 2,
+      total_usage: usage(28100, null),
+      changed_files: [],
+      verification_results: [],
+      routing_note: null,
     });
-    rerender(
-      <AgentTeamRunPanel
-        threadId="thread-1"
-        runId="run-1"
-        run={completed}
-        items={[agentTeamItem(1), agentTeamItem(2, { text: "Final answer" })]}
-        approvals={[]}
-        roles={[scoutRole]}
-        onCommand={onCommand}
+    render(
+      <SessionContextPanel
+        hostName="Local Host"
+        hostStatus="connected"
+        turns={[mainTurn()]}
+        subagents={[]}
+        onOpenSubagent={vi.fn()}
+        agentTeamWorkers={[running, partial]}
+        agentTeamPolicy={policy}
+        agentTeamEnabled
+        onOpenAgentTeamWorker={onOpenWorker}
       />,
     );
+    expect(screen.getByText("Agent Workers")).toBeVisible();
+    expect(
+      screen.getByTestId("session-context-agent-team-slots"),
+    ).toHaveTextContent("1/3");
+    expect(screen.getByTestId("session-context-cost-total")).toHaveTextContent(
+      "$0.41 · 30.9k tok",
+    );
+    expect(
+      screen.getByTestId("session-context-cost-partial"),
+    ).toHaveTextContent("Partial cost");
+    await user.click(screen.getByTestId("session-context-cost-rollup"));
+    const breakdown = screen.getByTestId("session-context-cost-breakdown");
+    expect(within(breakdown).getByText("Main Session")).toBeVisible();
+    expect(
+      breakdown.querySelector('[data-cost-item="main_session"]'),
+    ).toHaveTextContent("$0.10 · 1k");
+    expect(
+      breakdown.querySelector('[data-cost-item="worker-reviewer"]'),
+    ).toHaveTextContent("— · 28.1k · Partial");
+    await user.click(panelWorkerButton("worker-run"));
+    expect(onOpenWorker).toHaveBeenCalledWith(
+      "worker-run",
+      "Implement cursor export",
+    );
+    // Native subagents are not mixed into the Agent Workers section.
+    expect(screen.queryByTestId("session-context-subagents")).toBeNull();
+  });
+
+  it("renders Native Subagents as an independent section", () => {
+    render(
+      <SessionContextPanel
+        hostName="Local Host"
+        hostStatus="connected"
+        turns={[mainTurn()]}
+        subagents={[subagent()]}
+        onOpenSubagent={vi.fn()}
+        agentTeamWorkers={[worker()]}
+        agentTeamPolicy={policy}
+        agentTeamEnabled
+      />,
+    );
+    const native = screen.getByTestId("session-context-subagents");
+    expect(native).toHaveTextContent("Native Subagents");
+    expect(native).toHaveTextContent("Native child audit");
+    const workers = screen.getByTestId("session-context-agent-workers");
+    expect(workers).not.toHaveTextContent("Native child audit");
+  });
+
+  it("hides Agent Workers when the plugin is disabled with no history, and keeps history read-only otherwise", () => {
+    const onOpenWorker = vi.fn();
+    const { rerender } = render(
+      <SessionContextPanel
+        hostName="Local Host"
+        hostStatus="connected"
+        subagents={[]}
+        onOpenSubagent={vi.fn()}
+        agentTeamEnabled={false}
+      />,
+    );
+    expect(screen.queryByTestId("session-context-agent-workers")).toBeNull();
+    rerender(
+      <SessionContextPanel
+        hostName="Local Host"
+        hostStatus="connected"
+        subagents={[]}
+        onOpenSubagent={vi.fn()}
+        agentTeamWorkers={[worker()]}
+        agentTeamPolicy={policy}
+        agentTeamEnabled={false}
+        onOpenAgentTeamWorker={onOpenWorker}
+      />,
+    );
+    expect(screen.getByTestId("session-context-agent-workers")).toBeVisible();
+    expect(
+      screen.getByTestId("session-context-agent-workers-readonly"),
+    ).toHaveTextContent("Read-only");
+    expect(
+      screen.getByTestId("session-context-agent-team-slots"),
+    ).toHaveTextContent("0/3");
+  });
+
+  it("shows only the single Artifacts section with badges and pin toggle", async () => {
+    const user = userEvent.setup();
+    const onOpenArtifact = vi.fn();
+    const onSetArtifactPinned = vi.fn();
+    const persistedArtifact: ThreadArtifact = {
+      artifact_id: "plan-1",
+      thread_id: "thread-1",
+      path: ".ai-workflow/plans/feature/plan.md",
+      title: "Feature plan",
+      kind: "plan",
+      source: "main_session",
+      source_worker_id: null,
+      pinned: false,
+      created_at: 100,
+      updated_at: 100,
+    };
+    render(
+      <SessionContextPanel
+        hostName="Local Host"
+        hostStatus="connected"
+        subagents={[]}
+        onOpenSubagent={vi.fn()}
+        artifacts={[
+          {
+            path: persistedArtifact.path,
+            updatedAt: 100,
+            id: "plan-1",
+            title: "Feature plan",
+            kind: "plan",
+            source: "main_session",
+            pinned: false,
+            artifact: persistedArtifact,
+          },
+          {
+            path: "/work/docs/scout-report-w1.md",
+            updatedAt: 90,
+            id: "derived:/work/docs/scout-report-w1.md",
+            title: "scout-report-w1.md",
+            kind: "report",
+            source: "agent_worker",
+            pinned: false,
+          },
+        ]}
+        onOpenArtifact={onOpenArtifact}
+        onSetArtifactPinned={onSetArtifactPinned}
+      />,
+    );
+    expect(screen.getAllByTestId("session-context-artifacts")).toHaveLength(1);
+    await user.click(screen.getByTestId("session-context-artifacts-toggle"));
+    const planRow = document.querySelector(
+      `[data-session-context-artifact="${persistedArtifact.path}"]`,
+    ) as HTMLElement;
+    expect(
+      within(planRow).getByTestId("session-context-artifact-kind"),
+    ).toHaveTextContent("Plan");
+    const reportRow = document.querySelector(
+      '[data-session-context-artifact="/work/docs/scout-report-w1.md"]',
+    ) as HTMLElement;
+    expect(
+      within(reportRow).getByTestId("session-context-artifact-kind"),
+    ).toHaveTextContent("Report");
+    await user.click(planRow);
+    expect(onOpenArtifact).toHaveBeenCalledWith(persistedArtifact.path);
+    const pin = screen
+      .getByTestId("session-context-artifacts")
+      .querySelector(
+        `[data-session-context-artifact-pin="${persistedArtifact.path}"]`,
+      ) as HTMLElement;
+    expect(pin).toHaveTextContent("Pin");
+    await user.click(pin);
+    expect(onSetArtifactPinned).toHaveBeenCalledWith(
+      expect.objectContaining({ id: "plan-1", pinned: false }),
+      true,
+    );
+  });
+});
+
+function panelWorkerButton(workerId: string): HTMLElement {
+  const button = document.querySelector(
+    `[data-session-context-agent-worker="${workerId}"]`,
+  ) as HTMLElement | null;
+  if (!button) {
+    throw new Error(`worker row ${workerId} missing`);
+  }
+  return button;
+}
+
+describe("v5 worker workbench tabs", () => {
+  const reviewClient = {
+    hostId: "host-1",
+    http: {},
+  } as unknown as ReviewClient;
+
+  it("deduplicates worker tabs by deterministic id", () => {
+    const id = agentTeamWorkerTabId("thread-1", "worker-1");
+    const first = upsertTab(
+      { tabs: [], activeTabId: null },
+      {
+        id,
+        kind: "agent_team_worker",
+        threadId: "thread-1",
+        workerId: "worker-1",
+        title: "Implement cursor export",
+      },
+    );
+    const second = upsertTab(first, {
+      id,
+      kind: "agent_team_worker",
+      threadId: "thread-1",
+      workerId: "worker-1",
+      title: "Updated title",
+    });
+    expect(second.tabs).toHaveLength(1);
+    expect(second.tabs[0]?.title).toBe("Updated title");
+  });
+
+  it("renders the worker conversation panel inside an agent_team_worker tab", async () => {
+    const user = userEvent.setup();
+    const onCommand = vi.fn(async () => ({ ok: true }));
+    render(
+      <WorkbenchPanel
+        open
+        tabs={[
+          {
+            id: agentTeamWorkerTabId("thread-1", "worker-1"),
+            kind: "agent_team_worker",
+            threadId: "thread-1",
+            workerId: "worker-1",
+            title: "Implement cursor export",
+          },
+        ]}
+        activeTabId={agentTeamWorkerTabId("thread-1", "worker-1")}
+        client={reviewClient}
+        onCommand={onCommand}
+        onActivateTab={vi.fn()}
+        onCloseTab={vi.fn()}
+        resolveAgentTeamWorkerMeta={() => ({
+          title: "Implement cursor export",
+          provider: "claude",
+          status: "completed",
+        })}
+        agentTeamWorkers={[worker()]}
+        agentTeamWorkerTurns={{
+          "worker-1": [
+            {
+              turn_id: "wt-1",
+              worker_id: "worker-1",
+              ordinal: 1,
+              status: "completed",
+              user_message: {
+                text: "Implement cursor export",
+                attachments: [],
+              },
+              items: [
+                {
+                  item_id: "a1",
+                  ordinal: 1,
+                  kind: "assistant_text",
+                  segment_id: "a1",
+                  text: "Worker panel answer here.",
+                  created_at: 1_000,
+                },
+              ],
+              tool_calls: [],
+              usage: null,
+              assistant_message: "Worker panel answer here.",
+              reasoning_summary: null,
+              error_code: null,
+              error_message: null,
+              auth_required: false,
+              created_at: 1_000,
+              started_at: 1_000,
+              finished_at: 2_000,
+            },
+          ],
+        }}
+        agentTeamApprovals={[]}
+        agentTeamPolicy={policy}
+        agentTeamPluginActive
+      />,
+    );
+    expect(screen.getByTestId("agent-team-worker-panel")).toBeVisible();
+    expect(screen.getByText("Worker panel answer here.")).toBeVisible();
+    expect(
+      screen.getByRole("tab", { name: /Implement cursor export/ }),
+    ).toBeVisible();
+    expect(screen.getByLabelText("Follow up with Agent Worker")).toBeVisible();
     await user.type(
-      screen.getByLabelText("Follow up with Agent Team run"),
-      "verify the fix",
+      screen.getByLabelText("Follow up with Agent Worker"),
+      "More work",
     );
     await user.click(screen.getByRole("button", { name: "Send follow-up" }));
     await waitFor(() =>
       expect(onCommand).toHaveBeenCalledWith(
         expect.objectContaining({
-          method: "agent_team_run_followup",
-          text: "verify the fix",
-        }),
-      ),
-    );
-
-    const failed = agentTeamRun({
-      status: "failed",
-      finished_at: 1_700_000_200_000,
-    });
-    rerender(
-      <AgentTeamRunPanel
-        threadId="thread-1"
-        runId="run-1"
-        run={failed}
-        items={[agentTeamItem(1), agentTeamItem(2)]}
-        approvals={[]}
-        roles={[scoutRole]}
-        onCommand={onCommand}
-      />,
-    );
-    await user.click(screen.getByRole("button", { name: "Retry" }));
-    await waitFor(() =>
-      expect(onCommand).toHaveBeenCalledWith(
-        expect.objectContaining({ method: "agent_team_run_retry" }),
-      ),
-    );
-    await user.click(screen.getByRole("button", { name: "Switch agent" }));
-    await user.click(screen.getByRole("button", { name: /Scout/ }));
-    await waitFor(() =>
-      expect(onCommand).toHaveBeenCalledWith(
-        expect.objectContaining({
-          method: "agent_team_run_retry",
-          provider: "claude",
-          model: "claude-model",
-          reasoning_effort: "high",
+          method: "agent_team_worker_followup",
+          worker_id: "worker-1",
         }),
       ),
     );
   });
 
-  it("loads and merges an isolated worktree diff in the agent_team diff tab", async () => {
+  it("keeps historical worker tabs visible but read-only when the plugin is disabled", () => {
+    render(
+      <WorkbenchPanel
+        open
+        tabs={[
+          {
+            id: agentTeamWorkerTabId("thread-1", "worker-1"),
+            kind: "agent_team_worker",
+            threadId: "thread-1",
+            workerId: "worker-1",
+            title: "Implement cursor export",
+          },
+        ]}
+        activeTabId={agentTeamWorkerTabId("thread-1", "worker-1")}
+        client={reviewClient}
+        agentTeamWorkers={[worker()]}
+        agentTeamPluginActive={false}
+      />,
+    );
+    expect(screen.getByTestId("worker-readonly-notice")).toBeVisible();
+    expect(screen.queryByLabelText("Follow up with Agent Worker")).toBeNull();
+    expect(screen.getByText("Implemented cursor export.")).toBeVisible();
+  });
+
+  it("loads, merges and discards a worker worktree diff in its tab", async () => {
     const user = userEvent.setup();
     const onCommand = vi.fn(async () => ({ ok: true }));
-    const getAgentTeamRunDiff = vi.fn(async () => ({
+    const getAgentTeamWorkerDiff = vi.fn(async () => ({
       files: [{ path: "src/auth/fix.ts", additions: 2, deletions: 1 }],
-      patches: [
-        {
-          path: "src/auth/fix.ts",
-          patch: "@@ -1 +1 @@\n-old\n+new",
-        },
-      ],
+      patches: [{ path: "src/auth/fix.ts", patch: "@@ -1 +1 @@\n-old\n+new" }],
       has_more: false,
     }));
-    const { container } = render(
-      <AgentTeamDiffPanel
-        threadId="thread-1"
-        runId="run-1"
-        title="Review auth flow"
-        client={{ http: { getAgentTeamRunDiff } }}
+    const diffClient = {
+      hostId: "host-1",
+      http: { getAgentTeamWorkerDiff },
+    } as unknown as ReviewClient;
+    render(
+      <WorkbenchPanel
+        open
+        tabs={[
+          {
+            id: "agent_team_worker_diff:thread-1:worker-1",
+            kind: "agent_team_worker_diff",
+            threadId: "thread-1",
+            workerId: "worker-1",
+            title: "Implement cursor export",
+          },
+        ]}
+        activeTabId="agent_team_worker_diff:thread-1:worker-1"
+        client={diffClient}
         onCommand={onCommand}
+        agentTeamPluginActive
       />,
     );
     expect(
       await screen.findByText("src/auth/fix.ts", { selector: "span" }),
     ).toBeVisible();
     expect(screen.getByText(/\+new/)).toBeVisible();
-    expect(getAgentTeamRunDiff).toHaveBeenCalledWith("thread-1", "run-1");
-    expect(container.querySelector('[data-primary-scroll="true"]')).toBeNull();
+    expect(getAgentTeamWorkerDiff).toHaveBeenCalledWith("thread-1", "worker-1");
     await user.click(
       screen.getByRole("button", { name: "Confirm & Merge (with Checkpoint)" }),
     );
@@ -871,165 +895,96 @@ describe("agent-team workbench UI", () => {
         expect.objectContaining({
           method: "agent_team_worktree_merge",
           thread_id: "thread-1",
-          run_id: "run-1",
+          worker_id: "worker-1",
         }),
       ),
     );
-    await user.click(screen.getByRole("button", { name: "Discard" }));
-    await waitFor(() =>
-      expect(onCommand).toHaveBeenCalledWith(
-        expect.objectContaining({ method: "agent_team_worktree_discard" }),
-      ),
-    );
   });
 
-  it("merges agent_team runs into SessionContextPanel with slots and plugin commands", async () => {
-    const user = userEvent.setup();
-    const onOpenAgentTeamRun = vi.fn();
-    const onPluginCommand = vi.fn();
-    const agentTeamCommand: ActivePluginCommand = {
-      plugin: {
-        qualified_key: "braid.agent-team",
-      } as ActivePluginCommand["plugin"],
-      command: {
-        id: "agent-team.open_roles",
-        title: "Agent Team settings...",
-        surfaces: ["thread_actions", "session_context"],
-      },
-    };
+  it("renders the worktree diff read-only when the plugin is disabled", () => {
     render(
-      <SessionContextPanel
-        hostName="Local Host"
-        hostStatus="connected"
-        subagents={[]}
-        onOpenSubagent={vi.fn()}
-        agentTeamRuns={[
-          agentTeamRun({
-            run_id: "run-1",
-            title: "Review auth flow",
-            status: "running",
-            finished_at: null,
-          }),
+      <WorkbenchPanel
+        open
+        tabs={[
+          {
+            id: "agent_team_worker_diff:thread-1:worker-1",
+            kind: "agent_team_worker_diff",
+            threadId: "thread-1",
+            workerId: "worker-1",
+            title: "Implement cursor export",
+          },
         ]}
-        agentTeamPolicy={{
-          max_concurrency: 4,
-          auto_merge_if_clean: false,
-          review_rounds_limit: 2,
-        }}
-        onOpenAgentTeamRun={onOpenAgentTeamRun}
-        pluginCommands={[agentTeamCommand]}
-        onPluginCommand={onPluginCommand}
+        activeTabId="agent_team_worker_diff:thread-1:worker-1"
+        client={
+          {
+            hostId: "host-1",
+            http: {
+              getAgentTeamWorkerDiff: vi.fn(async () => ({
+                files: [],
+                patches: [],
+                has_more: false,
+              })),
+            },
+          } as unknown as ReviewClient
+        }
+        agentTeamPluginActive={false}
       />,
     );
-    expect(screen.getByText("Subagents")).toBeVisible();
+    expect(screen.getByTestId("agent-team-diff-readonly")).toBeVisible();
     expect(
-      screen.getByTestId("session-context-agent-team-slots"),
-    ).toHaveTextContent("1/4");
-    await user.hover(screen.getByTestId("session-context-plugins"));
-    await user.click(
-      await screen.findByRole("button", { name: "Agent Team settings..." }),
-    );
-    expect(onPluginCommand).toHaveBeenCalledWith(agentTeamCommand);
-    await user.click(screen.getByRole("button", { name: /Review auth flow/ }));
-    expect(onOpenAgentTeamRun).toHaveBeenCalledWith(
-      "run-1",
-      "Review auth flow",
-    );
-  });
-
-  it("offers plugin commands for an ordinary thread with no child runs", async () => {
-    const user = userEvent.setup();
-    const onPluginCommand = vi.fn();
-    const agentTeamCommand: ActivePluginCommand = {
-      plugin: {
-        qualified_key: "braid.agent-team",
-      } as ActivePluginCommand["plugin"],
-      command: {
-        id: "agent-team.open_roles",
-        title: "Agent Team settings...",
-        surfaces: ["thread_actions", "session_context"],
-      },
-    };
-    render(
-      <SessionContextPanel
-        hostName="Local Host"
-        hostStatus="connected"
-        subagents={[]}
-        onOpenSubagent={vi.fn()}
-        agentTeamRuns={[]}
-        pluginCommands={[agentTeamCommand]}
-        onPluginCommand={onPluginCommand}
-      />,
-    );
-    expect(screen.queryByText("Subagents")).toBeNull();
-    expect(screen.queryByText("No subagents")).toBeNull();
-    expect(screen.getByText("Plugins")).toBeVisible();
-    await user.hover(screen.getByTestId("session-context-plugins"));
-    await user.click(
-      await screen.findByRole("button", { name: "Agent Team settings..." }),
-    );
-    expect(onPluginCommand).toHaveBeenCalledWith(agentTeamCommand);
-  });
-
-  it("renders Agent Team commands from pluginCommands in the top-bar overflow menu", async () => {
-    const user = userEvent.setup();
-    const onPluginThreadAction = vi.fn();
-    const agentTeamCommand: ActivePluginCommand = {
-      plugin: {
-        qualified_key: "braid.agent-team",
-      } as ActivePluginCommand["plugin"],
-      command: {
-        id: "agent-team.open_roles",
-        title: "Agent Team settings...",
-        surfaces: ["thread_actions"],
-      },
-    };
-    render(
-      <ThreadWorkspace
-        thread={composerThread()}
-        turns={[]}
-        queuedTurns={[]}
-        approvals={[]}
-        onComposerSubmit={vi.fn()}
-        onCommand={vi.fn()}
-        onGetBlob={async () => new Blob()}
-        reviewOpen={false}
-        onToggleReview={() => undefined}
-        pluginThreadActionCommands={[agentTeamCommand]}
-        onPluginThreadAction={onPluginThreadAction}
-      />,
-    );
-    await user.click(screen.getByRole("button", { name: "Thread actions" }));
-    const item = await screen.findByRole("menuitem", {
-      name: "Agent Team settings...",
-    });
-    await user.click(item);
-    expect(onPluginThreadAction).toHaveBeenCalledWith(
-      "braid.agent-team",
-      "agent-team.open_roles",
-    );
-  });
-
-  it("deduplicates agent_team tabs by deterministic id", () => {
-    const id = agentTeamTabId("thread-1", "run-1");
-    const first = upsertTab(
-      { tabs: [], activeTabId: null },
-      {
-        id,
-        kind: "agent_team",
-        threadId: "thread-1",
-        runId: "run-1",
-        title: "Review auth flow",
-      },
-    );
-    const second = upsertTab(first, {
-      id,
-      kind: "agent_team",
-      threadId: "thread-1",
-      runId: "run-1",
-      title: "Updated title",
-    });
-    expect(second.tabs).toHaveLength(1);
-    expect(second.tabs[0]?.title).toBe("Updated title");
+      screen.getByRole("button", { name: "Confirm & Merge (with Checkpoint)" }),
+    ).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Discard" })).toBeDisabled();
   });
 });
+
+describe("VirtualTimeline wake source distinction", () => {
+  it("renders a dedicated Agent Worker auto-feedback banner instead of background task copy", () => {
+    render(
+      <I18nProvider language="zh">
+        <VirtualTimeline
+          turns={[
+            mainTurn({
+              origin: "directed_wake",
+              wake_source: "agent_team_feedback",
+              user_message: { text: "", attachments: [] },
+            }),
+          ]}
+        />
+      </I18nProvider>,
+    );
+    const notice = document.querySelector(
+      '[data-directed-wake="agent_team_feedback"]',
+    );
+    expect(notice).not.toBeNull();
+    expect(notice?.textContent).toContain(
+      "Agent Worker 已完成 · 结果已自动回传主会话",
+    );
+    expect(notice?.textContent).not.toContain("后台任务");
+  });
+
+  it("keeps the background-task wake copy for background_task wake turns", () => {
+    render(
+      <VirtualTimeline
+        turns={[
+          mainTurn({
+            origin: "directed_wake",
+            wake_source: "background_task",
+            user_message: { text: "", attachments: [] },
+          }),
+        ]}
+      />,
+    );
+    const notice = document.querySelector(
+      '[data-directed-wake="true"][data-wake-source="background_task"]',
+    );
+    expect(notice).not.toBeNull();
+    expect(notice?.textContent).toContain(
+      "Background task finished · continued automatically",
+    );
+  });
+});
+
+// Keep ToolCallProgress in the type surface for file-change fixtures.
+const _toolTypeCheck: ToolCallProgress | null = null;
+void _toolTypeCheck;

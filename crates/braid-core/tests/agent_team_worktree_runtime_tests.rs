@@ -20,15 +20,15 @@ use braid_core::runtime::{Runtime, RuntimeConfig, RuntimeHandle, RuntimePorts};
 use braid_core::storage::{Storage, StorageConfig};
 use braid_core::testing::{MockProvider, MockRegistry, MockTurnScript};
 use braid_protocol::agent_team::{
-    AgentTeamIsolationMode, AgentTeamItemKind, AgentTeamPermissionPolicy, AgentTeamRunStatus,
-    AgentTeamTaskPacket, AgentTeamTriggerSource, AgentTeamWorktreeMergeState,
+    AgentTeamIsolationMode, AgentTeamPermissionPolicy, AgentTeamTaskPacket, AgentTeamTriggerSource,
+    AgentTeamWorkerItemKind, AgentTeamWorkerStatus, AgentTeamWorktreeMergeState,
 };
 use braid_protocol::domain::{InteractionMode, PermissionMode, WorkspaceKind, WorkspaceStatus};
 use braid_protocol::error::ErrorCode;
 use braid_protocol::host::ProviderCapabilities;
 use braid_protocol::rpc::{
-    AgentTeamRunFollowupParams, AgentTeamRunRetryParams, AgentTeamRunSpawnParams,
-    AgentTeamRunSpawnResult, AgentTeamRunSpawnTarget, AgentTeamWorktreeDiscardParams,
+    AgentTeamWorkerFollowupParams, AgentTeamWorkerRetryParams, AgentTeamWorkerSpawnParams,
+    AgentTeamWorkerSpawnResult, AgentTeamWorkerSpawnTarget, AgentTeamWorktreeDiscardParams,
     AgentTeamWorktreeMergeParams, AgentTeamWorktreeMergeResult, Command, CommandEnvelope,
     CommandStatus, ThreadCreateParams,
 };
@@ -122,11 +122,11 @@ impl GitWorkspacePort for FakeGit {
         self.calls.lock().unwrap().created.push(request.clone());
         let path = self.root.join(format!("wt-{}", request.workspace_id));
         std::fs::create_dir_all(&path).expect("fake worktree dir");
-        let branch_name = if let Some(run_id) = request
+        let branch_name = if let Some(worker_id) = request
             .thread_id
             .strip_prefix(braid_core::ports::AGENT_TEAM_WORKTREE_ID_PREFIX)
         {
-            format!("braid/agent-team-{run_id}")
+            format!("braid/agent-team-{worker_id}")
         } else {
             format!("braid/thread-{}", request.thread_id)
         };
@@ -376,8 +376,8 @@ impl Rig {
             .expect("command answered")
     }
 
-    fn spawn_command(&self, targets: Vec<AgentTeamRunSpawnTarget>) -> Command {
-        Command::AgentTeamRunSpawn(AgentTeamRunSpawnParams {
+    fn spawn_command(&self, targets: Vec<AgentTeamWorkerSpawnTarget>) -> Command {
+        Command::AgentTeamWorkerSpawn(AgentTeamWorkerSpawnParams {
             thread_id: self.thread_id.clone(),
             parent_turn_id: None,
             trigger_source: AgentTeamTriggerSource::LeadMcp,
@@ -387,13 +387,14 @@ impl Rig {
     }
 }
 
-fn target(permission: AgentTeamPermissionPolicy, goal: &str) -> AgentTeamRunSpawnTarget {
-    AgentTeamRunSpawnTarget {
-        role_id: None,
+fn target(permission: AgentTeamPermissionPolicy, goal: &str) -> AgentTeamWorkerSpawnTarget {
+    AgentTeamWorkerSpawnTarget {
+        agent_id: None,
         provider: Some("alpha".to_owned()),
         model: Some("m".to_owned()),
         reasoning_effort: None,
         permission_policy: Some(permission),
+        isolation_mode: None,
         title: None,
         auto_feedback: None,
         task_packet: AgentTeamTaskPacket {
@@ -403,18 +404,18 @@ fn target(permission: AgentTeamPermissionPolicy, goal: &str) -> AgentTeamRunSpaw
     }
 }
 
-fn spawn_runs(response: &braid_protocol::rpc::CommandResponse) -> AgentTeamRunSpawnResult {
+fn spawn_runs(response: &braid_protocol::rpc::CommandResponse) -> AgentTeamWorkerSpawnResult {
     serde_json::from_value(response.data.clone()).expect("spawn result")
 }
 
 async fn wait_run_terminal(
     rig: &Rig,
-    run_id: &str,
-) -> braid_protocol::agent_team::AgentTeamRunSummary {
+    worker_id: &str,
+) -> braid_protocol::agent_team::AgentTeamWorkerSummary {
     rig.handle
-        .wait_agent_team_runs(
+        .wait_agent_team_workers(
             &rig.thread_id,
-            std::slice::from_ref(&run_id.to_owned()),
+            std::slice::from_ref(&worker_id.to_owned()),
             Duration::from_secs(5),
         )
         .await
@@ -425,7 +426,7 @@ async fn wait_run_terminal(
 async fn spawn_isolated_run(
     rig: &Rig,
     command_id: &str,
-) -> braid_protocol::agent_team::AgentTeamRunSummary {
+) -> braid_protocol::agent_team::AgentTeamWorkerSummary {
     rig.alpha.queue_turn(MockTurnScript::default());
     let response = rig
         .submit(
@@ -437,9 +438,9 @@ async fn spawn_isolated_run(
         )
         .await;
     assert_eq!(response.status, CommandStatus::Accepted);
-    let run = spawn_runs(&response).runs.remove(0);
+    let run = spawn_runs(&response).workers.remove(0);
     assert_eq!(run.isolation_mode, AgentTeamIsolationMode::IsolatedWorktree);
-    wait_run_terminal(rig, &run.run_id).await
+    wait_run_terminal(rig, &run.worker_id).await
 }
 
 #[tokio::test]
@@ -457,12 +458,12 @@ async fn single_write_shares_parent_workspace_while_concurrent_writes_isolate() 
         )
         .await;
     assert_eq!(single.status, CommandStatus::Accepted);
-    let single_run = spawn_runs(&single).runs.remove(0);
+    let single_run = spawn_runs(&single).workers.remove(0);
     assert_eq!(
         single_run.isolation_mode,
         AgentTeamIsolationMode::SharedWrite
     );
-    let completed = wait_run_terminal(&rig, &single_run.run_id).await;
+    let completed = wait_run_terminal(&rig, &single_run.worker_id).await;
     assert_eq!(completed.workspace_id, rig.parent_workspace_id);
     assert_eq!(
         completed.worktree_merge_state,
@@ -473,7 +474,7 @@ async fn single_write_shares_parent_workspace_while_concurrent_writes_isolate() 
         .alpha
         .contexts()
         .into_iter()
-        .find(|context| context.turn_id == completed.run_id)
+        .find(|context| context.turn_id == completed.worker_id)
         .expect("single write context");
     assert_eq!(
         parent_context.cwd.canonicalize().expect("parent cwd"),
@@ -492,7 +493,7 @@ async fn single_write_shares_parent_workspace_while_concurrent_writes_isolate() 
         )
         .await;
     assert_eq!(concurrent.status, CommandStatus::Accepted);
-    let runs = spawn_runs(&concurrent).runs;
+    let runs = spawn_runs(&concurrent).workers;
     assert_eq!(runs.len(), 2);
     assert!(
         runs.iter()
@@ -500,8 +501,8 @@ async fn single_write_shares_parent_workspace_while_concurrent_writes_isolate() 
     );
     let mut isolated = Vec::new();
     for run in runs {
-        let finished = wait_run_terminal(&rig, &run.run_id).await;
-        assert_eq!(finished.status, AgentTeamRunStatus::Completed);
+        let finished = wait_run_terminal(&rig, &run.worker_id).await;
+        assert_eq!(finished.status, AgentTeamWorkerStatus::Completed);
         assert_eq!(
             finished.worktree_merge_state,
             AgentTeamWorktreeMergeState::Pending
@@ -526,7 +527,7 @@ async fn single_write_shares_parent_workspace_while_concurrent_writes_isolate() 
             .alpha
             .contexts()
             .into_iter()
-            .find(|context| context.turn_id == finished.run_id)
+            .find(|context| context.turn_id == finished.worker_id)
             .expect("isolated context");
         assert_eq!(
             context.cwd.canonicalize().expect("child cwd"),
@@ -550,7 +551,7 @@ async fn single_write_shares_parent_workspace_while_concurrent_writes_isolate() 
 async fn clean_merge_checkpoints_parent_then_cleans_child_workspace() {
     let rig = Rig::new().await;
     let run = spawn_isolated_run(&rig, "spawn-merge-clean").await;
-    assert_eq!(run.status, AgentTeamRunStatus::Completed);
+    assert_eq!(run.status, AgentTeamWorkerStatus::Completed);
     let child_workspace = rig
         .storage
         .get_workspace(&run.workspace_id)
@@ -569,7 +570,7 @@ async fn clean_merge_checkpoints_parent_then_cleans_child_workspace() {
             "merge-clean",
             Command::AgentTeamWorktreeMerge(AgentTeamWorktreeMergeParams {
                 thread_id: rig.thread_id.clone(),
-                run_id: run.run_id.clone(),
+                worker_id: run.worker_id.clone(),
             }),
         )
         .await;
@@ -585,10 +586,10 @@ async fn clean_merge_checkpoints_parent_then_cleans_child_workspace() {
     assert!(result.conflict.is_none());
     let checkpoint_id = result.checkpoint_id.clone().expect("checkpoint id");
     assert_eq!(
-        result.run.worktree_merge_state,
+        result.worker.worktree_merge_state,
         AgentTeamWorktreeMergeState::Merged
     );
-    assert!(result.run.merge_conflict.is_none());
+    assert!(result.worker.merge_conflict.is_none());
 
     let calls = rig.git.calls();
     assert_eq!(calls.checkpoints.len(), 1);
@@ -624,7 +625,7 @@ async fn clean_merge_checkpoints_parent_then_cleans_child_workspace() {
     assert_eq!(checkpoint.thread_id, rig.thread_id);
     let stored = rig
         .storage
-        .get_agent_team_run(&run.run_id)
+        .get_agent_team_worker(&run.worker_id)
         .await
         .expect("run lookup")
         .expect("run");
@@ -649,9 +650,9 @@ async fn clean_merge_checkpoints_parent_then_cleans_child_workspace() {
         .expect("events");
     assert!(events.iter().any(|entry| matches!(
         &entry.event,
-        braid_protocol::domain::ServerEvent::AgentTeamRunUpdated { run }
-            if run.run_id == stored.run_id
-                && run.worktree_merge_state == AgentTeamWorktreeMergeState::Merged
+        braid_protocol::domain::ServerEvent::AgentTeamWorkerUpdated { worker }
+            if worker.worker_id == stored.worker_id
+                && worker.worktree_merge_state == AgentTeamWorktreeMergeState::Merged
     )));
     rig.handle.shutdown().await;
 }
@@ -673,7 +674,7 @@ async fn conflicting_merge_preserves_child_worktree_and_records_conflict() {
             "merge-conflict",
             Command::AgentTeamWorktreeMerge(AgentTeamWorktreeMergeParams {
                 thread_id: rig.thread_id.clone(),
-                run_id: run.run_id.clone(),
+                worker_id: run.worker_id.clone(),
             }),
         )
         .await;
@@ -690,10 +691,10 @@ async fn conflicting_merge_preserves_child_worktree_and_records_conflict() {
     assert_eq!(conflict.target_branch, "main");
     assert!(result.checkpoint_id.is_some());
     assert_eq!(
-        result.run.worktree_merge_state,
+        result.worker.worktree_merge_state,
         AgentTeamWorktreeMergeState::Conflict
     );
-    assert_eq!(result.run.merge_conflict, Some(conflict));
+    assert_eq!(result.worker.merge_conflict, Some(conflict));
 
     let calls = rig.git.calls();
     assert_eq!(calls.checkpoints.len(), 1, "checkpoint precedes merge");
@@ -704,7 +705,7 @@ async fn conflicting_merge_preserves_child_worktree_and_records_conflict() {
     );
     let stored = rig
         .storage
-        .get_agent_team_run(&run.run_id)
+        .get_agent_team_worker(&run.worker_id)
         .await
         .expect("lookup")
         .expect("run");
@@ -740,7 +741,7 @@ async fn discard_force_removes_worktree_and_marks_run_discarded() {
             "discard-run",
             Command::AgentTeamWorktreeDiscard(AgentTeamWorktreeDiscardParams {
                 thread_id: rig.thread_id.clone(),
-                run_id: run.run_id.clone(),
+                worker_id: run.worker_id.clone(),
             }),
         )
         .await;
@@ -752,7 +753,7 @@ async fn discard_force_removes_worktree_and_marks_run_discarded() {
     );
     let updated = rig
         .storage
-        .get_agent_team_run(&run.run_id)
+        .get_agent_team_worker(&run.worker_id)
         .await
         .expect("lookup")
         .expect("run");
@@ -796,9 +797,9 @@ async fn unavailable_git_falls_back_to_shared_write_with_system_note() {
         )
         .await;
     assert_eq!(response.status, CommandStatus::Accepted);
-    let run = spawn_runs(&response).runs.remove(0);
-    let finished = wait_run_terminal(&rig, &run.run_id).await;
-    assert_eq!(finished.status, AgentTeamRunStatus::Completed);
+    let run = spawn_runs(&response).workers.remove(0);
+    let finished = wait_run_terminal(&rig, &run.worker_id).await;
+    assert_eq!(finished.status, AgentTeamWorkerStatus::Completed);
     assert_eq!(finished.isolation_mode, AgentTeamIsolationMode::SharedWrite);
     assert_eq!(finished.workspace_id, rig.parent_workspace_id);
     assert_eq!(
@@ -807,20 +808,20 @@ async fn unavailable_git_falls_back_to_shared_write_with_system_note() {
     );
     let (items, _) = rig
         .storage
-        .list_agent_team_items(&run.run_id, 0, 100)
+        .list_agent_team_worker_items(&run.worker_id, 0, 100)
         .await
         .expect("items");
     assert!(
         items
             .iter()
-            .any(|item| item.kind == AgentTeamItemKind::SystemNote
+            .any(|item| item.kind == AgentTeamWorkerItemKind::SystemNote
                 && item.text.contains("falling back to shared write"))
     );
     let context = rig
         .alpha
         .contexts()
         .into_iter()
-        .find(|context| context.turn_id == finished.run_id)
+        .find(|context| context.turn_id == finished.worker_id)
         .expect("context");
     assert_eq!(
         context.cwd.canonicalize().expect("cwd"),
@@ -881,12 +882,15 @@ async fn merge_in_progress_blocks_retry_followup_discard_and_thread_delete() {
     let (started, release) = rig.git.gate_merges();
     let handle = rig.handle.clone();
     let thread_id = rig.thread_id.clone();
-    let run_id = run.run_id.clone();
+    let worker_id = run.worker_id.clone();
     let merge_task = tokio::spawn(async move {
         handle
             .submit(envelope(
                 "merge-race",
-                Command::AgentTeamWorktreeMerge(AgentTeamWorktreeMergeParams { thread_id, run_id }),
+                Command::AgentTeamWorktreeMerge(AgentTeamWorktreeMergeParams {
+                    thread_id,
+                    worker_id,
+                }),
             ))
             .await
     });
@@ -896,9 +900,9 @@ async fn merge_in_progress_blocks_retry_followup_discard_and_thread_delete() {
         .handle
         .submit(envelope(
             "followup-during-merge",
-            Command::AgentTeamRunFollowup(AgentTeamRunFollowupParams {
+            Command::AgentTeamWorkerFollowup(AgentTeamWorkerFollowupParams {
                 thread_id: rig.thread_id.clone(),
-                run_id: run.run_id.clone(),
+                worker_id: run.worker_id.clone(),
                 text: "wait".to_owned(),
             }),
         ))
@@ -916,9 +920,9 @@ async fn merge_in_progress_blocks_retry_followup_discard_and_thread_delete() {
         .handle
         .submit(envelope(
             "retry-during-merge",
-            Command::AgentTeamRunRetry(AgentTeamRunRetryParams {
+            Command::AgentTeamWorkerRetry(AgentTeamWorkerRetryParams {
                 thread_id: rig.thread_id.clone(),
-                run_id: run.run_id.clone(),
+                worker_id: run.worker_id.clone(),
                 provider: None,
                 model: None,
                 reasoning_effort: None,
@@ -940,7 +944,7 @@ async fn merge_in_progress_blocks_retry_followup_discard_and_thread_delete() {
             "discard-during-merge",
             Command::AgentTeamWorktreeDiscard(AgentTeamWorktreeDiscardParams {
                 thread_id: rig.thread_id.clone(),
-                run_id: run.run_id.clone(),
+                worker_id: run.worker_id.clone(),
             }),
         ))
         .await;
@@ -1000,12 +1004,15 @@ async fn stale_agent_team_run_state_rejects_merge_finish_without_overwriting() {
     let (started, release) = rig.git.gate_merges();
     let handle = rig.handle.clone();
     let thread_id = rig.thread_id.clone();
-    let run_id = run.run_id.clone();
+    let worker_id = run.worker_id.clone();
     let merge_task = tokio::spawn(async move {
         handle
             .submit(envelope(
                 "merge-stale",
-                Command::AgentTeamWorktreeMerge(AgentTeamWorktreeMergeParams { thread_id, run_id }),
+                Command::AgentTeamWorktreeMerge(AgentTeamWorktreeMergeParams {
+                    thread_id,
+                    worker_id,
+                }),
             ))
             .await
     });
@@ -1013,8 +1020,8 @@ async fn stale_agent_team_run_state_rejects_merge_finish_without_overwriting() {
 
     rig.storage
         .execute_write(&format!(
-            "UPDATE proj_agent_team_runs SET status = 'cancelled' WHERE run_id = '{}'",
-            run.run_id
+            "UPDATE proj_agent_team_workers SET status = 'cancelled' WHERE worker_id = '{}'",
+            run.worker_id
         ))
         .await
         .expect("mutate run while merge is in flight");
@@ -1029,11 +1036,11 @@ async fn stale_agent_team_run_state_rejects_merge_finish_without_overwriting() {
 
     let stored = rig
         .storage
-        .get_agent_team_run(&run.run_id)
+        .get_agent_team_worker(&run.worker_id)
         .await
         .expect("lookup")
         .expect("run");
-    assert_eq!(stored.status, AgentTeamRunStatus::Cancelled);
+    assert_eq!(stored.status, AgentTeamWorkerStatus::Cancelled);
     assert_eq!(
         stored.worktree_merge_state,
         AgentTeamWorktreeMergeState::Pending,

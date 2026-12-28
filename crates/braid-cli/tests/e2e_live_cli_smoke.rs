@@ -500,8 +500,8 @@ async fn await_ready_providers(rpc: &mut Rpc) -> Value {
                 "session.hello",
                 json!({
                     "client_name": "e2e-live",
-                    "protocol_version": 4,
-                    "min_compatible_protocol": 4,
+                    "protocol_version": 5,
+                    "min_compatible_protocol": 5,
                 }),
                 deadline,
             )
@@ -510,7 +510,7 @@ async fn await_ready_providers(rpc: &mut Rpc) -> Value {
             !result["host"]["host_id"].as_str().unwrap_or("").is_empty(),
             "session.hello must expose a HostDescriptor: {result}"
         );
-        assert_eq!(result["host"]["protocol_version"], 4);
+        assert_eq!(result["host"]["protocol_version"], 5);
         let providers = result["host"]["available_providers"]
             .as_array()
             .expect("session.hello provider summaries");

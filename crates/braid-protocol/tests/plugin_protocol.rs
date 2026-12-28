@@ -1,6 +1,6 @@
 use serde_json::{Value, json};
 
-use braid_protocol::agent_team::{AgentTeamPolicy, AgentTeamRoleProfile, AgentTeamRunSummary};
+use braid_protocol::agent_team::{AgentTeamAgentProfile, AgentTeamPolicy, AgentTeamWorkerSummary};
 use braid_protocol::domain::ServerEvent;
 use braid_protocol::host::HostCapabilities;
 use braid_protocol::plugin::{
@@ -11,7 +11,7 @@ use braid_protocol::plugin::{
     PluginSettingType, PluginSettingsScope, PluginSettingsSectionContribution,
     PluginSettingsSectionMode, PluginStatus, PluginSummary, PluginUiTreeNode,
 };
-use braid_protocol::rpc::{AgentTeamPolicyUpdateParams, AgentTeamRunSpawnTarget};
+use braid_protocol::rpc::{AgentTeamPolicyUpdateParams, AgentTeamWorkerSpawnTarget};
 
 #[test]
 fn plugin_manifest_round_trips() {
@@ -94,8 +94,8 @@ fn plugin_manifest_round_trips() {
                 command: Some("node".into()),
                 args: vec!["server.js".into()],
             }],
-            roles: vec![braid_protocol::plugin::PluginRoleContribution {
-                role_id: "reviewer".into(),
+            agents: vec![braid_protocol::plugin::PluginAgentContribution {
+                agent_id: "reviewer".into(),
                 display_name: "Reviewer".into(),
                 can_delegate: true,
                 max_child_depth: 2,
@@ -369,7 +369,7 @@ fn plugin_enum_wire_values_round_trip() {
         ("thread:read", PluginCapability::ThreadRead),
         ("thread:wakeup", PluginCapability::ThreadWakeup),
         ("agent:spawn", PluginCapability::AgentSpawn),
-        ("role:orchestrate", PluginCapability::RoleOrchestrate),
+        ("agent:orchestrate", PluginCapability::AgentOrchestrate),
         ("worktree:manage", PluginCapability::WorktreeManage),
         ("approval:request", PluginCapability::ApprovalRequest),
         ("workspace:read", PluginCapability::WorkspaceRead),
@@ -708,55 +708,74 @@ fn plugin_setting_contribution_uses_renamed_wire_keys() {
 }
 
 #[test]
-fn legacy_agent_team_role_defaults_delegation_fields() {
-    let role: AgentTeamRoleProfile = serde_json::from_value(json!({
-        "role_id": "reviewer",
+fn legacy_agent_team_agent_defaults_delegation_fields() {
+    let agent: AgentTeamAgentProfile = serde_json::from_value(json!({
+        "agent_id": "reviewer",
         "display_name": "Reviewer"
     }))
-    .expect("legacy role must decode");
-    assert!(!role.can_delegate);
-    assert_eq!(role.max_child_depth, 0);
+    .expect("agent must decode");
+    assert_eq!(agent.agent_id, "reviewer");
+    assert!(!agent.can_delegate);
+    assert_eq!(agent.max_child_depth, 0);
 
-    let role: AgentTeamRoleProfile = serde_json::from_value(json!({
-        "role_id": "orchestrator",
+    let agent: AgentTeamAgentProfile = serde_json::from_value(json!({
+        "agent_id": "orchestrator",
         "display_name": "Orchestrator",
         "can_delegate": true,
         "max_child_depth": 2
     }))
-    .expect("role with delegation must decode");
-    assert!(role.can_delegate);
-    assert_eq!(role.max_child_depth, 2);
-    let back = serde_json::to_value(&role).unwrap();
+    .expect("agent with delegation must decode");
+    assert!(agent.can_delegate);
+    assert_eq!(agent.max_child_depth, 2);
+    let back = serde_json::to_value(&agent).unwrap();
+    assert_eq!(back["agent_id"], json!("orchestrator"));
+    assert!(back.get("role_id").is_none());
     assert_eq!(back["can_delegate"], json!(true));
     assert_eq!(back["max_child_depth"], json!(2));
 }
 
 #[test]
-fn legacy_agent_team_run_defaults_orchestrator_fields() {
-    let run: AgentTeamRunSummary = serde_json::from_value(json!({
-        "run_id": "run-1",
+fn legacy_agent_team_worker_defaults_orchestrator_fields() {
+    let worker: AgentTeamWorkerSummary = serde_json::from_value(json!({
+        "worker_id": "worker-1",
         "parent_thread_id": "thread-1"
     }))
-    .expect("legacy run must decode");
-    assert_eq!(run.parent_run_id, None);
-    assert_eq!(run.depth, 0);
-    assert!(!run.auto_feedback);
+    .expect("worker must decode");
+    assert_eq!(worker.worker_id, "worker-1");
+    assert_eq!(worker.parent_worker_id, None);
+    assert_eq!(worker.depth, 0);
+    assert!(!worker.auto_feedback);
+    assert!(worker.verification_results.is_empty());
+    assert_eq!(worker.routing_note, None);
+    assert_eq!(worker.total_usage, None);
+    assert!(!worker.consumed_by_wait);
+    assert_eq!(worker.short_id, "");
 
-    let run: AgentTeamRunSummary = serde_json::from_value(json!({
-        "run_id": "run-2",
+    let worker: AgentTeamWorkerSummary = serde_json::from_value(json!({
+        "worker_id": "worker-2",
         "parent_thread_id": "thread-1",
-        "parent_run_id": "run-1",
+        "parent_worker_id": "worker-1",
         "depth": 2,
-        "auto_feedback": true
+        "auto_feedback": true,
+        "short_id": "impl-2",
+        "routing_note": "Switched provider for heterogeneous review."
     }))
-    .expect("run with orchestrator fields must decode");
-    assert_eq!(run.parent_run_id.as_deref(), Some("run-1"));
-    assert_eq!(run.depth, 2);
-    assert!(run.auto_feedback);
-    let back = serde_json::to_value(&run).unwrap();
-    assert_eq!(back["parent_run_id"], json!("run-1"));
+    .expect("worker with orchestrator fields must decode");
+    assert_eq!(worker.parent_worker_id.as_deref(), Some("worker-1"));
+    assert_eq!(worker.depth, 2);
+    assert!(worker.auto_feedback);
+    assert_eq!(worker.short_id, "impl-2");
+    assert_eq!(
+        worker.routing_note.as_deref(),
+        Some("Switched provider for heterogeneous review.")
+    );
+    let back = serde_json::to_value(&worker).unwrap();
+    assert_eq!(back["worker_id"], json!("worker-2"));
+    assert_eq!(back["parent_worker_id"], json!("worker-1"));
     assert_eq!(back["depth"], json!(2));
     assert_eq!(back["auto_feedback"], json!(true));
+    assert!(back.get("run_id").is_none());
+    assert!(back.get("role_id").is_none());
 }
 
 #[test]
@@ -822,84 +841,71 @@ fn agent_team_policy_updated_event_round_trips_without_thread_scope() {
 
     let back: ServerEvent = serde_json::from_value(value).expect("policy update event must decode");
     assert_eq!(back, event);
-
-    let legacy: ServerEvent = serde_json::from_value(json!({
-        "type": "agent_team_policy_updated",
-        "thread_id": "thread-1",
-        "policy": { "max_concurrency": 2 }
-    }))
-    .expect("legacy thread-scoped policy event must still decode");
-    assert_eq!(
-        legacy,
-        ServerEvent::AgentTeamPolicyUpdated {
-            policy: AgentTeamPolicy {
-                max_concurrency: 2,
-                ..AgentTeamPolicy::default()
-            },
-        }
-    );
 }
 
 #[test]
-fn agent_team_role_scope_fields_are_removed_and_ignored() {
-    use braid_protocol::agent_team::AgentTeamRoleUpsertInput;
+fn agent_team_agent_scope_fields_are_removed_and_ignored() {
+    use braid_protocol::agent_team::AgentTeamAgentUpsertInput;
     use braid_protocol::rpc::{
-        AgentTeamRoleDeleteParams, AgentTeamRoleListParams, AgentTeamRolePreviewPromptParams,
-        AgentTeamRolePreviewPromptResult, AgentTeamRoleResetParams,
+        AgentTeamAgentDeleteParams, AgentTeamAgentListParams, AgentTeamAgentPreviewPromptParams,
+        AgentTeamAgentPreviewPromptResult, AgentTeamAgentResetParams,
     };
 
-    let upsert: AgentTeamRoleUpsertInput = serde_json::from_value(json!({
-        "role_id": "reviewer",
+    let upsert: AgentTeamAgentUpsertInput = serde_json::from_value(json!({
+        "agent_id": "reviewer",
         "scope_kind": "project",
         "scope_id": "proj-1"
     }))
     .expect("legacy scope fields must be ignored");
-    assert_eq!(upsert.role_id, "reviewer");
+    assert_eq!(upsert.agent_id, "reviewer");
     let back = serde_json::to_value(&upsert).expect("upsert must serialize");
+    assert_eq!(back["agent_id"], json!("reviewer"));
+    assert!(back.get("role_id").is_none());
     assert!(back.get("scope_kind").is_none());
     assert!(back.get("scope_id").is_none());
 
-    let list: AgentTeamRoleListParams = serde_json::from_value(json!({
+    let list: AgentTeamAgentListParams = serde_json::from_value(json!({
         "project_id": "proj-1",
         "thread_id": "thread-1"
     }))
     .expect("legacy list scope params must be ignored");
     assert_eq!(serde_json::to_value(&list).unwrap(), json!({}));
 
-    let reset: AgentTeamRoleResetParams = serde_json::from_value(json!({
+    let reset: AgentTeamAgentResetParams = serde_json::from_value(json!({
         "scope_kind": "global",
-        "role_id": "reviewer"
+        "agent_id": "reviewer"
     }))
     .expect("legacy reset scope params must be ignored");
-    assert_eq!(reset.role_id.as_deref(), Some("reviewer"));
+    assert_eq!(reset.agent_id.as_deref(), Some("reviewer"));
     assert_eq!(
         serde_json::to_value(&reset).unwrap(),
-        json!({ "role_id": "reviewer" })
+        json!({ "agent_id": "reviewer" })
     );
 
-    let delete: AgentTeamRoleDeleteParams = serde_json::from_value(json!({
+    let delete: AgentTeamAgentDeleteParams = serde_json::from_value(json!({
         "scope_kind": "thread",
         "scope_id": "thread-1",
-        "role_id": "custom"
+        "agent_id": "custom"
     }))
     .expect("legacy delete scope params must be ignored");
     assert_eq!(
         serde_json::to_value(&delete).unwrap(),
-        json!({ "role_id": "custom" })
+        json!({ "agent_id": "custom" })
     );
 
-    let preview: AgentTeamRolePreviewPromptParams = serde_json::from_value(json!({
+    let preview: AgentTeamAgentPreviewPromptParams = serde_json::from_value(json!({
         "project_id": "proj-1",
         "thread_id": "thread-1",
-        "role_id": "reviewer"
+        "agent_id": "reviewer"
     }))
     .expect("legacy preview scope params must be ignored");
     let back = serde_json::to_value(&preview).expect("preview params must serialize");
     assert!(back.get("project_id").is_none());
     assert!(back.get("thread_id").is_none());
+    assert_eq!(back["agent_id"], json!("reviewer"));
 
-    let result: AgentTeamRolePreviewPromptResult =
-        serde_json::from_value(json!({ "role_id": "reviewer", "prompt_source": "global" }))
+    let result: AgentTeamAgentPreviewPromptResult =
+        serde_json::from_value(json!({ "agent_id": "reviewer", "prompt_source": "global" }))
             .expect("legacy prompt_source must be ignored");
     assert!(
         serde_json::to_value(&result)
@@ -908,16 +914,16 @@ fn agent_team_role_scope_fields_are_removed_and_ignored() {
             .is_none()
     );
 
-    let role: AgentTeamRoleProfile = serde_json::from_value(json!({
-        "role_id": "reviewer",
+    let agent: AgentTeamAgentProfile = serde_json::from_value(json!({
+        "agent_id": "reviewer",
         "display_name": "Reviewer",
         "system_prompt": "custom",
         "prompt_source": "global",
         "inherited_from": "builtin"
     }))
     .expect("legacy scope provenance fields must be ignored");
-    assert_eq!(role.system_prompt, "custom");
-    let back = serde_json::to_value(&role).expect("role must serialize");
+    assert_eq!(agent.system_prompt, "custom");
+    let back = serde_json::to_value(&agent).expect("agent must serialize");
     assert!(back.get("prompt_source").is_none());
     assert!(back.get("inherited_from").is_none());
 }
@@ -948,19 +954,46 @@ fn agent_team_policy_update_and_spawn_target_default_new_options_to_none() {
             .is_none()
     );
 
-    let target: AgentTeamRunSpawnTarget = serde_json::from_value(json!({
+    let target: AgentTeamWorkerSpawnTarget = serde_json::from_value(json!({
         "task_packet": {}
     }))
     .unwrap();
     assert_eq!(target.auto_feedback, None);
-    let target: AgentTeamRunSpawnTarget = serde_json::from_value(json!({
+    assert_eq!(target.isolation_mode, None);
+    let target: AgentTeamWorkerSpawnTarget = serde_json::from_value(json!({
+        "agent_id": "implementer",
         "auto_feedback": true,
-        "task_packet": {}
+        "isolation_mode": "isolated_worktree",
+        "task_packet": {
+            "goal": "implement cursor export",
+            "upstream_worker_ids": ["w-1"],
+            "parent_context_mode": "summary_and_pinned_artifacts",
+            "handoff_digest": "sha256:abc",
+            "artifact_refs": ["artifact-1"],
+            "attachment_ids": ["att-1"],
+            "workspace_from_worker_id": "w-1"
+        }
     }))
     .unwrap();
+    assert_eq!(target.agent_id.as_deref(), Some("implementer"));
     assert_eq!(target.auto_feedback, Some(true));
     assert_eq!(
-        serde_json::to_value(AgentTeamRunSpawnTarget::default()).unwrap()["auto_feedback"],
+        target.isolation_mode,
+        Some(braid_protocol::AgentTeamIsolationMode::IsolatedWorktree)
+    );
+    assert_eq!(target.task_packet.upstream_worker_ids, vec!["w-1"]);
+    assert_eq!(
+        target.task_packet.parent_context_mode,
+        braid_protocol::AgentTeamParentContextMode::SummaryAndPinnedArtifacts
+    );
+    assert_eq!(
+        target.task_packet.workspace_from_worker_id.as_deref(),
+        Some("w-1")
+    );
+    assert_eq!(target.task_packet.artifact_refs, vec!["artifact-1"]);
+    assert_eq!(target.task_packet.attachment_ids, vec!["att-1"]);
+    assert_eq!(
+        serde_json::to_value(AgentTeamWorkerSpawnTarget::default()).unwrap()["auto_feedback"],
         Value::Null
     );
 }
@@ -1036,7 +1069,7 @@ fn generated_plugin_bindings_match_wire_names() {
     );
     assert!(
         bindings.contains(
-            "export type PluginCapability = \"thread:read\" | \"thread:wakeup\" | \"agent:spawn\" | \"role:orchestrate\" | \"worktree:manage\" | \"approval:request\" | \"workspace:read\" | \"storage:own\" | \"settings:own\" | \"mcp:register\" | \"notifications:show\" | \"providers:read\" | \"unknown\";"
+            "export type PluginCapability = \"thread:read\" | \"thread:wakeup\" | \"agent:spawn\" | \"agent:orchestrate\" | \"worktree:manage\" | \"approval:request\" | \"workspace:read\" | \"storage:own\" | \"settings:own\" | \"mcp:register\" | \"notifications:show\" | \"providers:read\" | \"unknown\";"
         ),
         "capability TS union must match wire strings and end with unknown"
     );
@@ -1091,7 +1124,7 @@ fn generated_plugin_bindings_match_wire_names() {
     );
     assert!(
         bindings.contains(
-            "export type PluginContributions = { panels: Array<PluginPanelContribution>, settings: Array<PluginSettingContribution>, settings_sections: Array<PluginSettingsSectionContribution>, composer_mentions: Array<string>, commands: Array<PluginCommandContribution>, mcp_servers: Array<PluginMcpServerContribution>, roles: Array<PluginRoleContribution>, skills: Array<PluginSkillContribution>, };"
+            "export type PluginContributions = { panels: Array<PluginPanelContribution>, settings: Array<PluginSettingContribution>, settings_sections: Array<PluginSettingsSectionContribution>, composer_mentions: Array<string>, commands: Array<PluginCommandContribution>, mcp_servers: Array<PluginMcpServerContribution>, agents: Array<PluginAgentContribution>, skills: Array<PluginSkillContribution>, };"
         ),
         "contributions TS type must include skills"
     );

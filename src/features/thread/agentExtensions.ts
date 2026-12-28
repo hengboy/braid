@@ -6,30 +6,79 @@ import type {
 
 /** One inline composer pill: a skill/command extension or a mention. */
 export type ComposerPill = {
-  kind: AgentExtensionKind | "role" | "mention" | "agent" | "file";
+  kind:
+    | AgentExtensionKind
+    | "team_agent"
+    | "playbook"
+    | "worker"
+    | "artifact"
+    | "mention"
+    | "file";
   name: string;
+  /** Visible pill label when it differs from the stored name. */
+  label?: string;
   description?: string;
   source?: AgentExtensionSource;
   invocation?: string;
-  /** Raw token inserted verbatim, used by plugin-contributed mentions. */
+  /** Raw token inserted verbatim, used by mentions and references. */
   token?: string;
-  /** Agent tool bound to an Agent Team role or run, shown as the pill icon. */
+  /** Provider backing a Team Agent or Agent Worker, shown as the pill icon. */
   provider?: string;
 };
 
+/** Mention kinds that persist across a composer remount. */
+export type ComposerMentionKind = "agent" | "playbook" | "worker";
+
 /** Mention pills persisted with a draft, separate from provider extensions. */
-export type ComposerMention =
-  | {
-      kind: "role";
-      name: string;
-      provider?: string;
-    }
-  | {
-      kind: "agent";
-      name: string;
-      token: string;
-      provider?: string;
-    };
+export type ComposerMention = {
+  kind: ComposerMentionKind;
+  name: string;
+  token: string;
+  label?: string;
+  provider?: string;
+};
+
+/** Token prefixes reserved by non-agent mention namespaces. */
+export const RESERVED_MENTION_PREFIXES: readonly string[] = [
+  "worker:",
+  "skill:",
+  "command:",
+  "mention:",
+];
+
+/**
+ * Whether an Agent Team agent or playbook id is safe to form a bare `@<id>`
+ * token without colliding with another mention namespace.
+ */
+export function isValidAgentTeamMentionId(id: string): boolean {
+  const trimmed = id.trim();
+  if (trimmed.length === 0 || trimmed.startsWith("@")) {
+    return false;
+  }
+  if (trimmed.includes(":")) {
+    return false;
+  }
+  if (RESERVED_MENTION_PREFIXES.some((prefix) => trimmed.startsWith(prefix))) {
+    return false;
+  }
+  return !/\s/.test(trimmed);
+}
+
+/**
+ * Claims a bare mention token once, rejecting duplicates and identifiers that
+ * collide with another namespace. Deterministic callers visit higher-priority
+ * groups first, so the first owner wins.
+ */
+export function claimMentionToken(
+  claimed: Set<string>,
+  token: string,
+): boolean {
+  if (claimed.has(token)) {
+    return false;
+  }
+  claimed.add(token);
+  return true;
+}
 
 /**
  * The `@query` token currently being typed at the caret.
@@ -74,7 +123,7 @@ export function filterAgentExtensions(
 export function insertExtensionToken(
   text: string,
   trigger: ExtensionTrigger,
-  entry: ComposerPill,
+  entry: Pick<ComposerPill, "kind" | "name" | "token" | "label">,
 ): { text: string; caret: number } {
   const end = trigger.start + 1 + trigger.query.length;
   const rest = text.slice(end);

@@ -1,5 +1,6 @@
 import type {
-  AgentTeamRoleProfile,
+  AgentTeamAgentProfile,
+  AgentTeamPlaybookDefinition,
   AttachmentInfo,
   AuthTokenInfo,
   CheckpointRecord,
@@ -18,6 +19,7 @@ import type {
   QuickActionsResponse,
   RemoteHostSummary,
   Thread,
+  ThreadArtifact,
   ThreadSearchResponse,
   Turn,
   UsageSummary,
@@ -142,24 +144,47 @@ export const threadKeys = {
     ),
 };
 
-/** Agent Team role and child-run queries for one host. */
+/** Agent Team agent, playbook and worker queries for one host. */
 export const agentTeamKeys = {
   all: (hostId: HostId): BraidQueryKey => [hostId, "agent_team"],
-  roles: (
+  agents: (
     hostId: HostId,
     client?: HttpClient,
-  ): QueryDescriptor<AgentTeamRoleProfile[]> =>
-    descriptor([hostId, "agent_team", "roles"], async () =>
-      requireClient(client).listAgentTeamRoles(),
+  ): QueryDescriptor<AgentTeamAgentProfile[]> =>
+    descriptor([hostId, "agent_team", "agents"], async () =>
+      requireClient(client).listAgentTeamAgents(),
     ),
-  runDiff: (
+  playbooks: (
+    hostId: HostId,
+    client?: HttpClient,
+  ): QueryDescriptor<AgentTeamPlaybookDefinition[]> =>
+    descriptor([hostId, "agent_team", "playbooks"], async () =>
+      requireClient(client).listAgentTeamPlaybooks(),
+    ),
+  workerDiff: (
     hostId: HostId,
     threadId: string,
-    runId: string,
+    workerId: string,
     client?: HttpClient,
   ): QueryDescriptor<PaginatedDiffResponse> =>
-    descriptor([hostId, "agent_team", "run-diff", threadId, runId], async () =>
-      requireClient(client).getAgentTeamRunDiff(threadId, runId),
+    descriptor(
+      [hostId, "agent_team", "worker-diff", threadId, workerId],
+      async () =>
+        requireClient(client).getAgentTeamWorkerDiff(threadId, workerId),
+    ),
+};
+
+/** Persisted thread artifact queries of one thread. */
+export const threadArtifactKeys = {
+  all: (hostId: HostId, threadId?: string): BraidQueryKey =>
+    listPrefix(hostId, "thread_artifact", threadId),
+  list: (
+    hostId: HostId,
+    threadId: string,
+    client?: HttpClient,
+  ): QueryDescriptor<ThreadArtifact[]> =>
+    descriptor([hostId, "thread_artifact", "list", threadId], async () =>
+      requireClient(client).listThreadArtifacts(threadId),
     ),
 };
 

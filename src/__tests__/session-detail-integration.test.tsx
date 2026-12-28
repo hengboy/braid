@@ -571,7 +571,9 @@ function seedThread(
     subagents,
     background_tasks: [],
     activities: [],
-    agent_team_runs: [],
+    agent_team_workers: [],
+    agent_team_playbook_runs: [],
+    thread_artifacts: [],
     replay_truncated: false,
     turns_truncated: false,
   };

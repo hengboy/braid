@@ -134,7 +134,7 @@ export function DetailContentsSection({
   const skills = contributions?.skills ?? [];
   const mcpServers = contributions?.mcp_servers ?? [];
   const panels = contributions?.panels ?? [];
-  const roles = contributions?.roles ?? [];
+  const agents = contributions?.agents ?? [];
   const settingsPages = pluginSettingsPages(plugin);
   const active = plugin.installed && plugin.enabled;
   const inactiveLabel = !plugin.installed
@@ -324,13 +324,13 @@ export function DetailContentsSection({
 
       <div id={detailAnchorId("extensions")} className="mt-[17px] scroll-mt-14">
         <DetailGroupHead
-          title={t("Roles & panels")}
-          count={panels.length + settingsPages.length + roles.length}
+          title={t("Agents & panels")}
+          count={panels.length + settingsPages.length + agents.length}
         />
         {panels.length === 0 &&
         settingsPages.length === 0 &&
-        roles.length === 0 ? (
-          <GroupEmpty>{t("No panels, settings pages or roles.")}</GroupEmpty>
+        agents.length === 0 ? (
+          <GroupEmpty>{t("No panels, settings pages or agents.")}</GroupEmpty>
         ) : (
           <>
             {panels.length > 0 ? (
@@ -425,39 +425,39 @@ export function DetailContentsSection({
                 </div>
               </div>
             ) : null}
-            {roles.length > 0 ? (
+            {agents.length > 0 ? (
               <div className="mb-1">
-                <SubgroupTitle title={t("Roles")} count={roles.length} />
+                <SubgroupTitle title={t("Team Agents")} count={agents.length} />
                 <div className={CARD_CLASS}>
-                  {roles.map((role) => (
+                  {agents.map((agent) => (
                     <div
-                      key={role.role_id}
+                      key={agent.agent_id}
                       className={cn(CARD_ROW_CLASS, "items-start")}
                     >
                       <div className="min-w-0 flex-1">
                         <div className="flex flex-wrap items-center gap-1.5 text-[12.5px] font-semibold text-foreground">
-                          <span>{role.display_name}</span>
+                          <span>{agent.display_name}</span>
                           <code className="font-mono text-[10.5px] font-normal text-muted-foreground/75">
-                            {role.role_id}
+                            {agent.agent_id}
                           </code>
-                          {role.can_delegate ? (
+                          {agent.can_delegate ? (
                             <Badge
                               tone="info"
                               className="rounded-full px-1.5 py-[2px] text-3xs leading-none font-medium"
                             >
                               {t("Can delegate · depth {depth}", {
-                                depth: role.max_child_depth,
+                                depth: agent.max_child_depth,
                               })}
                             </Badge>
                           ) : null}
                         </div>
-                        {role.system_prompt ? (
+                        {agent.system_prompt ? (
                           <div className={cn(CARD_META_CLASS, "line-clamp-2")}>
-                            {role.system_prompt}
+                            {agent.system_prompt}
                           </div>
                         ) : null}
                       </div>
-                      {role.can_delegate ? null : (
+                      {agent.can_delegate ? null : (
                         <span className="shrink-0 text-2xs whitespace-nowrap text-muted-foreground/75">
                           {t("No delegation")}
                         </span>

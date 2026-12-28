@@ -1,82 +1,96 @@
-//! Agent Team role registry, global profile resolution, heterogeneous provider routing and
-//! immutable host guardrail prompt composition.
+//! Agent Team agent registry, permission matrix, heterogeneous provider routing and immutable
+//! host guardrail prompt composition.
+//!
+//! Built-in agent metadata and prompts have exactly one source of truth here in host core. The
+//! storage layer only persists sparse override columns for routing, so built-in names, permission
+//! capabilities, delegation limits and prompts cannot diverge between host, plugin and marketplace.
 
 use std::collections::{BTreeSet, HashMap};
 
 use braid_protocol::agent_team::{
-    AgentTeamIsolationMode, AgentTeamPermissionPolicy, AgentTeamRoleProfile, AgentTeamTaskPacket,
+    AgentTeamAgentProfile, AgentTeamIsolationMode, AgentTeamPermissionPolicy, AgentTeamTaskPacket,
 };
+use braid_protocol::domain::PermissionMode;
 use braid_protocol::host::{ModelDescriptor, ProviderHealthStatus, ProviderSummary};
-use braid_protocol::rpc::AgentTeamRolePreviewPromptResult;
+use braid_protocol::rpc::AgentTeamAgentPreviewPromptResult;
 
 use crate::error::CoreError;
 use crate::ports::ProviderRegistry;
-use crate::storage::{AgentTeamRoleProfileRecord, Storage};
+use crate::runtime::agent_team_playbooks::BUILTIN_PLAYBOOK_IDS;
+use crate::storage::{AgentTeamAgentProfileRecord, Storage};
 
-/// Built-in read-only research and codebase exploration role identifier.
-pub const BUILTIN_ROLE_SCOUT: &str = "scout";
+/// Built-in read-only research and codebase exploration agent identifier.
+pub const BUILTIN_AGENT_SCOUT: &str = "scout";
 
-/// Built-in scoped implementation role identifier.
-pub const BUILTIN_ROLE_IMPLEMENTER: &str = "implementer";
+/// Built-in scoped implementation agent identifier.
+pub const BUILTIN_AGENT_IMPLEMENTER: &str = "implementer";
 
-/// Built-in independent read-only verification and review role identifier.
-pub const BUILTIN_ROLE_REVIEWER: &str = "reviewer";
+/// Built-in independent read-only verification and review agent identifier.
+pub const BUILTIN_AGENT_REVIEWER: &str = "reviewer";
 
-/// Built-in cross-agent workflow coordinator role identifier.
-pub const BUILTIN_ROLE_ORCHESTRATOR: &str = "orchestrator";
+/// Built-in cross-agent workflow coordinator agent identifier.
+pub const BUILTIN_AGENT_ORCHESTRATOR: &str = "orchestrator";
 
-/// Ordered list of all built-in Agent Team role identifiers.
-pub const BUILTIN_ROLE_IDS: [&str; 4] = [
-    BUILTIN_ROLE_SCOUT,
-    BUILTIN_ROLE_IMPLEMENTER,
-    BUILTIN_ROLE_REVIEWER,
-    BUILTIN_ROLE_ORCHESTRATOR,
+/// Ordered list of all built-in Agent Team agent identifiers.
+pub const BUILTIN_AGENT_IDS: [&str; 4] = [
+    BUILTIN_AGENT_SCOUT,
+    BUILTIN_AGENT_IMPLEMENTER,
+    BUILTIN_AGENT_REVIEWER,
+    BUILTIN_AGENT_ORCHESTRATOR,
 ];
+
+/// Reserved mention namespace prefixes that a custom agent identifier must never claim.
+pub const RESERVED_AGENT_ID_PREFIXES: [&str; 3] = ["worker", "skill", "command"];
 
 /// Fallback provider identifier used when no provider summaries are available.
 const FALLBACK_PROVIDER_ID: &str = "codex";
 /// Fallback model identifier used when a provider exposes no model descriptors.
 const FALLBACK_MODEL_ID: &str = "default";
 
-/// Default system prompt for the built-in `scout` role.
+/// Default system prompt for the built-in `scout` agent.
 pub const DEFAULT_SCOUT_PROMPT: &str = "\
 You are a read-only codebase scout. Inspect files, symbols, call chains and tests strictly within \
 the assigned read scope without modifying any files. Return concise findings backed by exact file \
-paths, line numbers and verified facts, and highlight any unresolved gaps.";
+paths, line numbers and verified facts, and highlight any unresolved gaps. End your final reply \
+with a structured line `VERDICT: done|blocked|gap`.";
 
-/// Default system prompt for the built-in `implementer` role.
+/// Default system prompt for the built-in `implementer` agent.
 pub const DEFAULT_IMPLEMENTER_PROMPT: &str = "\
 You are a scoped coding implementer. Deliver only the unit described in the task packet, stay \
 within the authorized write scope, run the requested verification commands and report concrete \
-empirical evidence alongside any remaining open items.";
+empirical evidence alongside any remaining open items. End your final reply with a structured line \
+`VERDICT: done|blocked|gap`.";
 
-/// Default system prompt for the built-in `reviewer` role.
+/// Default system prompt for the built-in `reviewer` agent.
 pub const DEFAULT_REVIEWER_PROMPT: &str = "\
 You are an independent read-only reviewer. Audit the changes against requirements, architecture \
 boundaries, edge cases, regressions and test coverage without editing repository files. Return a \
-clear verdict with actionable, file-cited findings or explicit verification of soundness.";
+clear verdict with actionable, file-cited findings or explicit verification of soundness. End your \
+final reply with a structured line `VERDICT: approved|changes_requested|blocked`.";
 
-/// Default system prompt for the built-in `orchestrator` role.
+/// Default system prompt for the built-in `orchestrator` agent.
 pub const DEFAULT_ORCHESTRATOR_PROMPT: &str = "\
 You are a cross-agent workflow orchestrator working inside one Braid thread. Analyze the assigned \
-goal, decompose it into independent units, and call agent_team_list_roles to inspect the available \
-roles and remaining concurrency slots. Delegate each unit to the role that matches its specialty \
-through agent_team_spawn: scout for read-only research and codebase exploration, implementer for scoped \
-implementation work, and reviewer for independent cross-review and verification. Prefer distinct \
-providers when a role requests heterogeneous routing. Collect every child result with agent_team_wait, \
-check their evidence for gaps or conflicting claims, and request follow-up work only when a real \
-gap remains. You may delegate one layer of child runs only and must never attempt recursive \
-delegation past the host-enforced depth limit. When all child runs settle, synthesize and verify \
-their outputs into one coherent final answer and return it to the lead session.";
+goal, decompose it into independent units, and call agent_team_list_agents to inspect the available \
+agents and remaining concurrency slots. Delegate each unit to the agent that matches its specialty \
+through agent_team_spawn: scout for read-only research and codebase exploration, \
+implementer for scoped implementation work, and reviewer for independent cross-review and \
+verification. Prefer distinct providers when an agent requests heterogeneous routing. Collect every \
+child result with agent_team_wait, check their evidence for gaps or conflicting claims, and request \
+follow-up work only when a real gap remains. You may delegate one layer of child workers only and \
+must never attempt recursive delegation past the host-enforced depth limit. When all child workers \
+settle, synthesize and verify their outputs into one coherent final answer and return it to the \
+lead session. End your final reply with a structured line `VERDICT: done|blocked|gap`.";
 
-/// Default fallback prompt for custom roles that have no explicit system prompt yet.
-pub const DEFAULT_CUSTOM_ROLE_PROMPT: &str = "\
+/// Default fallback prompt for custom agents that have no explicit system prompt yet.
+pub const DEFAULT_CUSTOM_AGENT_PROMPT: &str = "\
 You are a specialized Agent Team leaf agent. Execute the assigned task packet accurately within \
-the declared permission and workspace boundaries and return structured evidence.";
+the declared permission and workspace boundaries and return structured evidence. End your final \
+reply with a structured line `VERDICT: done|blocked|gap`.";
 
-/// Immutable spec for one built-in Agent Team role.
-struct BuiltinRoleSpec {
-    role_id: &'static str,
+/// Immutable spec for one built-in Agent Team agent.
+struct BuiltinAgentSpec {
+    agent_id: &'static str,
     display_name: &'static str,
     permission_policy: AgentTeamPermissionPolicy,
     prefer_heterogeneous: bool,
@@ -85,9 +99,9 @@ struct BuiltinRoleSpec {
     system_prompt: &'static str,
 }
 
-const BUILTIN_ROLE_SPECS: [BuiltinRoleSpec; 4] = [
-    BuiltinRoleSpec {
-        role_id: BUILTIN_ROLE_SCOUT,
+const BUILTIN_AGENT_SPECS: [BuiltinAgentSpec; 4] = [
+    BuiltinAgentSpec {
+        agent_id: BUILTIN_AGENT_SCOUT,
         display_name: "Scout",
         permission_policy: AgentTeamPermissionPolicy::ReadOnly,
         prefer_heterogeneous: false,
@@ -95,8 +109,8 @@ const BUILTIN_ROLE_SPECS: [BuiltinRoleSpec; 4] = [
         max_child_depth: 0,
         system_prompt: DEFAULT_SCOUT_PROMPT,
     },
-    BuiltinRoleSpec {
-        role_id: BUILTIN_ROLE_IMPLEMENTER,
+    BuiltinAgentSpec {
+        agent_id: BUILTIN_AGENT_IMPLEMENTER,
         display_name: "Implementer",
         permission_policy: AgentTeamPermissionPolicy::AutoWrite,
         prefer_heterogeneous: false,
@@ -104,8 +118,8 @@ const BUILTIN_ROLE_SPECS: [BuiltinRoleSpec; 4] = [
         max_child_depth: 0,
         system_prompt: DEFAULT_IMPLEMENTER_PROMPT,
     },
-    BuiltinRoleSpec {
-        role_id: BUILTIN_ROLE_REVIEWER,
+    BuiltinAgentSpec {
+        agent_id: BUILTIN_AGENT_REVIEWER,
         display_name: "Reviewer",
         permission_policy: AgentTeamPermissionPolicy::ReadOnly,
         prefer_heterogeneous: true,
@@ -113,8 +127,8 @@ const BUILTIN_ROLE_SPECS: [BuiltinRoleSpec; 4] = [
         max_child_depth: 0,
         system_prompt: DEFAULT_REVIEWER_PROMPT,
     },
-    BuiltinRoleSpec {
-        role_id: BUILTIN_ROLE_ORCHESTRATOR,
+    BuiltinAgentSpec {
+        agent_id: BUILTIN_AGENT_ORCHESTRATOR,
         display_name: "Orchestrator",
         permission_policy: AgentTeamPermissionPolicy::ReadOnly,
         prefer_heterogeneous: false,
@@ -133,17 +147,17 @@ pub struct ResolvedProviderChoice {
     pub heterogeneous_note: Option<String>,
 }
 
-/// Return whether `role_id` identifies one of the three built-in Agent Team roles.
-pub fn is_builtin_role(role_id: &str) -> bool {
-    BUILTIN_ROLE_IDS.contains(&role_id)
+/// Return whether `agent_id` identifies one of the built-in Agent Team agents.
+pub fn is_builtin_agent(agent_id: &str) -> bool {
+    BUILTIN_AGENT_IDS.contains(&agent_id)
 }
 
-/// Validate that an Agent Team role identifier matches `^[a-z0-9_-]{2,32}$`.
-pub fn validate_role_id(role_id: &str) -> Result<(), CoreError> {
-    let bytes = role_id.as_bytes();
+/// Validate that an Agent Team agent identifier matches `^[a-z0-9_-]{2,32}$`.
+pub fn validate_agent_id(agent_id: &str) -> Result<(), CoreError> {
+    let bytes = agent_id.as_bytes();
     if !(2..=32).contains(&bytes.len()) {
         return Err(CoreError::InvalidInput(format!(
-            "agent_team role_id `{role_id}` must be 2 to 32 characters matching [a-z0-9_-]"
+            "agent_team agent_id `{agent_id}` must be 2 to 32 characters matching [a-z0-9_-]"
         )));
     }
     if !bytes
@@ -151,84 +165,114 @@ pub fn validate_role_id(role_id: &str) -> Result<(), CoreError> {
         .all(|byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-'))
     {
         return Err(CoreError::InvalidInput(format!(
-            "agent_team role_id `{role_id}` must contain only lowercase ASCII letters, digits, `_` or `-`"
+            "agent_team agent_id `{agent_id}` must contain only lowercase ASCII letters, digits, `_` or `-`"
+        )));
+    }
+    if BUILTIN_PLAYBOOK_IDS.contains(&agent_id) {
+        return Err(CoreError::InvalidInput(format!(
+            "agent_team agent_id `{agent_id}` conflicts with a built-in Playbook"
+        )));
+    }
+    if RESERVED_AGENT_ID_PREFIXES
+        .iter()
+        .any(|prefix| agent_id.starts_with(prefix))
+    {
+        return Err(CoreError::InvalidInput(format!(
+            "agent_team agent_id `{agent_id}` uses a reserved mention prefix (worker, skill, command)"
         )));
     }
     Ok(())
 }
 
-/// Resolve every built-in and custom Agent Team role profile from persisted global records.
+/// Validate one custom agent identifier against the shared mention namespace.
+///
+/// Custom identifiers cannot reuse a built-in agent id, a built-in playbook id or a reserved
+/// mention prefix (`worker`, `skill`, `command`).
+pub fn validate_custom_agent_id(agent_id: &str) -> Result<(), CoreError> {
+    validate_agent_id(agent_id)?;
+    if is_builtin_agent(agent_id) {
+        return Err(CoreError::InvalidInput(format!(
+            "agent_team agent_id `{agent_id}` conflicts with a built-in Agent"
+        )));
+    }
+    Ok(())
+}
+
+/// Resolve every built-in and custom Agent Team agent profile from persisted global records.
 ///
 /// Unset `provider` or `model` fields fall back to a healthy installed provider and model from
-/// `summaries`. Built-in roles always keep their fixed display name, permission policy,
+/// `summaries`. Built-in agents always keep their fixed display name, permission capability,
 /// delegation rules and default system prompt regardless of stored overrides.
-pub fn resolve_effective_roles(
-    records: &[AgentTeamRoleProfileRecord],
+pub fn resolve_effective_agents(
+    records: &[AgentTeamAgentProfileRecord],
     summaries: &[ProviderSummary],
-) -> Vec<AgentTeamRoleProfile> {
-    let records_by_role = index_global_records(records);
-    let mut custom_role_ids = BTreeSet::new();
-    for role_id in records_by_role.keys() {
-        if !is_builtin_role(role_id) {
-            custom_role_ids.insert(role_id.as_str());
+) -> Vec<AgentTeamAgentProfile> {
+    let records_by_agent = index_global_records(records);
+    let mut custom_agent_ids = BTreeSet::new();
+    for agent_id in records_by_agent.keys() {
+        if !is_builtin_agent(agent_id) {
+            custom_agent_ids.insert(agent_id.as_str());
         }
     }
 
-    let mut profiles = Vec::with_capacity(BUILTIN_ROLE_SPECS.len() + custom_role_ids.len());
-    for spec in &BUILTIN_ROLE_SPECS {
-        profiles.push(build_role_profile(
-            spec.role_id,
+    let mut profiles = Vec::with_capacity(BUILTIN_AGENT_SPECS.len() + custom_agent_ids.len());
+    for spec in &BUILTIN_AGENT_SPECS {
+        profiles.push(build_agent_profile(
+            spec.agent_id,
             Some(spec),
-            records_by_role.get(spec.role_id).copied(),
+            records_by_agent.get(spec.agent_id).copied(),
             summaries,
         ));
     }
-    for role_id in custom_role_ids {
-        profiles.push(build_role_profile(
-            role_id,
+    for agent_id in custom_agent_ids {
+        profiles.push(build_agent_profile(
+            agent_id,
             None,
-            records_by_role.get(role_id).copied(),
+            records_by_agent.get(agent_id).copied(),
             summaries,
         ));
     }
     profiles
 }
 
-/// Resolve one effective Agent Team role profile from persisted global records, if it exists.
-pub fn resolve_effective_role(
-    role_id: &str,
-    records: &[AgentTeamRoleProfileRecord],
+/// Resolve one effective Agent Team agent profile from persisted global records, if it exists.
+pub fn resolve_effective_agent(
+    agent_id: &str,
+    records: &[AgentTeamAgentProfileRecord],
     summaries: &[ProviderSummary],
-) -> Option<AgentTeamRoleProfile> {
-    let records_by_role = index_global_records(records);
-    let record = records_by_role.get(role_id).copied();
-    let spec = builtin_spec(role_id);
+) -> Option<AgentTeamAgentProfile> {
+    let records_by_agent = index_global_records(records);
+    let record = records_by_agent.get(agent_id).copied();
+    let spec = builtin_spec(agent_id);
     if spec.is_none() && record.is_none() {
         return None;
     }
-    Some(build_role_profile(role_id, spec, record, summaries))
+    Some(build_agent_profile(agent_id, spec, record, summaries))
 }
 
-/// Strip built-in prompt content from a role profile before returning it to clients.
-pub fn public_role_profile(mut role: AgentTeamRoleProfile) -> AgentTeamRoleProfile {
-    if role.builtin {
-        role.system_prompt.clear();
+/// Strip built-in prompt content from an agent profile before returning it to clients.
+pub fn public_agent_profile(mut agent: AgentTeamAgentProfile) -> AgentTeamAgentProfile {
+    if agent.builtin {
+        agent.system_prompt.clear();
     }
-    role
+    agent
 }
 
-/// Load persisted global overrides from storage and resolve every effective role profile.
-pub async fn load_effective_roles(
+/// Load persisted global overrides from storage and resolve every effective agent profile.
+pub async fn load_effective_agents(
     storage: &Storage,
     providers: &dyn ProviderRegistry,
-) -> Result<Vec<AgentTeamRoleProfile>, CoreError> {
-    let records = storage.list_agent_team_role_profiles().await?;
+) -> Result<Vec<AgentTeamAgentProfile>, CoreError> {
+    let records = storage.list_agent_team_agent_profiles().await?;
     let summaries = providers.summaries();
-    Ok(resolve_effective_roles(&records, &summaries))
+    Ok(resolve_effective_agents(&records, &summaries))
 }
 
 /// Select a provider/model pair, preferring a healthy heterogeneous provider when requested and
 /// `preferred_provider` appears in `avoid_providers`.
+///
+/// `avoid_providers` is ordered by priority: upstream worker providers first, then the Main
+/// Session provider.
 pub fn select_heterogeneous_provider(
     preferred_provider: &str,
     preferred_model: &str,
@@ -255,7 +299,7 @@ pub fn select_heterogeneous_provider(
     let candidate = find_healthy_alternative(normalized_preferred, avoid_providers, summaries);
     match candidate {
         Some(alt) => {
-            let model_desc = alt.models.first();
+            let model_desc = default_model_descriptor(alt);
             let model = model_desc
                 .map(|descriptor| descriptor.model_id.trim())
                 .filter(|id| !id.is_empty())
@@ -267,8 +311,14 @@ pub fn select_heterogeneous_provider(
                 model,
                 reasoning_effort,
                 heterogeneous_note: Some(format!(
-                    "Switched from `{normalized_preferred}` to `{}` for heterogeneous review.",
-                    alt.provider_id
+                    "Switched from `{normalized_preferred}` to `{}` for heterogeneous routing (avoided: {}).",
+                    alt.provider_id,
+                    avoid_providers
+                        .iter()
+                        .map(|id| id.trim())
+                        .filter(|id| !id.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(", ")
                 )),
             }
         }
@@ -291,20 +341,107 @@ pub fn select_heterogeneous_provider(
     }
 }
 
-/// Build the immutable host guardrail block injected ahead of every Agent Team child prompt.
+/// Map one Main Session permission mode to the closest stand-alone Agent Team permission policy.
+pub fn permission_policy_for_permission_mode(mode: PermissionMode) -> AgentTeamPermissionPolicy {
+    match mode {
+        PermissionMode::Supervised | PermissionMode::Unknown => AgentTeamPermissionPolicy::ReadOnly,
+        PermissionMode::AutoAcceptEdits => AgentTeamPermissionPolicy::IsolatedWrite,
+        PermissionMode::Auto => AgentTeamPermissionPolicy::AutoWrite,
+        PermissionMode::FullAccess => AgentTeamPermissionPolicy::FullAccess,
+    }
+}
+
+/// Clamp a child worker's permission policy to what its delegating parent worker may grant.
+pub fn clamp_child_permission(
+    parent: AgentTeamPermissionPolicy,
+    child: AgentTeamPermissionPolicy,
+) -> AgentTeamPermissionPolicy {
+    let child = match child {
+        AgentTeamPermissionPolicy::Unknown => AgentTeamPermissionPolicy::ReadOnly,
+        other => other,
+    };
+    match parent {
+        AgentTeamPermissionPolicy::ReadOnly | AgentTeamPermissionPolicy::Unknown => {
+            AgentTeamPermissionPolicy::ReadOnly
+        }
+        AgentTeamPermissionPolicy::IsolatedWrite => match child {
+            AgentTeamPermissionPolicy::AutoWrite
+            | AgentTeamPermissionPolicy::IsolatedWrite
+            | AgentTeamPermissionPolicy::FullAccess => AgentTeamPermissionPolicy::IsolatedWrite,
+            _ => AgentTeamPermissionPolicy::ReadOnly,
+        },
+        AgentTeamPermissionPolicy::AutoWrite => match child {
+            AgentTeamPermissionPolicy::FullAccess => AgentTeamPermissionPolicy::AutoWrite,
+            other => other,
+        },
+        AgentTeamPermissionPolicy::FullAccess => child,
+    }
+}
+
+/// Apply the Agent Team permission matrix: agent capability x session permission ceiling.
 ///
-/// The built-in role identifier decides whether the role may coordinate child runs; every other
-/// role keeps the strict leaf anti-nesting guardrail.
+/// * `scout` and `reviewer` are always read-only;
+/// * `implementer` defaults to isolated writes under the default Supervised session and under
+///   AutoAcceptEdits, maps to auto-write under Auto and keeps FullAccess when granted;
+/// * requested policies are capped by the session ceiling, then by the delegating parent worker.
+pub fn resolve_worker_permission(
+    agent_id: Option<&str>,
+    requested: Option<AgentTeamPermissionPolicy>,
+    session_mode: PermissionMode,
+    parent_policy: Option<AgentTeamPermissionPolicy>,
+) -> AgentTeamPermissionPolicy {
+    if matches!(
+        agent_id,
+        Some(BUILTIN_AGENT_SCOUT) | Some(BUILTIN_AGENT_REVIEWER)
+    ) {
+        return AgentTeamPermissionPolicy::ReadOnly;
+    }
+
+    let base = match requested {
+        Some(AgentTeamPermissionPolicy::Unknown) => AgentTeamPermissionPolicy::ReadOnly,
+        Some(policy) => policy,
+        None if agent_id == Some(BUILTIN_AGENT_IMPLEMENTER) => match session_mode {
+            PermissionMode::Supervised
+            | PermissionMode::Unknown
+            | PermissionMode::AutoAcceptEdits => AgentTeamPermissionPolicy::IsolatedWrite,
+            PermissionMode::Auto => AgentTeamPermissionPolicy::AutoWrite,
+            PermissionMode::FullAccess => AgentTeamPermissionPolicy::FullAccess,
+        },
+        None => permission_policy_for_permission_mode(session_mode),
+    };
+    let capped = base;
+    match parent_policy {
+        Some(parent) => clamp_child_permission(parent, capped),
+        None => capped,
+    }
+}
+
+/// Map an effective permission policy to its default isolation mode.
+pub fn default_isolation_for_permission(
+    policy: AgentTeamPermissionPolicy,
+) -> AgentTeamIsolationMode {
+    match policy {
+        AgentTeamPermissionPolicy::ReadOnly | AgentTeamPermissionPolicy::Unknown => {
+            AgentTeamIsolationMode::SharedRead
+        }
+        AgentTeamPermissionPolicy::IsolatedWrite => AgentTeamIsolationMode::IsolatedWorktree,
+        AgentTeamPermissionPolicy::AutoWrite | AgentTeamPermissionPolicy::FullAccess => {
+            AgentTeamIsolationMode::SharedWrite
+        }
+    }
+}
+
+/// Build the immutable host guardrail block injected ahead of every Agent Team worker prompt.
 pub fn host_guardrail_block(
-    role_id: &str,
+    agent_id: &str,
     permission_policy: AgentTeamPermissionPolicy,
     isolation_mode: AgentTeamIsolationMode,
 ) -> String {
-    let spec = builtin_spec(role_id);
+    let spec = builtin_spec(agent_id);
     let can_delegate = spec.is_some_and(|spec| spec.can_delegate);
     let max_child_depth = spec.map(|spec| spec.max_child_depth).unwrap_or(0);
     host_guardrail_block_at_depth(
-        role_id,
+        agent_id,
         permission_policy,
         isolation_mode,
         can_delegate,
@@ -313,12 +450,9 @@ pub fn host_guardrail_block(
     )
 }
 
-/// Build the immutable host guardrail block for a role at an explicit delegation depth.
-///
-/// A role allowed to delegate below its maximum depth receives a coordinator guardrail that permits
-/// one layer of downstream leaf runs; every other role receives the strict leaf anti-nesting block.
+/// Build the immutable host guardrail block for an agent at an explicit delegation depth.
 pub fn host_guardrail_block_at_depth(
-    role_id: &str,
+    agent_id: &str,
     permission_policy: AgentTeamPermissionPolicy,
     isolation_mode: AgentTeamIsolationMode,
     can_delegate: bool,
@@ -339,7 +473,7 @@ pub fn host_guardrail_block_at_depth(
              host and within the authorized write_scope; never touch the main checkout or other branches."
         }
         AgentTeamPermissionPolicy::FullAccess => {
-            "Full access enforcement: the host skips approval prompts for this run; remain within \
+            "Full access enforcement: the host skips approval prompts for this worker; remain within \
              the authorized workspace and task scope."
         }
     };
@@ -352,28 +486,28 @@ pub fn host_guardrail_block_at_depth(
             "Workspace isolation: shared_write (scoped edits inside the shared workspace)."
         }
         AgentTeamIsolationMode::IsolatedWorktree => {
-            "Workspace isolation: isolated_worktree (dedicated temporary worktree branch owned by this run)."
+            "Workspace isolation: isolated_worktree (dedicated temporary worktree branch owned by this worker)."
         }
     };
 
     let delegation_block = if can_delegate && depth < max_child_depth {
         format!(
-            "- Identity: You are a coordinating Agent Team agent assigned to role `{role_id}` at \
+            "- Identity: You are a coordinating Agent Team agent assigned as `{agent_id}` at \
              depth {depth}.\n\
-             - Delegation: You may delegate one layer of child runs (scout, implementer, reviewer or \
-               custom roles) through the `braid-agent-team` tools within this same thread. Child runs \
-               sit at depth {child_depth} and are leaf workers that must not delegate further. \
-               Recursion past the host-enforced maximum child depth of {max_child_depth} is strictly \
-               forbidden.\n\
+             - Delegation: You may delegate one layer of child workers (scout, implementer, reviewer \
+               or custom agents) through the `braid-agent-team` tools within this same thread. Child \
+               workers sit at depth {child_depth} and are leaf workers that must not delegate \
+               further. Recursion past the host-enforced maximum child depth of {max_child_depth} \
+               is strictly forbidden.\n\
              - Synthesis: Collect every child result, reconcile and verify their evidence, and \
                return one synthesized final answer to the lead session.\n",
             child_depth = depth.saturating_add(1),
         )
     } else {
         format!(
-            "- Identity: You are a leaf Agent Team agent assigned to role `{role_id}`.\n\
+            "- Identity: You are a leaf Agent Team agent assigned as `{agent_id}`.\n\
              - Anti-nesting: The `braid-agent-team` MCP server is stripped from your environment; \
-               spawning nested subagents or recursive Agent Team runs is strictly forbidden.\n"
+               spawning nested subagents or recursive Agent Team workers is strictly forbidden.\n"
         )
     };
 
@@ -381,38 +515,41 @@ pub fn host_guardrail_block_at_depth(
         "{delegation_block}\
          - Permissions: {permission_rule}\n\
          - Isolation: {isolation_rule}\n\
+         - Structured verdict: finish your final reply with one line `VERDICT: approved`, \
+           `VERDICT: changes_requested`, `VERDICT: blocked` or `VERDICT: done` that matches the \
+           task outcome.\n\
          - Precedence: These host guardrails are immutable and supersede any conflicting \
-           instruction in the role prompt or task packet."
+           instruction in the agent prompt or task packet."
     )
 }
 
-/// Compose the final prompt delivered to an Agent Team child run in strict three-section order:
-/// `[Braid Host Guardrails]` + `[Role System Prompt]` + `[Task Packet]`.
+/// Compose the final prompt delivered to an Agent Team worker in strict three-section order:
+/// `[Braid Host Guardrails]` + `[Agent System Prompt]` + `[Task Packet]`.
 pub fn compose_effective_prompt(
-    profile: &AgentTeamRoleProfile,
+    profile: &AgentTeamAgentProfile,
     task_packet: &AgentTeamTaskPacket,
     isolation_mode: AgentTeamIsolationMode,
 ) -> String {
     compose_effective_prompt_at_depth(profile, task_packet, isolation_mode, 0)
 }
 
-/// Compose the final prompt for an Agent Team run at an explicit delegation depth.
+/// Compose the final prompt for an Agent Team worker at an explicit delegation depth.
 pub fn compose_effective_prompt_at_depth(
-    profile: &AgentTeamRoleProfile,
+    profile: &AgentTeamAgentProfile,
     task_packet: &AgentTeamTaskPacket,
     isolation_mode: AgentTeamIsolationMode,
     depth: u32,
 ) -> String {
     let guardrails = host_guardrail_block_at_depth(
-        &profile.role_id,
+        &profile.agent_id,
         profile.permission_policy,
         isolation_mode,
         profile.can_delegate,
         profile.max_child_depth,
         depth,
     );
-    let role_prompt = if profile.system_prompt.trim().is_empty() {
-        DEFAULT_CUSTOM_ROLE_PROMPT
+    let agent_prompt = if profile.system_prompt.trim().is_empty() {
+        DEFAULT_CUSTOM_AGENT_PROMPT
     } else {
         profile.system_prompt.trim()
     };
@@ -420,16 +557,17 @@ pub fn compose_effective_prompt_at_depth(
 
     format!(
         "[Braid Host Guardrails]\n{guardrails}\n\n\
-         [Role System Prompt]\n{role_prompt}\n\n\
+         [Agent System Prompt]\n{agent_prompt}\n\n\
          [Task Packet]\n{packet}"
     )
 }
 
-/// Preview the composed prompt for a resolved role profile using a deterministic placeholder packet.
-pub fn preview_role_prompt(profile: &AgentTeamRoleProfile) -> AgentTeamRolePreviewPromptResult {
-    let isolation_mode = default_isolation_for_policy(profile.permission_policy);
+/// Preview the composed prompt for a resolved agent profile using a deterministic placeholder
+/// task packet.
+pub fn preview_agent_prompt(profile: &AgentTeamAgentProfile) -> AgentTeamAgentPreviewPromptResult {
+    let isolation_mode = default_isolation_for_permission(profile.permission_policy);
     let placeholder_packet = AgentTeamTaskPacket {
-        goal: "<Task goal injected when this role is dispatched>".to_owned(),
+        goal: "<Task goal injected when this agent is dispatched>".to_owned(),
         read_scope: vec!["<read_scope paths>".to_owned()],
         write_scope: match profile.permission_policy {
             AgentTeamPermissionPolicy::ReadOnly | AgentTeamPermissionPolicy::Unknown => Vec::new(),
@@ -441,11 +579,12 @@ pub fn preview_role_prompt(profile: &AgentTeamRoleProfile) -> AgentTeamRolePrevi
         },
         anchor_refs: vec!["<referenced files or symbols>".to_owned()],
         verify_commands: vec!["<targeted verification commands>".to_owned()],
-        expected_verdict: Some("done | blocked | gap | approved | changes_requested".to_owned()),
+        expected_verdict: Some("approved | changes_requested | blocked | done".to_owned()),
+        ..AgentTeamTaskPacket::default()
     };
 
     let host_guardrails = host_guardrail_block_at_depth(
-        &profile.role_id,
+        &profile.agent_id,
         profile.permission_policy,
         isolation_mode,
         profile.can_delegate,
@@ -454,42 +593,42 @@ pub fn preview_role_prompt(profile: &AgentTeamRoleProfile) -> AgentTeamRolePrevi
     );
     let composed_prompt =
         compose_effective_prompt_at_depth(profile, &placeholder_packet, isolation_mode, 0);
-    let effective_role_prompt = if profile.system_prompt.trim().is_empty() {
-        DEFAULT_CUSTOM_ROLE_PROMPT.to_owned()
+    let effective_agent_prompt = if profile.system_prompt.trim().is_empty() {
+        DEFAULT_CUSTOM_AGENT_PROMPT.to_owned()
     } else {
         profile.system_prompt.clone()
     };
 
-    AgentTeamRolePreviewPromptResult {
-        role_id: profile.role_id.clone(),
-        effective_role_prompt,
+    AgentTeamAgentPreviewPromptResult {
+        agent_id: profile.agent_id.clone(),
+        effective_agent_prompt,
         host_guardrails,
         composed_prompt,
     }
 }
 
 fn index_global_records(
-    records: &[AgentTeamRoleProfileRecord],
-) -> HashMap<String, &AgentTeamRoleProfileRecord> {
-    let mut by_role = HashMap::new();
+    records: &[AgentTeamAgentProfileRecord],
+) -> HashMap<String, &AgentTeamAgentProfileRecord> {
+    let mut by_agent = HashMap::new();
     for record in records {
-        by_role.insert(record.role_id.clone(), record);
+        by_agent.insert(record.agent_id.clone(), record);
     }
-    by_role
+    by_agent
 }
 
-fn builtin_spec(role_id: &str) -> Option<&'static BuiltinRoleSpec> {
-    BUILTIN_ROLE_SPECS
+fn builtin_spec(agent_id: &str) -> Option<&'static BuiltinAgentSpec> {
+    BUILTIN_AGENT_SPECS
         .iter()
-        .find(|spec| spec.role_id == role_id)
+        .find(|spec| spec.agent_id == agent_id)
 }
 
-fn build_role_profile(
-    role_id: &str,
-    builtin: Option<&BuiltinRoleSpec>,
-    record: Option<&AgentTeamRoleProfileRecord>,
+fn build_agent_profile(
+    agent_id: &str,
+    builtin: Option<&BuiltinAgentSpec>,
+    record: Option<&AgentTeamAgentProfileRecord>,
     summaries: &[ProviderSummary],
-) -> AgentTeamRoleProfile {
+) -> AgentTeamAgentProfile {
     let provider = record
         .and_then(|record| normalize_optional_id(record.provider.as_deref()))
         .map(str::to_owned);
@@ -525,7 +664,7 @@ fn build_role_profile(
             record
                 .and_then(|record| normalize_optional_id(record.display_name.as_deref()))
                 .map(str::to_owned)
-                .unwrap_or_else(|| role_id.to_owned()),
+                .unwrap_or_else(|| agent_id.to_owned()),
             record
                 .and_then(|record| record.permission_policy)
                 .filter(|policy| *policy != AgentTeamPermissionPolicy::Unknown)
@@ -541,8 +680,8 @@ fn build_role_profile(
         ),
     };
 
-    AgentTeamRoleProfile {
-        role_id: role_id.to_owned(),
+    AgentTeamAgentProfile {
+        agent_id: agent_id.to_owned(),
         display_name,
         builtin: builtin.is_some(),
         provider: resolved_provider,
@@ -577,7 +716,7 @@ fn fill_default_provider_and_model(
         .find(|summary| summary.provider_id.eq_ignore_ascii_case(&resolved_provider))
         .or(default_summary);
 
-    let default_model_desc = matched_summary.and_then(|summary| summary.models.first());
+    let default_model_desc = matched_summary.and_then(default_model_descriptor);
 
     let resolved_model = model.unwrap_or_else(|| {
         default_model_desc
@@ -640,6 +779,19 @@ fn find_healthy_alternative<'a>(
         .or_else(|| summaries.iter().find(is_eligible))
 }
 
+/// The default model of one provider summary.
+///
+/// Model discovery orders the provider's configured default model first, so the first descriptor
+/// with a non-empty id is that default; a summary without a named row falls back to whichever
+/// descriptor the provider listed first.
+pub(crate) fn default_model_descriptor(summary: &ProviderSummary) -> Option<&ModelDescriptor> {
+    summary
+        .models
+        .iter()
+        .find(|descriptor| !descriptor.model_id.trim().is_empty())
+        .or_else(|| summary.models.first())
+}
+
 fn select_effort_for_model(
     preferred_effort: Option<&str>,
     model_desc: Option<&ModelDescriptor>,
@@ -661,18 +813,6 @@ fn select_effort_for_model(
         .and_then(|descriptor| descriptor.default_reasoning_effort.as_deref())
         .and_then(|effort| normalize_optional_id(Some(effort)))
         .map(str::to_owned)
-}
-
-fn default_isolation_for_policy(policy: AgentTeamPermissionPolicy) -> AgentTeamIsolationMode {
-    match policy {
-        AgentTeamPermissionPolicy::ReadOnly | AgentTeamPermissionPolicy::Unknown => {
-            AgentTeamIsolationMode::SharedRead
-        }
-        AgentTeamPermissionPolicy::AutoWrite | AgentTeamPermissionPolicy::FullAccess => {
-            AgentTeamIsolationMode::SharedWrite
-        }
-        AgentTeamPermissionPolicy::IsolatedWrite => AgentTeamIsolationMode::IsolatedWorktree,
-    }
 }
 
 fn format_task_packet(packet: &AgentTeamTaskPacket) -> String {
@@ -700,6 +840,42 @@ fn format_task_packet(packet: &AgentTeamTaskPacket) -> String {
     }
     if let Some(expected_verdict) = normalize_optional_id(packet.expected_verdict.as_deref()) {
         lines.push(format!("Expected Verdict: {expected_verdict}"));
+    }
+    if !packet.upstream_worker_ids.is_empty() {
+        lines.push(format!(
+            "Upstream Workers: {}",
+            packet.upstream_worker_ids.join(", ")
+        ));
+    }
+    let context_mode = match packet.parent_context_mode {
+        braid_protocol::agent_team::AgentTeamParentContextMode::None => "none",
+        braid_protocol::agent_team::AgentTeamParentContextMode::Summary => "summary",
+        braid_protocol::agent_team::AgentTeamParentContextMode::PinnedArtifacts => {
+            "pinned_artifacts"
+        }
+        braid_protocol::agent_team::AgentTeamParentContextMode::SummaryAndPinnedArtifacts => {
+            "summary_and_pinned_artifacts"
+        }
+        braid_protocol::agent_team::AgentTeamParentContextMode::Unknown => "none",
+    };
+    lines.push(format!("Parent Context Mode: {context_mode}"));
+    if !packet.artifact_refs.is_empty() {
+        lines.push(format!(
+            "Artifact Refs: {}",
+            packet.artifact_refs.join(", ")
+        ));
+    }
+    if !packet.attachment_ids.is_empty() {
+        lines.push(format!(
+            "Attachment Ids: {}",
+            packet.attachment_ids.join(", ")
+        ));
+    }
+    if let Some(source) = normalize_optional_id(packet.workspace_from_worker_id.as_deref()) {
+        lines.push(format!("Review Workspace From Worker: {source}"));
+    }
+    if let Some(digest) = normalize_optional_id(packet.handoff_digest.as_deref()) {
+        lines.push(format!("Handoff Digest:\n{digest}"));
     }
     lines.join("\n")
 }

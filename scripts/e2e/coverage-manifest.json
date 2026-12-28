@@ -1,26 +1,33 @@
 {
   "version": 1,
   "minimums": {
-    "suites": 15,
-    "cases": 53,
-    "screenshots": 219
+    "suites": 16,
+    "cases": 63,
+    "screenshots": 254
   },
   "features": {
     "src/features/agent-setup": ["S15"],
     "src/features/approval-popover": ["S13"],
     "src/features/browser": ["S14"],
-    "src/features/agent_team": ["S07", "S13"],
     "src/features/command-palette": ["S11"],
     "src/features/host-status": ["S13"],
     "src/features/hosts": ["S13"],
-    "src/features/notifications": ["S06", "S13"],
     "src/features/pairing": ["S01"],
-    "src/features/plugins": ["S15"],
+    "src/features/plugins": ["S15", "S16"],
     "src/features/projects": ["S02"],
     "src/features/provider-quota": ["S12"],
     "src/features/review": ["S08"],
-    "src/features/thread": ["S03", "S04", "S05", "S06", "S07", "S09", "S10"],
-    "src/features/tools": ["S12"]
+    "src/features/thread": [
+      "S03",
+      "S04",
+      "S05",
+      "S06",
+      "S07",
+      "S09",
+      "S10",
+      "S16"
+    ],
+    "src/features/tools": ["S12", "S16"]
   },
   "desktop": {
     "suites": ["core", "proxy", "native", "upgrade"],

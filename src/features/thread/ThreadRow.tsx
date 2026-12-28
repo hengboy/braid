@@ -1,5 +1,5 @@
 import type {
-  AgentTeamRunSummary,
+  AgentTeamWorkerSummary,
   MergeConflict,
   Thread,
 } from "@braid/protocol-ts";
@@ -241,7 +241,7 @@ export type ThreadRowProps = {
   /** Agents involved in this conversation, current provider last. */
   involvedAgents?: readonly ThreadRowAgent[];
   /** Agent Team child runs attached to this conversation. */
-  agentTeamRuns?: readonly AgentTeamRunSummary[];
+  agentTeamWorkers?: readonly AgentTeamWorkerSummary[];
   /** Opens the dynamic trace tab of one Agent Team child run. */
   onOpenAgentTeamRun?: (
     threadId: string,
@@ -314,7 +314,7 @@ export function ThreadRow({
   handedOffFromProvider,
   handedOffFromLabel,
   involvedAgents,
-  agentTeamRuns,
+  agentTeamWorkers,
   onOpenAgentTeamRun,
   forkSourceTitle,
   previewDisabled = false,
@@ -490,7 +490,7 @@ export function ThreadRow({
   // include them in the archived card's icon stack and hover detail so no
   // participating tool disappears when the per-run rows are folded away.
   const agentTeamOnlyAgents: ThreadRowAgent[] = [];
-  for (const run of agentTeamRuns ?? []) {
+  for (const run of agentTeamWorkers ?? []) {
     if (
       agents.some((agent) => agent.providerId === run.provider) ||
       agentTeamOnlyAgents.some((agent) => agent.providerId === run.provider)
@@ -1042,7 +1042,7 @@ export function ThreadRow({
               data-agent-lines
               className="flex flex-col gap-1 px-2.5 pt-1 pb-2 pl-[31px]"
             >
-              {agentTeamRuns && agentTeamRuns.length > 0 ? (
+              {agentTeamWorkers && agentTeamWorkers.length > 0 ? (
                 <div
                   data-agent-team-agent-lines
                   className="flex flex-col gap-1"
@@ -1074,11 +1074,11 @@ export function ThreadRow({
                         .join(" · ")}
                     </span>
                   </span>
-                  {agentTeamRuns.map((run) => {
+                  {agentTeamWorkers.map((run) => {
                     const runStatus = agentTeamStatusMeta(run.status);
                     const runTitle =
                       run.title.trim() ||
-                      run.role_id ||
+                      run.agent_id ||
                       providerDisplayName(run.provider);
                     const runTime =
                       run.finished_at ?? run.started_at ?? run.created_at;
@@ -1092,16 +1092,16 @@ export function ThreadRow({
                       .join(" · ");
                     return (
                       <button
-                        key={run.run_id}
+                        key={run.worker_id}
                         type="button"
-                        data-agent-team-agent-line={run.run_id}
-                        data-agent-team-run-id={run.run_id}
+                        data-agent-team-agent-line={run.worker_id}
+                        data-agent-team-worker-id={run.worker_id}
                         title={runTitle}
                         onClick={(event) => {
                           event.stopPropagation();
                           onOpenAgentTeamRun?.(
                             thread.thread_id,
-                            run.run_id,
+                            run.worker_id,
                             runTitle,
                           );
                         }}

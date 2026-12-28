@@ -1,16 +1,23 @@
 import type {
+  AgentTeamAgentProfile,
+  AgentTeamPlaybookDefinition,
+  AgentTeamPlaybookRun,
   AgentTeamPolicy,
-  AgentTeamRoleProfile,
-  AgentTeamRunItem,
-  AgentTeamRunSummary,
+  AgentTeamWorkerHotSnapshot,
+  AgentTeamWorkerItem,
+  AgentTeamWorkerSummary,
+  AgentTeamWorkerTurn,
   EventEnvelope,
   HostDescriptor,
   Thread,
+  ThreadArtifact,
   ThreadSubscribeResult,
+  ToolCallProgress,
+  TurnItem,
 } from "@braid/protocol-ts";
 import { describe, expect, it } from "vitest";
 import { HttpClient } from "../src/http-client";
-import { agentTeamKeys } from "../src/queries";
+import { agentTeamKeys, threadArtifactKeys } from "../src/queries";
 import { RpcClient, type RpcSocket } from "../src/rpc-client";
 import { createBraidStore } from "../src/store";
 
@@ -34,17 +41,18 @@ function thread(threadId: string): Thread {
   };
 }
 
-function run(
-  runId: string,
-  overrides: Partial<AgentTeamRunSummary> = {},
-): AgentTeamRunSummary {
+function worker(
+  workerId: string,
+  overrides: Partial<AgentTeamWorkerSummary> = {},
+): AgentTeamWorkerSummary {
   return {
-    run_id: runId,
+    worker_id: workerId,
+    short_id: workerId.slice(-4),
     parent_thread_id: "t1",
     parent_turn_id: null,
     trigger_source: "user_mention",
-    role_id: "scout",
-    title: `Run ${runId}`,
+    agent_id: "scout",
+    title: `Worker ${workerId}`,
     provider: "claude",
     provider_session_id: null,
     model: "claude-sonnet",
@@ -62,6 +70,12 @@ function run(
       anchor_refs: [],
       verify_commands: [],
       expected_verdict: null,
+      upstream_worker_ids: [],
+      parent_context_mode: "none",
+      handoff_digest: null,
+      artifact_refs: [],
+      attachment_ids: [],
+      workspace_from_worker_id: null,
     },
     status: "running",
     verdict: null,
@@ -69,29 +83,127 @@ function run(
     error_code: null,
     error_message: null,
     usage: null,
+    total_usage: null,
     changed_files: [],
+    verification_results: [],
+    routing_note: null,
     review_round: 0,
     summarized_to_lead: false,
+    consumed_by_wait: false,
     item_count: 0,
+    turn_count: 0,
     last_sequence: 0,
     created_at: 100,
     started_at: 100,
     finished_at: null,
+    parent_worker_id: null,
+    depth: 1,
+    auto_feedback: false,
+    playbook_run_id: null,
     ...overrides,
   };
 }
 
-function item(
+function workerItem(
   sequence: number,
-  overrides: Partial<AgentTeamRunItem> = {},
-): AgentTeamRunItem {
+  overrides: Partial<AgentTeamWorkerItem> = {},
+): AgentTeamWorkerItem {
   return {
-    run_id: "run-1",
+    worker_id: "w-1",
     sequence,
     kind: "assistant_text",
     text: `item ${sequence}`,
     tool_name: null,
     created_at: 100 + sequence,
+    ...overrides,
+  };
+}
+
+function workerTurn(
+  turnId: string,
+  overrides: Partial<AgentTeamWorkerTurn> = {},
+): AgentTeamWorkerTurn {
+  return {
+    turn_id: turnId,
+    worker_id: "w1",
+    ordinal: 1,
+    status: "running",
+    user_message: { text: "do it", attachments: [] },
+    items: [],
+    tool_calls: [],
+    usage: null,
+    assistant_message: null,
+    reasoning_summary: null,
+    error_code: null,
+    error_message: null,
+    auth_required: false,
+    created_at: 100,
+    started_at: 100,
+    finished_at: null,
+    first_token_at: null,
+    ...overrides,
+  };
+}
+
+function hotSnapshot(
+  workerId: string,
+  turnId: string,
+  deltaSeq: number,
+  text: string,
+  overrides: Partial<AgentTeamWorkerHotSnapshot> = {},
+): AgentTeamWorkerHotSnapshot {
+  return {
+    worker_id: workerId,
+    turn_id: turnId,
+    delta_seq: deltaSeq,
+    base_seq: 0,
+    first_token_at: 100,
+    text,
+    reasoning: "",
+    active_tools: [],
+    items: null,
+    approx_bytes: text.length,
+    overflow_blob_sha256: null,
+    overflow_truncated: false,
+    ...overrides,
+  };
+}
+
+function playbookRun(
+  runId: string,
+  overrides: Partial<AgentTeamPlaybookRun> = {},
+): AgentTeamPlaybookRun {
+  return {
+    playbook_run_id: runId,
+    thread_id: "t1",
+    playbook_id: "feature-flow",
+    status: "running",
+    current_stage_index: 0,
+    stages: [],
+    review_round: 0,
+    review_rounds_limit: 2,
+    started_at: 100,
+    updated_at: 100,
+    completed_at: null,
+    ...overrides,
+  };
+}
+
+function artifact(
+  artifactId: string,
+  overrides: Partial<ThreadArtifact> = {},
+): ThreadArtifact {
+  return {
+    artifact_id: artifactId,
+    thread_id: "t1",
+    path: `/tmp/${artifactId}.md`,
+    title: `Artifact ${artifactId}`,
+    kind: "report",
+    source: "workspace",
+    source_worker_id: null,
+    pinned: false,
+    created_at: 100,
+    updated_at: 100,
     ...overrides,
   };
 }
@@ -104,9 +216,10 @@ const policy: AgentTeamPolicy = {
 };
 
 function snapshot(
-  agentTeamRuns: AgentTeamRunSummary[],
+  agentTeamWorkers: AgentTeamWorkerSummary[],
   agentTeamPolicy: AgentTeamPolicy | null = policy,
   threadId = "t1",
+  overrides: Partial<ThreadSubscribeResult> = {},
 ): ThreadSubscribeResult {
   return {
     thread: thread(threadId),
@@ -122,8 +235,11 @@ function snapshot(
     background_tasks: [],
     replay_truncated: false,
     turns_truncated: false,
-    agent_team_runs: agentTeamRuns,
+    agent_team_workers: agentTeamWorkers,
     agent_team_policy: agentTeamPolicy,
+    agent_team_playbook_runs: [],
+    thread_artifacts: [],
+    ...overrides,
   };
 }
 
@@ -131,99 +247,153 @@ function event(seq: number, payload: EventEnvelope["event"]): EventEnvelope {
   return { seq, stream_id: "thread:t1", event: payload };
 }
 
-describe("agent-team client-runtime store", () => {
-  it("merges snapshot Agent Team runs and policy into the host slice", () => {
+function toolCall(
+  toolCallId: string,
+  overrides: Partial<ToolCallProgress> = {},
+): ToolCallProgress {
+  return {
+    tool_call_id: toolCallId,
+    name: "bash",
+    status: "running",
+    output_preview: null,
+    blob_sha256: null,
+    category: "command",
+    title: "bash",
+    input: "ls",
+    input_truncated: false,
+    started_at: 100,
+    finished_at: null,
+    exit_code: null,
+    metadata: null,
+    ...overrides,
+  };
+}
+
+describe("agent-team v5 client-runtime store", () => {
+  it("merges snapshot Agent Workers, playbook runs, artifacts and policy", () => {
     const store = createBraidStore();
     store.applySnapshot(
       "h",
       "t1",
-      snapshot([run("run-2", { created_at: 200 })]),
+      snapshot([worker("w-2", { created_at: 200 })], policy, "t1", {
+        agent_team_playbook_runs: [playbookRun("pb-1")],
+        thread_artifacts: [artifact("a-1")],
+      }),
     );
     store.applySnapshot(
       "h",
       "t1",
       snapshot(
         [
-          run("run-1", { created_at: 100 }),
-          run("run-2", { created_at: 200, status: "completed" }),
+          worker("w-1", { created_at: 100 }),
+          worker("w-2", { created_at: 200, status: "completed" }),
         ],
         { ...policy, max_concurrency: 6 },
+        "t1",
+        {
+          agent_team_playbook_runs: [
+            playbookRun("pb-1", { status: "waiting_gate", updated_at: 200 }),
+          ],
+          thread_artifacts: [
+            artifact("a-1", { pinned: true, updated_at: 200 }),
+          ],
+        },
       ),
     );
     const host = store.getState().hosts.h;
-    expect(host.agentTeamRunsByThread.t1?.map((entry) => entry.run_id)).toEqual(
-      ["run-1", "run-2"],
-    );
-    expect(host.agentTeamRunsByThread.t1?.[1]?.status).toBe("completed");
+    expect(host.agentTeamWorkers.t1?.map((entry) => entry.worker_id)).toEqual([
+      "w-1",
+      "w-2",
+    ]);
+    expect(host.agentTeamWorkers.t1?.[1]?.status).toBe("completed");
     expect(host.agentTeamPolicyByThread.t1?.max_concurrency).toBe(6);
+    expect(host.playbookRuns.t1?.[0]?.status).toBe("waiting_gate");
+    expect(host.threadArtifacts.t1?.[0]?.pinned).toBe(true);
   });
 
-  it("replaces snapshot runs authoritatively and drops stale runs and traces", () => {
+  it("replaces snapshot workers authoritatively and drops stale projections", () => {
     const store = createBraidStore();
     store.applySnapshot(
       "h",
       "t1",
-      snapshot([run("run-1"), run("run-2", { created_at: 200 })]),
+      snapshot([worker("w-1"), worker("w-2", { created_at: 200 })]),
     );
-    store.applyAgentTeamHistory("h", {
-      run_id: "run-1",
-      items: [item(1)],
+    store.applyAgentTeamWorkerHistory("h", {
+      worker_id: "w-1",
+      items: [workerItem(1, { worker_id: "w-1" })],
       has_more: false,
       next_after_sequence: 1,
     });
-    store.applyAgentTeamHistory("h", {
-      run_id: "run-2",
-      items: [item(1, { run_id: "run-2" })],
+    store.applyAgentTeamWorkerHistory("h", {
+      worker_id: "w-2",
+      items: [workerItem(1, { worker_id: "w-2" })],
       has_more: false,
       next_after_sequence: 1,
+    });
+    store.applyAgentTeamWorkerTurns("h", {
+      worker_id: "w-1",
+      turns: [workerTurn("turn-1", { worker_id: "w-1" })],
+      hot: null,
+    });
+    store.applyAgentTeamWorkerTurns("h", {
+      worker_id: "w-2",
+      turns: [workerTurn("turn-2", { worker_id: "w-2" })],
+      hot: hotSnapshot("w-2", "turn-2", 1, "live"),
     });
     store.applySnapshot(
       "h",
       "t1",
-      snapshot([run("run-2", { created_at: 200, status: "completed" })]),
+      snapshot([worker("w-2", { created_at: 200, status: "completed" })]),
     );
     const host = store.getState().hosts.h;
-    expect(host.agentTeamRunsByThread.t1?.map((entry) => entry.run_id)).toEqual(
-      ["run-2"],
-    );
-    expect(host.agentTeamItemsByRun["run-1"]).toBeUndefined();
-    expect(host.agentTeamItemsByRun["run-2"]).toHaveLength(1);
+    expect(host.agentTeamWorkers.t1?.map((entry) => entry.worker_id)).toEqual([
+      "w-2",
+    ]);
+    expect(host.workerItems["w-1"]).toBeUndefined();
+    expect(host.workerItems["w-2"]).toHaveLength(1);
+    expect(host.workerTurns["w-1"]).toBeUndefined();
+    expect(host.workerTurns["w-2"]).toHaveLength(1);
+    expect(host.workerHotSnapshots["w-1"]).toBeUndefined();
+    expect(host.workerHotSnapshots["w-2"]?.text).toBe("live");
   });
 
-  it("folds run, item, guardrail and policy events without duplicating guardrail items", () => {
+  it("folds worker, item, guardrail, playbook, artifact and policy events", () => {
     const store = createBraidStore();
     store.applySnapshot("h", "t1", snapshot([]));
     store.applyEvent(
       "h",
-      event(1, { type: "agent_team_run_updated", run: run("run-1") }),
+      event(1, {
+        type: "agent_team_worker_updated",
+        worker: worker("w-1"),
+      }),
     );
     store.applyEvent(
       "h",
       event(2, {
-        type: "agent_team_run_item_appended",
-        item: item(2, { text: "second" }),
+        type: "agent_team_worker_item_appended",
+        item: workerItem(2, { text: "second" }),
       }),
     );
     store.applyEvent(
       "h",
       event(3, {
-        type: "agent_team_run_item_appended",
-        item: item(1, { text: "first" }),
+        type: "agent_team_worker_item_appended",
+        item: workerItem(1, { text: "first" }),
       }),
     );
     // A replayed item sequence stays a single row.
     store.applyEvent(
       "h",
       event(4, {
-        type: "agent_team_run_item_appended",
-        item: item(1, { text: "duplicate" }),
+        type: "agent_team_worker_item_appended",
+        item: workerItem(1, { text: "duplicate" }),
       }),
     );
     store.applyEvent(
       "h",
       event(5, {
-        type: "agent_team_run_item_appended",
-        item: item(3, {
+        type: "agent_team_worker_item_appended",
+        item: workerItem(3, {
           kind: "guardrail_blocked",
           text: "Blocked by read-only guardrail: write outside scope",
           tool_name: "Bash",
@@ -234,7 +404,7 @@ describe("agent-team client-runtime store", () => {
       "h",
       event(6, {
         type: "agent_team_guardrail_blocked",
-        run_id: "run-1",
+        worker_id: "w-1",
         reason: "read_only_guardrail",
         detail: "write outside scope",
       }),
@@ -242,8 +412,11 @@ describe("agent-team client-runtime store", () => {
     store.applyEvent(
       "h",
       event(7, {
-        type: "agent_team_run_updated",
-        run: run("run-1", { status: "completed", result_summary: "done" }),
+        type: "agent_team_worker_updated",
+        worker: worker("w-1", {
+          status: "completed",
+          result_summary: "done",
+        }),
       }),
     );
     store.applyEvent(
@@ -253,10 +426,46 @@ describe("agent-team client-runtime store", () => {
         policy: { ...policy, max_concurrency: 5 },
       }),
     );
+    store.applyEvent(
+      "h",
+      event(9, {
+        type: "agent_team_playbook_run_updated",
+        run: playbookRun("pb-1"),
+      }),
+    );
+    store.applyEvent(
+      "h",
+      event(10, {
+        type: "thread_artifact_updated",
+        artifact: artifact("a-1"),
+      }),
+    );
+    store.applyEvent(
+      "h",
+      event(11, {
+        type: "thread_artifact_updated",
+        artifact: artifact("a-1", { pinned: true, updated_at: 200 }),
+      }),
+    );
+    store.applyEvent(
+      "h",
+      event(12, {
+        type: "thread_artifact_updated",
+        artifact: artifact("a-2", { created_at: 200 }),
+      }),
+    );
+    store.applyEvent(
+      "h",
+      event(13, {
+        type: "thread_artifact_deleted",
+        thread_id: "t1",
+        artifact_id: "a-1",
+      }),
+    );
     const host = store.getState().hosts.h;
-    expect(host.agentTeamRunsByThread.t1?.[0]?.status).toBe("completed");
-    expect(host.agentTeamRunsByThread.t1?.[0]?.result_summary).toBe("done");
-    const items = host.agentTeamItemsByRun["run-1"] ?? [];
+    expect(host.agentTeamWorkers.t1?.[0]?.status).toBe("completed");
+    expect(host.agentTeamWorkers.t1?.[0]?.result_summary).toBe("done");
+    const items = host.workerItems["w-1"] ?? [];
     expect(items.map((entry) => entry.sequence)).toEqual([1, 2, 3]);
     expect(items[0]?.text).toBe("first");
     expect(items[2]).toMatchObject({
@@ -271,6 +480,10 @@ describe("agent-team client-runtime store", () => {
       ...policy,
       max_concurrency: 5,
     });
+    expect(host.playbookRuns.t1?.[0]?.playbook_run_id).toBe("pb-1");
+    expect(host.threadArtifacts.t1?.map((entry) => entry.artifact_id)).toEqual([
+      "a-2",
+    ]);
   });
 
   it("syncs the global policy event to every cached thread policy", () => {
@@ -292,122 +505,494 @@ describe("agent-team client-runtime store", () => {
     expect(host.agentTeamPolicyByThread.t2).toEqual(next);
   });
 
-  it("cleans agent_team slices on thread deletion and LRU eviction", () => {
+  it("merges structured worker turns and live deltas into the hot snapshot", () => {
+    const store = createBraidStore();
+    store.applyAgentTeamWorkerTurns("h", {
+      worker_id: "w-1",
+      turns: [
+        workerTurn("turn-2", {
+          worker_id: "w-1",
+          ordinal: 2,
+          created_at: 200,
+        }),
+        workerTurn("turn-1", { worker_id: "w-1", ordinal: 1 }),
+      ],
+      hot: hotSnapshot("w-1", "turn-2", 2, "hel"),
+    });
+    let host = store.getState().hosts.h;
+    expect(host.workerTurns["w-1"]?.map((entry) => entry.turn_id)).toEqual([
+      "turn-1",
+      "turn-2",
+    ]);
+    expect(host.workerHotSnapshots["w-1"]?.text).toBe("hel");
+
+    const textItem: TurnItem = {
+      item_id: "item-1",
+      ordinal: 3,
+      kind: "assistant_text",
+      segment_id: "s-2",
+      text: "extra",
+      tool_call_id: null,
+      approval_id: null,
+      subagent_id: null,
+      payload: null,
+      created_at: 110,
+      finished_at: 110,
+    };
+    store.applyEvents("h", [
+      event(1, {
+        type: "agent_team_worker_turn_delta",
+        delta: {
+          worker_id: "w-1",
+          turn_id: "turn-2",
+          delta_seq: 3,
+          kind: "text",
+          segment_id: "s-1",
+          text_delta: "lo",
+          reasoning_delta: null,
+          item: null,
+          tool: null,
+          status: null,
+          done: false,
+        },
+      }),
+      event(2, {
+        type: "agent_team_worker_turn_delta",
+        delta: {
+          worker_id: "w-1",
+          turn_id: "turn-2",
+          delta_seq: 4,
+          kind: "reasoning",
+          segment_id: "r-1",
+          text_delta: null,
+          reasoning_delta: "think",
+          item: null,
+          tool: null,
+          status: null,
+          done: false,
+        },
+      }),
+      event(3, {
+        type: "agent_team_worker_turn_delta",
+        delta: {
+          worker_id: "w-1",
+          turn_id: "turn-2",
+          delta_seq: 5,
+          kind: "tool",
+          segment_id: null,
+          text_delta: null,
+          reasoning_delta: null,
+          item: null,
+          tool: toolCall("tc-1"),
+          status: null,
+          done: false,
+        },
+      }),
+      // A replayed delta sequence is ignored.
+      event(4, {
+        type: "agent_team_worker_turn_delta",
+        delta: {
+          worker_id: "w-1",
+          turn_id: "turn-2",
+          delta_seq: 4,
+          kind: "reasoning",
+          segment_id: "r-1",
+          text_delta: null,
+          reasoning_delta: "duplicate",
+          item: null,
+          tool: null,
+          status: null,
+          done: false,
+        },
+      }),
+      event(5, {
+        type: "agent_team_worker_turn_delta",
+        delta: {
+          worker_id: "w-1",
+          turn_id: "turn-2",
+          delta_seq: 6,
+          kind: "item",
+          segment_id: null,
+          text_delta: null,
+          reasoning_delta: null,
+          item: textItem,
+          tool: null,
+          status: null,
+          done: false,
+        },
+      }),
+    ]);
+    host = store.getState().hosts.h;
+    const hot = host.workerHotSnapshots["w-1"];
+    expect(hot?.delta_seq).toBe(6);
+    expect(hot?.text).toBe("hello");
+    expect(hot?.reasoning).toBe("think");
+    expect(hot?.active_tools.map((entry) => entry.tool_call_id)).toEqual([
+      "tc-1",
+    ]);
+    expect(
+      hot?.items?.some(
+        (entry) => entry.kind === "tool_call" && entry.tool_call_id === "tc-1",
+      ),
+    ).toBe(true);
+    expect(hot?.items?.some((entry) => entry.item_id === "item-1")).toBe(true);
+    expect(hot?.first_token_at).not.toBeNull();
+
+    // A stale hot snapshot replay never regresses a newer delta sequence.
+    store.applyEvent(
+      "h",
+      event(6, {
+        type: "agent_team_worker_hot_snapshot",
+        snapshot: hotSnapshot("w-1", "turn-2", 1, "old"),
+      }),
+    );
+    expect(store.getState().hosts.h.workerHotSnapshots["w-1"]?.text).toBe(
+      "hello",
+    );
+    store.applyEvent(
+      "h",
+      event(7, {
+        type: "agent_team_worker_hot_snapshot",
+        snapshot: hotSnapshot("w-1", "turn-2", 10, "authoritative"),
+      }),
+    );
+    expect(store.getState().hosts.h.workerHotSnapshots["w-1"]?.text).toBe(
+      "authoritative",
+    );
+
+    // A terminal turn update upserts the turn and clears its hot snapshot.
+    store.applyEvent(
+      "h",
+      event(8, {
+        type: "agent_team_worker_turn_updated",
+        turn: workerTurn("turn-2", {
+          worker_id: "w-1",
+          ordinal: 2,
+          status: "completed",
+          created_at: 200,
+        }),
+      }),
+    );
+    host = store.getState().hosts.h;
+    expect(host.workerHotSnapshots["w-1"]).toBeUndefined();
+    expect(host.workerTurns["w-1"]?.[1]?.status).toBe("completed");
+  });
+
+  it("clears the worker hot snapshot on a terminal delta status", () => {
+    const store = createBraidStore();
+    store.applyEvent(
+      "h",
+      event(1, {
+        type: "agent_team_worker_hot_snapshot",
+        snapshot: hotSnapshot("w-1", "turn-1", 1, "stream"),
+      }),
+    );
+    store.applyEvent(
+      "h",
+      event(2, {
+        type: "agent_team_worker_turn_delta",
+        delta: {
+          worker_id: "w-1",
+          turn_id: "turn-1",
+          delta_seq: 2,
+          kind: "status",
+          segment_id: null,
+          text_delta: null,
+          reasoning_delta: null,
+          item: null,
+          tool: null,
+          status: "completed",
+          done: true,
+        },
+      }),
+    );
+    expect(store.getState().hosts.h.workerHotSnapshots["w-1"]).toBeUndefined();
+  });
+
+  it("cleans agent-team and artifact slices on thread deletion and LRU eviction", () => {
     const store = createBraidStore();
     store.applySnapshot(
       "h",
       "t1",
-      snapshot([run("run-1", { parent_thread_id: "t1" })]),
+      snapshot([worker("w-1", { parent_thread_id: "t1" })], policy, "t1", {
+        agent_team_playbook_runs: [playbookRun("pb-1", { thread_id: "t1" })],
+        thread_artifacts: [artifact("a-1", { thread_id: "t1" })],
+      }),
     );
-    store.applyAgentTeamHistory("h", {
-      run_id: "run-1",
-      items: [item(1)],
+    store.applyAgentTeamWorkerHistory("h", {
+      worker_id: "w-1",
+      items: [workerItem(1)],
       has_more: false,
       next_after_sequence: 1,
+    });
+    store.applyAgentTeamWorkerTurns("h", {
+      worker_id: "w-1",
+      turns: [workerTurn("turn-1")],
+      hot: hotSnapshot("w-1", "turn-1", 1, "live"),
     });
     store.applyEvent(
       "h",
       event(2, { type: "thread_deleted", thread_id: "t1" }),
     );
     let host = store.getState().hosts.h;
-    expect(host.agentTeamRunsByThread.t1).toBeUndefined();
-    expect(host.agentTeamItemsByRun["run-1"]).toBeUndefined();
+    expect(host.agentTeamWorkers.t1).toBeUndefined();
+    expect(host.workerItems["w-1"]).toBeUndefined();
+    expect(host.workerTurns["w-1"]).toBeUndefined();
+    expect(host.workerHotSnapshots["w-1"]).toBeUndefined();
     expect(host.agentTeamPolicyByThread.t1).toBeUndefined();
+    expect(host.playbookRuns.t1).toBeUndefined();
+    expect(host.threadArtifacts.t1).toBeUndefined();
 
     const ids = Array.from({ length: 14 }, (_, index) => `t${index + 1}`);
     for (const id of ids) {
       store.applySnapshot(
         "h",
         id,
-        snapshot([run(`run-${id}`, { parent_thread_id: id })], policy, id),
+        snapshot([worker(`w-${id}`, { parent_thread_id: id })], policy, id, {
+          agent_team_playbook_runs: [
+            playbookRun(`pb-${id}`, { thread_id: id }),
+          ],
+          thread_artifacts: [artifact(`a-${id}`, { thread_id: id })],
+        }),
       );
-      store.applyAgentTeamHistory("h", {
-        run_id: `run-${id}`,
-        items: [item(1, { run_id: `run-${id}` })],
+      store.applyAgentTeamWorkerHistory("h", {
+        worker_id: `w-${id}`,
+        items: [workerItem(1, { worker_id: `w-${id}` })],
         has_more: false,
         next_after_sequence: 1,
+      });
+      store.applyAgentTeamWorkerTurns("h", {
+        worker_id: `w-${id}`,
+        turns: [workerTurn(`turn-${id}`, { worker_id: `w-${id}` })],
+        hot: hotSnapshot(`w-${id}`, `turn-${id}`, 1, "live"),
       });
       store.touchThread("h", id);
     }
     host = store.getState().hosts.h;
-    expect(host.agentTeamRunsByThread.t1).toBeUndefined();
-    expect(host.agentTeamItemsByRun["run-t1"]).toBeUndefined();
+    expect(host.agentTeamWorkers.t1).toBeUndefined();
+    expect(host.workerItems["w-t1"]).toBeUndefined();
+    expect(host.workerTurns["w-t1"]).toBeUndefined();
+    expect(host.workerHotSnapshots["w-t1"]).toBeUndefined();
     expect(host.agentTeamPolicyByThread.t1).toBeUndefined();
-    expect(host.agentTeamRunsByThread.t2).toBeUndefined();
-    expect(host.agentTeamRunsByThread.t3).toHaveLength(1);
-    expect(host.agentTeamItemsByRun["run-t3"]).toHaveLength(1);
+    expect(host.playbookRuns.t1).toBeUndefined();
+    expect(host.threadArtifacts.t1).toBeUndefined();
+    expect(host.agentTeamWorkers.t2).toBeUndefined();
+    expect(host.agentTeamWorkers.t3).toHaveLength(1);
+    expect(host.workerItems["w-t3"]).toHaveLength(1);
+    expect(host.workerTurns["w-t3"]).toHaveLength(1);
+    expect(host.workerHotSnapshots["w-t3"]?.text).toBe("live");
     expect(host.agentTeamPolicyByThread.t3).toEqual(policy);
+    expect(host.playbookRuns.t3).toHaveLength(1);
+    expect(host.threadArtifacts.t3).toHaveLength(1);
   });
 
-  it("merges paginated history items into the run slice", () => {
+  it("merges paginated worker history items into the worker slice", () => {
     const store = createBraidStore();
-    store.applyAgentTeamHistory("h", {
-      run_id: "run-1",
-      items: [item(2), item(1)],
+    store.applyAgentTeamWorkerHistory("h", {
+      worker_id: "w-1",
+      items: [workerItem(2), workerItem(1)],
       has_more: false,
       next_after_sequence: 2,
     });
-    store.applyAgentTeamHistory("h", {
-      run_id: "run-1",
-      items: [item(2, { text: "updated?" }), item(3)],
+    store.applyAgentTeamWorkerHistory("h", {
+      worker_id: "w-1",
+      items: [workerItem(2, { text: "updated?" }), workerItem(3)],
       has_more: false,
       next_after_sequence: 3,
     });
-    const items = store.getState().hosts.h.agentTeamItemsByRun["run-1"] ?? [];
+    const items = store.getState().hosts.h.workerItems["w-1"] ?? [];
     expect(items.map((entry) => entry.sequence)).toEqual([1, 2, 3]);
     expect(items[1]?.text).toBe("item 2");
   });
 
-  it("exposes agent_team query keys and HTTP reads", async () => {
-    const calls: string[] = [];
+  it("exposes agent_team and thread artifact query keys and HTTP reads", async () => {
+    const calls: Array<{ url: string; method: string; body?: unknown }> = [];
+    const agent = {
+      agent_id: "scout",
+      display_name: "Scout",
+    } as AgentTeamAgentProfile;
+    const playbook = {
+      playbook_id: "feature-flow",
+      display_name: "Feature Flow",
+    } as AgentTeamPlaybookDefinition;
+    const stored = artifact("a-1");
+    const pinned = artifact("a-1", { pinned: true, updated_at: 200 });
     const http = new HttpClient({
       baseUrl: "https://host.example",
-      fetchImpl: (async (url: string) => {
-        calls.push(url);
-        if (url.includes("/api/agent_team/roles")) {
+      fetchImpl: (async (url: string, init?: RequestInit) => {
+        calls.push({
+          url,
+          method: init?.method ?? "GET",
+          body: init?.body ? JSON.parse(String(init.body)) : undefined,
+        });
+        if (url.endsWith("/api/agent_team/agents")) {
+          return new Response(JSON.stringify({ agents: [agent] }), {
+            status: 200,
+          });
+        }
+        if (url.endsWith("/api/agent_team/playbooks")) {
+          return new Response(JSON.stringify({ playbooks: [playbook] }), {
+            status: 200,
+          });
+        }
+        if (url.includes("/agent-team-workers/w-1/diff")) {
+          return new Response(
+            JSON.stringify({ files: [], patches: [], has_more: false }),
+            { status: 200 },
+          );
+        }
+        if (url.includes("/artifacts") && init?.method === "DELETE") {
+          return new Response(null, { status: 204 });
+        }
+        if (url.includes("/artifacts") && init?.method === "PATCH") {
+          return new Response(JSON.stringify(pinned), { status: 200 });
+        }
+        if (url.includes("/artifacts") && init?.method === "POST") {
+          return new Response(JSON.stringify(stored), { status: 200 });
+        }
+        if (url.includes("/artifacts")) {
+          return new Response(JSON.stringify({ artifacts: [stored] }), {
+            status: 200,
+          });
+        }
+        if (url.includes("/api/usage")) {
           return new Response(
             JSON.stringify({
-              roles: [
+              days: 7,
+              totals: {
+                input_tokens: 10,
+                output_tokens: 5,
+                total_tokens: 15,
+                cost_usd: 0.1,
+              },
+              sources: [
                 {
-                  role_id: "scout",
-                  display_name: "Scout",
-                } as AgentTeamRoleProfile,
+                  source: "agent_team",
+                  usage: {
+                    input_tokens: 10,
+                    output_tokens: 5,
+                    total_tokens: 15,
+                    cost_usd: 0.1,
+                  },
+                  cost: {
+                    reported_usd: 0.1,
+                    reported_turns: 1,
+                    missing_turns: 0,
+                  },
+                },
               ],
+              by_agent: [
+                {
+                  key: "scout",
+                  usage: {
+                    input_tokens: 10,
+                    output_tokens: 5,
+                    total_tokens: 15,
+                    cost_usd: 0.1,
+                  },
+                  cost: {
+                    reported_usd: 0.1,
+                    reported_turns: 1,
+                    missing_turns: 0,
+                  },
+                },
+              ],
+              providers: [],
+              models: [],
+              projects: [],
+              cost: { reported_usd: 0.1, reported_turns: 1, missing_turns: 0 },
+              daily: [],
+              weekly: [],
             }),
             { status: 200 },
           );
         }
-        return new Response(
-          JSON.stringify({ files: [], patches: [], has_more: false }),
-          { status: 200 },
-        );
+        throw new Error(`unexpected url ${url}`);
       }) as typeof fetch,
     });
     // Detached methods keep their client binding.
-    const listRoles = http.listAgentTeamRoles;
-    const roles = await listRoles();
-    expect(roles).toHaveLength(1);
-    expect(calls[0]).toBe("https://host.example/api/agent_team/roles");
-    const diff = await http.getAgentTeamRunDiff("t1", "run-1");
+    const listAgents = http.listAgentTeamAgents;
+    const agents = await listAgents();
+    expect(agents).toHaveLength(1);
+    expect(calls[0]).toEqual({
+      url: "https://host.example/api/agent_team/agents",
+      method: "GET",
+      body: undefined,
+    });
+    const playbooks = await http.listAgentTeamPlaybooks();
+    expect(playbooks).toHaveLength(1);
+    expect(calls[1]?.url).toBe("https://host.example/api/agent_team/playbooks");
+    const diff = await http.getAgentTeamWorkerDiff("t1", "w-1");
     expect(diff.has_more).toBe(false);
-    expect(calls[1]).toBe(
-      "https://host.example/api/threads/t1/agent-team-runs/run-1/diff",
+    expect(calls[2]?.url).toBe(
+      "https://host.example/api/threads/t1/agent-team-workers/w-1/diff",
     );
-    expect(agentTeamKeys.roles("h").queryKey).toEqual([
+    const artifacts = await http.listThreadArtifacts("t1");
+    expect(artifacts).toHaveLength(1);
+    expect(calls[3]?.url).toBe("https://host.example/api/threads/t1/artifacts");
+    const created = await http.upsertThreadArtifact("t1", {
+      path: "/tmp/a.md",
+      title: "A",
+      kind: "report",
+      source: "workspace",
+      source_worker_id: null,
+      pinned: false,
+    });
+    expect(created.artifact_id).toBe("a-1");
+    expect(calls[4]).toMatchObject({
+      url: "https://host.example/api/threads/t1/artifacts",
+      method: "POST",
+      body: {
+        path: "/tmp/a.md",
+        title: "A",
+        kind: "report",
+        source: "workspace",
+        source_worker_id: null,
+        pinned: false,
+      },
+    });
+    const updated = await http.setThreadArtifactPinned("t1", "a-1", true);
+    expect(updated.pinned).toBe(true);
+    expect(calls[5]).toMatchObject({
+      url: "https://host.example/api/threads/t1/artifacts/a-1",
+      method: "PATCH",
+      body: { pinned: true },
+    });
+    await http.deleteThreadArtifact("t1", "a-1");
+    expect(calls[6]).toMatchObject({
+      url: "https://host.example/api/threads/t1/artifacts/a-1",
+      method: "DELETE",
+    });
+    const usage = await http.getUsage(7);
+    expect(usage.sources[0]?.source).toBe("agent_team");
+    expect(usage.by_agent[0]?.key).toBe("scout");
+
+    expect(agentTeamKeys.agents("h").queryKey).toEqual([
       "h",
       "agent_team",
-      "roles",
+      "agents",
     ]);
-    expect(agentTeamKeys.runDiff("h", "t1", "run-1").queryKey).toEqual([
+    expect(agentTeamKeys.playbooks("h").queryKey).toEqual([
       "h",
       "agent_team",
-      "run-diff",
+      "playbooks",
+    ]);
+    expect(agentTeamKeys.workerDiff("h", "t1", "w-1").queryKey).toEqual([
+      "h",
+      "agent_team",
+      "worker-diff",
       "t1",
-      "run-1",
+      "w-1",
+    ]);
+    expect(threadArtifactKeys.list("h", "t1").queryKey).toEqual([
+      "h",
+      "thread_artifact",
+      "list",
+      "t1",
     ]);
   });
 
-  it("sends every agent_team RPC method with its wire name", async () => {
+  it("sends every v5 agent-team and artifact RPC method with its wire name", async () => {
     const frames: Array<{ method: string; params: Record<string, unknown> }> =
       [];
     const descriptor: HostDescriptor = {
@@ -417,8 +1002,8 @@ describe("agent-team client-runtime store", () => {
       os: "macos",
       arch: "aarch64",
       server_version: "1",
-      protocol_version: 4,
-      min_compatible_protocol: 4,
+      protocol_version: 5,
+      min_compatible_protocol: 5,
       available_providers: [],
       capabilities: {
         supports_pty: true,
@@ -479,19 +1064,17 @@ describe("agent-team client-runtime store", () => {
     });
     await client.connect();
     expect(socket?.readyState).toBe(1);
-    await client.agentTeamRoleList();
-    await client.agentTeamRoleUpsert({
-      input: { role_id: "custom" },
+    await client.agentTeamAgentList();
+    await client.agentTeamAgentUpsert({
+      input: { agent_id: "custom" },
     });
-    await client.agentTeamRoleReset({});
-    await client.agentTeamRoleDelete({
-      role_id: "custom",
-    });
-    await client.agentTeamRolePreviewPrompt({
-      role_id: "scout",
+    await client.agentTeamAgentReset({});
+    await client.agentTeamAgentDelete({ agent_id: "custom" });
+    await client.agentTeamAgentPreviewPrompt({
+      agent_id: "scout",
       system_prompt_override: "Custom prompt",
     });
-    await client.agentTeamRunSpawn({
+    await client.agentTeamWorkerSpawn({
       thread_id: "t1",
       trigger_source: "user_mention",
       targets: [
@@ -503,67 +1086,159 @@ describe("agent-team client-runtime store", () => {
             write_scope: [],
             anchor_refs: [],
             verify_commands: [],
+            upstream_worker_ids: [],
+            parent_context_mode: "none",
+            artifact_refs: [],
+            attachment_ids: [],
           },
         },
       ],
     });
-    await client.agentTeamRunHistory({
+    await client.agentTeamWorkerHistory({
       thread_id: "t1",
-      run_id: "r1",
+      worker_id: "w1",
       after_sequence: 0,
     });
-    await client.agentTeamRunSteer({
+    await client.agentTeamWorkerTurns({
       thread_id: "t1",
-      run_id: "r1",
+      worker_id: "w1",
+    });
+    await client.agentTeamWorkerSteer({
+      thread_id: "t1",
+      worker_id: "w1",
       text: "steer",
     });
-    await client.agentTeamRunFollowup({
+    await client.agentTeamWorkerFollowup({
       thread_id: "t1",
-      run_id: "r1",
+      worker_id: "w1",
       text: "follow",
     });
-    await client.agentTeamRunCancel({ thread_id: "t1", run_id: "r1" });
-    await client.agentTeamRunRetry({ thread_id: "t1", run_id: "r1" });
-    await client.agentTeamRunHandoff({ thread_id: "t1", run_id: "r1" });
-    await client.agentTeamWorktreeMerge({ thread_id: "t1", run_id: "r1" });
-    await client.agentTeamWorktreeDiscard({ thread_id: "t1", run_id: "r1" });
+    await client.agentTeamWorkerCancel({ thread_id: "t1", worker_id: "w1" });
+    await client.agentTeamWorkerRetry({ thread_id: "t1", worker_id: "w1" });
+    await client.agentTeamWorkerHandoff({ thread_id: "t1", worker_id: "w1" });
+    await client.agentTeamWorktreeMerge({ thread_id: "t1", worker_id: "w1" });
+    await client.agentTeamWorktreeDiscard({ thread_id: "t1", worker_id: "w1" });
     await client.agentTeamPolicyUpdate({
       max_concurrency: 2,
       auto_feedback_to_lead: false,
     });
+    await client.agentTeamPlaybookList();
+    await client.agentTeamPlaybookRunList({ thread_id: "t1" });
+    await client.agentTeamPlaybookRunStart({
+      thread_id: "t1",
+      playbook_id: "feature-flow",
+    });
+    await client.agentTeamPlaybookRunAdvance({
+      thread_id: "t1",
+      playbook_run_id: "pb-1",
+    });
+    await client.agentTeamPlaybookRunCancel({
+      thread_id: "t1",
+      playbook_run_id: "pb-1",
+    });
+    await client.threadArtifactList("t1");
+    await client.threadArtifactUpsert({
+      thread_id: "t1",
+      path: "/tmp/a.md",
+      title: "A",
+      kind: "report",
+      source: "workspace",
+      pinned: true,
+    });
+    await client.threadArtifactSetPinned({
+      thread_id: "t1",
+      artifact_id: "a-1",
+      pinned: false,
+    });
+    await client.threadArtifactDelete({
+      thread_id: "t1",
+      artifact_id: "a-1",
+    });
     expect(frames.map((frame) => frame.method)).toEqual([
-      "agent_team_role_list",
-      "agent_team_role_upsert",
-      "agent_team_role_reset",
-      "agent_team_role_delete",
-      "agent_team_role_preview_prompt",
-      "agent_team_run_spawn",
-      "agent_team_run_history",
-      "agent_team_run_steer",
-      "agent_team_run_followup",
-      "agent_team_run_cancel",
-      "agent_team_run_retry",
-      "agent_team_run_handoff",
+      "agent_team_agent_list",
+      "agent_team_agent_upsert",
+      "agent_team_agent_reset",
+      "agent_team_agent_delete",
+      "agent_team_agent_preview_prompt",
+      "agent_team_worker_spawn",
+      "agent_team_worker_history",
+      "agent_team_worker_turns",
+      "agent_team_worker_steer",
+      "agent_team_worker_followup",
+      "agent_team_worker_cancel",
+      "agent_team_worker_retry",
+      "agent_team_worker_handoff",
       "agent_team_worktree_merge",
       "agent_team_worktree_discard",
       "agent_team_policy_update",
+      "agent_team_playbook_list",
+      "agent_team_playbook_run_list",
+      "agent_team_playbook_run_start",
+      "agent_team_playbook_run_advance",
+      "agent_team_playbook_run_cancel",
+      "thread_artifact_list",
+      "thread_artifact_upsert",
+      "thread_artifact_set_pinned",
+      "thread_artifact_delete",
     ]);
     expect(frames[0]?.params).toEqual({});
-    expect(frames[1]?.params).toEqual({ input: { role_id: "custom" } });
-    expect(frames[2]?.params).toEqual({ role_id: null });
-    expect(frames[3]?.params).toEqual({ role_id: "custom" });
+    expect(frames[1]?.params).toEqual({ input: { agent_id: "custom" } });
+    expect(frames[2]?.params).toEqual({ agent_id: null });
+    expect(frames[3]?.params).toEqual({ agent_id: "custom" });
     expect(frames[4]?.params).toEqual({
-      role_id: "scout",
+      agent_id: "scout",
       system_prompt_override: "Custom prompt",
       permission_policy_override: null,
     });
     expect(frames[5]?.params.trigger_source).toBe("user_mention");
-    expect(frames[14]?.params).toEqual({
+    expect(frames[6]?.params).toEqual({
+      thread_id: "t1",
+      worker_id: "w1",
+      after_sequence: 0,
+      limit: null,
+    });
+    expect(frames[7]?.params).toEqual({
+      thread_id: "t1",
+      worker_id: "w1",
+    });
+    expect(frames[11]?.params).toEqual({
+      thread_id: "t1",
+      worker_id: "w1",
+      provider: null,
+      model: null,
+      reasoning_effort: null,
+    });
+    expect(frames[15]?.params).toEqual({
       max_concurrency: 2,
       auto_merge_if_clean: null,
       review_rounds_limit: null,
       auto_feedback_to_lead: false,
     });
-    expect(client.agentTeamRunSpawn.name).toMatch(/^bound /);
+    expect(frames[16]?.params).toEqual({});
+    expect(frames[17]?.params).toEqual({ thread_id: "t1" });
+    expect(frames[18]?.params).toEqual({
+      thread_id: "t1",
+      playbook_id: "feature-flow",
+      parent_turn_id: null,
+      goal: null,
+    });
+    expect(frames[19]?.params).toEqual({
+      thread_id: "t1",
+      playbook_run_id: "pb-1",
+      note: null,
+    });
+    expect(frames[21]?.params).toEqual({ thread_id: "t1" });
+    expect(frames[23]?.params).toEqual({
+      thread_id: "t1",
+      artifact_id: "a-1",
+      pinned: false,
+    });
+    expect(frames[24]?.params).toEqual({
+      thread_id: "t1",
+      artifact_id: "a-1",
+    });
+    expect(client.agentTeamWorkerSpawn.name).toMatch(/^bound /);
+    expect("agentTeamRoleList" in client).toBe(false);
+    expect("agentTeamRunSpawn" in client).toBe(false);
   });
 });

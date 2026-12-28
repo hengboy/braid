@@ -1,14 +1,22 @@
 import type {
   AgentExtensionList,
-  AgentTeamRunSummary,
+  AgentTeamAgentProfile,
+  AgentTeamPlaybookDefinition,
+  AgentTeamWorkerSummary,
+  AttachmentInfo,
   FileSearchResponse,
   HostDescriptor,
   Thread,
+  ThreadArtifact,
   Workspace,
 } from "@braid/protocol-ts";
-import { render, screen, within } from "@testing-library/react";
+import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  buildAgentTeamDispatch,
+  parseAgentTeamMentions,
+} from "@/features/thread/agent-team-runs";
 import {
   composeExtensionMessage,
   filterAgentExtensions,
@@ -16,7 +24,19 @@ import {
   removeExtensionTokens,
   splitExtensionSegments,
 } from "@/features/thread/agentExtensions";
-import { Composer } from "@/features/thread/Composer";
+import {
+  Composer,
+  type ComposerDraft,
+  type ComposerInputState,
+} from "@/features/thread/Composer";
+import {
+  readThreadInput,
+  writeThreadInput,
+} from "@/features/thread/composer-drafts";
+import {
+  agentTeamIsolationModeForPolicy,
+  agentTeamPermissionPolicyForMode,
+} from "@/features/thread/permissionModes";
 import { makeHostDescriptor } from "./host-fixtures";
 
 function providerSummary(
@@ -136,15 +156,146 @@ const extensionList: AgentExtensionList = {
   ],
 };
 
+function agentProfile(
+  overrides: Partial<AgentTeamAgentProfile> = {},
+): AgentTeamAgentProfile {
+  return {
+    agent_id: "scout",
+    display_name: "Scout",
+    builtin: true,
+    provider: "opencode",
+    model: "deepseek-v4.1-flash",
+    reasoning_effort: null,
+    permission_policy: "read_only",
+    prefer_heterogeneous: false,
+    system_prompt: "",
+    updated_at: 1,
+    can_delegate: false,
+    max_child_depth: 0,
+    ...overrides,
+  };
+}
+
+function playbookFixture(
+  overrides: Partial<AgentTeamPlaybookDefinition> = {},
+): AgentTeamPlaybookDefinition {
+  return {
+    playbook_id: "feature-flow",
+    display_name: "Feature Flow",
+    description: "Scout → Spec → Implementer → Reviewer → Merge",
+    builtin: true,
+    stages: [],
+    ...overrides,
+  };
+}
+
+function workerFixture(
+  overrides: Partial<AgentTeamWorkerSummary> = {},
+): AgentTeamWorkerSummary {
+  return {
+    worker_id: "worker-2",
+    short_id: "impl-2",
+    parent_thread_id: "thread-1",
+    parent_turn_id: null,
+    trigger_source: "user_mention",
+    agent_id: "implementer",
+    title: "Implement cursor export",
+    provider: "claude",
+    provider_session_id: null,
+    model: "claude-model-1",
+    reasoning_effort: "high",
+    permission_policy: "isolated_write",
+    isolation_mode: "isolated_worktree",
+    workspace_id: "ws-1",
+    worktree_branch: "braid/agent-team-w2",
+    worktree_merge_state: "pending",
+    merge_conflict: null,
+    task_packet: {
+      goal: "Implement export",
+      read_scope: [],
+      write_scope: [],
+      anchor_refs: [],
+      verify_commands: [],
+      expected_verdict: null,
+      upstream_worker_ids: [],
+      parent_context_mode: "none",
+      handoff_digest: null,
+      artifact_refs: [],
+      attachment_ids: [],
+      workspace_from_worker_id: null,
+    },
+    status: "completed",
+    verdict: "done",
+    result_summary: null,
+    error_code: null,
+    error_message: null,
+    usage: null,
+    total_usage: null,
+    changed_files: [],
+    verification_results: [],
+    routing_note: null,
+    review_round: 0,
+    summarized_to_lead: false,
+    consumed_by_wait: false,
+    item_count: 0,
+    turn_count: 1,
+    last_sequence: 0,
+    created_at: 1,
+    started_at: null,
+    finished_at: null,
+    parent_worker_id: null,
+    depth: 1,
+    auto_feedback: false,
+    playbook_run_id: null,
+    ...overrides,
+  };
+}
+
+function artifactFixture(
+  overrides: Partial<ThreadArtifact> = {},
+): ThreadArtifact {
+  return {
+    artifact_id: "art-1",
+    thread_id: "thread-1",
+    path: "order-export-plan.md",
+    title: "Order export plan",
+    kind: "plan",
+    source: "main_session",
+    source_worker_id: null,
+    pinned: true,
+    created_at: 1,
+    updated_at: 1,
+    ...overrides,
+  };
+}
+
+function attachmentFixture(id = "att-1"): AttachmentInfo {
+  return {
+    attachment_id: id,
+    thread_id: "thread-1",
+    name: "notes.txt",
+    mime_type: "text/plain",
+    size_bytes: 11,
+    sha256: "a".repeat(64),
+    created_at: 1,
+  };
+}
+
 function renderComposer(
   overrides: {
-    onSubmit?: (draft: { text: string }) => void;
+    onSubmit?: (draft: ComposerDraft) => void;
     onLoadAgentExtensions?: (providerId: string) => Promise<AgentExtensionList>;
-    agentTeamRuns?: readonly AgentTeamRunSummary[];
+    agentTeamAgents?: readonly AgentTeamAgentProfile[];
+    agentTeamPlaybooks?: readonly AgentTeamPlaybookDefinition[];
+    agentTeamWorkers?: readonly AgentTeamWorkerSummary[];
+    threadArtifacts?: readonly ThreadArtifact[];
+    agentTeamMenuEnabled?: boolean;
     onSearchFiles?: (query: string) => Promise<FileSearchResponse>;
+    pluginMentions?: readonly string[];
+    initialInput?: Partial<ComposerInputState>;
   } = {},
 ) {
-  const onSubmit = overrides.onSubmit ?? vi.fn();
+  const onSubmit = vi.fn(overrides.onSubmit ?? (() => undefined));
   const onLoadAgentExtensions =
     overrides.onLoadAgentExtensions ?? vi.fn(async () => extensionList);
   render(
@@ -155,58 +306,58 @@ function renderComposer(
       onSubmit={onSubmit}
       workspace={workspaceFixture()}
       onLoadAgentExtensions={onLoadAgentExtensions}
-      agentTeamRuns={overrides.agentTeamRuns}
+      agentTeamAgents={overrides.agentTeamAgents}
+      agentTeamPlaybooks={overrides.agentTeamPlaybooks}
+      agentTeamWorkers={overrides.agentTeamWorkers}
+      threadArtifacts={overrides.threadArtifacts}
+      agentTeamMenuEnabled={overrides.agentTeamMenuEnabled}
       onSearchFiles={overrides.onSearchFiles}
+      pluginMentions={overrides.pluginMentions}
+      initialInput={overrides.initialInput}
     />,
   );
   return { onSubmit, onLoadAgentExtensions };
 }
 
-function agentTeamRunFixture(): AgentTeamRunSummary {
-  return {
-    run_id: "run-1",
-    parent_thread_id: "thread-1",
-    parent_turn_id: null,
-    trigger_source: "user_mention",
-    role_id: "reviewer",
-    title: "Review auth flow",
+const defaultAgents = [
+  agentProfile(), // scout
+  agentProfile({
+    agent_id: "implementer",
+    display_name: "Implementer",
     provider: "claude",
-    provider_session_id: null,
-    model: "claude-sonnet-4-20250514",
-    reasoning_effort: "high",
-    permission_policy: "read_only",
-    isolation_mode: "shared_read",
-    workspace_id: "ws-1",
-    worktree_branch: null,
-    worktree_merge_state: "none",
-    merge_conflict: null,
-    task_packet: {
-      goal: "Review auth",
-      read_scope: [],
-      write_scope: [],
-      anchor_refs: [],
-      verify_commands: [],
-      expected_verdict: null,
-    },
-    status: "running",
-    verdict: null,
-    result_summary: null,
-    error_code: null,
-    error_message: null,
-    usage: null,
-    changed_files: [],
-    review_round: 0,
-    summarized_to_lead: false,
-    item_count: 0,
-    last_sequence: 0,
-    created_at: 1_700_000_000_000,
-    started_at: 1_700_000_000_100,
-    finished_at: null,
-    parent_run_id: null,
-    depth: 0,
-    auto_feedback: false,
-  };
-}
+    model: "claude-model-1",
+    permission_policy: "isolated_write",
+  }),
+  agentProfile({
+    agent_id: "reviewer",
+    display_name: "Reviewer",
+    provider: "codex",
+    model: "codex-model-1",
+    prefer_heterogeneous: true,
+  }),
+  agentProfile({
+    agent_id: "orchestrator",
+    display_name: "Orchestrator",
+    provider: "claude",
+    model: "claude-model-1",
+    can_delegate: true,
+    max_child_depth: 2,
+  }),
+];
+
+const defaultPlaybooks = [
+  playbookFixture(),
+  playbookFixture({
+    playbook_id: "review-gate",
+    display_name: "Review Gate",
+    description: "Heterogeneous reviewer gate",
+  }),
+  playbookFixture({
+    playbook_id: "parallel-implement",
+    display_name: "Parallel Implement",
+    description: "Parallel isolated implement slices",
+  }),
+];
 
 describe("matchExtensionTrigger", () => {
   it("triggers on @ tokens but never on slashes, paths or emails", () => {
@@ -252,7 +403,6 @@ describe("agent extension filtering", () => {
     expect(names("skill")).toEqual(["bro"]);
     expect(names("BRO")).toEqual(["bro"]);
     expect(names("command")).toEqual(["review"]);
-    // The description, source and provider invocation stay out of the search surface.
     expect(names("plain human")).toEqual([]);
     expect(names("user")).toEqual([]);
     expect(names("prompts:review")).toEqual([]);
@@ -286,7 +436,6 @@ describe("composeExtensionMessage", () => {
 describe("splitExtensionSegments", () => {
   const [skill, review] = extensionList.extensions;
 
-  /** Compact description of one split, so an order change stays visible. */
   function shape(text: string): string[] {
     return splitExtensionSegments(text, extensionList.extensions).map(
       (segment) =>
@@ -349,6 +498,413 @@ describe("removeExtensionTokens", () => {
   });
 });
 
+describe("Agent Team mention parsing and permissions", () => {
+  it("classifies line-start versus inline mentions deterministically", () => {
+    const options = {
+      agentIds: ["scout", "implementer"],
+      playbookIds: ["feature-flow"],
+    };
+    const legacyRoleToken = ["@", "role", ":scout"].join("");
+    const mentions = parseAgentTeamMentions(
+      `@implementer build it\nreview please @scout and @worker:scout-1\n@feature-flow next\n${legacyRoleToken} ignored`,
+      options,
+    );
+    expect(
+      mentions.map((mention) => [mention.kind, mention.id, mention.lineStart]),
+    ).toEqual([
+      ["agent", "implementer", true],
+      ["agent", "scout", false],
+      ["worker", "scout-1", false],
+      ["playbook", "feature-flow", true],
+    ]);
+    // Leading indentation keeps line-start classification.
+    expect(
+      parseAgentTeamMentions("  @scout audit", options)[0]?.lineStart,
+    ).toBe(true);
+    expect(parseAgentTeamMentions(`${legacyRoleToken} hi`, options)).toEqual(
+      [],
+    );
+  });
+
+  it("maps the permission matrix with implementer isolated under Supervised", () => {
+    expect(agentTeamPermissionPolicyForMode("supervised", "scout")).toBe(
+      "read_only",
+    );
+    expect(agentTeamPermissionPolicyForMode("full_access", "reviewer")).toBe(
+      "read_only",
+    );
+    expect(agentTeamPermissionPolicyForMode("supervised", "implementer")).toBe(
+      "isolated_write",
+    );
+    expect(agentTeamPermissionPolicyForMode("auto", "implementer")).toBe(
+      "auto_write",
+    );
+    expect(agentTeamIsolationModeForPolicy("isolated_write")).toBe(
+      "isolated_worktree",
+    );
+    expect(
+      agentTeamIsolationModeForPolicy("read_only", {
+        workspaceFromWorkerId: "worker-2",
+      }),
+    ).toBe("shared_read");
+  });
+
+  it("builds a complete structured task packet and reviewer mount plan", () => {
+    const worker = workerFixture();
+    const plan = buildAgentTeamDispatch({
+      target: {
+        kind: "agent",
+        id: "reviewer",
+        token: "@reviewer",
+      },
+      typedMessage: "@reviewer review @worker:impl-2 please",
+      goal: "review @worker:impl-2 please",
+      permissionMode: "supervised",
+      agents: defaultAgents,
+      playbooks: defaultPlaybooks,
+      workers: [worker],
+      inlineWorkerIds: [],
+      taskPacketOptions: {
+        includeRecentDigest: true,
+        artifactRefs: ["art-1"],
+        upstreamWorkerIds: [],
+        attachmentIds: ["att-1"],
+        provider: null,
+        model: null,
+        reasoningEffort: null,
+        isolationMode: null,
+        readScope: "src/export/**",
+        writeScope: "",
+        verifyCommands: "pnpm typecheck\ncargo test -p order-export",
+        workspaceFromWorkerId: null,
+      },
+    });
+    expect(plan?.kind).toBe("spawn");
+    if (plan?.kind !== "spawn") {
+      return;
+    }
+    const target = plan.targets[0];
+    expect(target).toMatchObject({
+      agent_id: "reviewer",
+      permission_policy: "read_only",
+      isolation_mode: "shared_read",
+      task_packet: {
+        goal: "review @worker:impl-2 please",
+        read_scope: ["src/export/**"],
+        write_scope: [],
+        verify_commands: ["pnpm typecheck", "cargo test -p order-export"],
+        upstream_worker_ids: ["worker-2"],
+        parent_context_mode: "summary_and_pinned_artifacts",
+        artifact_refs: ["art-1"],
+        attachment_ids: ["att-1"],
+        workspace_from_worker_id: "worker-2",
+      },
+    });
+  });
+
+  it("builds playbook and worker plans without an extra main-model hop", () => {
+    const worker = workerFixture();
+    const options = {
+      includeRecentDigest: true,
+      artifactRefs: [],
+      upstreamWorkerIds: [],
+      attachmentIds: [],
+      readScope: "",
+      writeScope: "",
+      verifyCommands: "",
+    };
+    expect(
+      buildAgentTeamDispatch({
+        target: {
+          kind: "playbook",
+          id: "feature-flow",
+          token: "@feature-flow",
+        },
+        typedMessage: "@feature-flow ship export",
+        goal: "ship export",
+        permissionMode: "supervised",
+        taskPacketOptions: options,
+      }),
+    ).toEqual({
+      kind: "playbook",
+      playbookId: "feature-flow",
+      goal: "ship export",
+    });
+    expect(
+      buildAgentTeamDispatch({
+        target: { kind: "worker", id: "impl-2", token: "@worker:impl-2" },
+        typedMessage: "@worker:impl-2 fix it",
+        goal: "fix it",
+        permissionMode: "supervised",
+        workers: [worker],
+        taskPacketOptions: options,
+      }),
+    ).toEqual({
+      kind: "worker",
+      shortId: "impl-2",
+      workerId: "worker-2",
+      text: "fix it",
+    });
+  });
+});
+
+describe("legacy composer drafts", () => {
+  beforeEach(() => {
+    localStorage.clear();
+  });
+
+  it("discards legacy role mentions while keeping valid mentions", () => {
+    localStorage.setItem(
+      "braid.composer-drafts",
+      JSON.stringify({
+        "thread-1": {
+          text: "draft",
+          selectedMentions: [
+            { kind: "role", name: "scout" },
+            {
+              kind: "agent",
+              name: "implementer",
+              token: "@implementer",
+              provider: "claude",
+            },
+            {
+              kind: "worker",
+              name: "impl-2",
+              token: "@worker:impl-2",
+              label: "@implementer #impl-2",
+            },
+          ],
+        },
+      }),
+    );
+    const draft = readThreadInput("thread-1");
+    expect(draft?.text).toBe("draft");
+    expect(draft?.selectedMentions).toEqual([
+      {
+        kind: "agent",
+        name: "implementer",
+        token: "@implementer",
+        provider: "claude",
+      },
+      {
+        kind: "worker",
+        name: "impl-2",
+        token: "@worker:impl-2",
+        label: "@implementer #impl-2",
+      },
+    ]);
+
+    writeThreadInput("thread-2", {
+      text: "typed",
+      attachments: [],
+      selectedExtensions: [],
+      selectedMentions: [
+        { kind: "role" as never, name: "scout", token: "@scout" },
+      ],
+      providerId: "codex",
+      modelId: "codex-model-1",
+      reasoningEffort: null,
+      permissionMode: "supervised",
+    });
+    expect(readThreadInput("thread-2")?.selectedMentions).toEqual([]);
+  });
+});
+
+describe("composer @ mention menu", () => {
+  it("renders the five groups in the required order with no Roles group", async () => {
+    const user = userEvent.setup();
+    renderComposer({
+      agentTeamAgents: defaultAgents,
+      agentTeamPlaybooks: defaultPlaybooks,
+      agentTeamWorkers: [workerFixture()],
+      threadArtifacts: [artifactFixture()],
+    });
+    const composer = screen.getByLabelText("Message");
+
+    await user.type(composer, "@");
+
+    const list = await screen.findByRole("listbox", {
+      name: "Skills and commands",
+    });
+    await within(list).findByRole("group", { name: "Skills & Commands" });
+    const groups = within(list).getAllByRole("group");
+    expect(groups.map((group) => group.getAttribute("aria-label"))).toEqual([
+      "Team Agents",
+      "Playbooks",
+      "Agent Workers",
+      "Artifacts & Files",
+      "Skills & Commands",
+    ]);
+    expect(within(list).queryByRole("group", { name: "Roles" })).toBeNull();
+    expect(list.textContent).not.toContain(["@", "role", ":"].join(""));
+    expect(within(list).queryByText(/role:/)).toBeNull();
+
+    const teamAgents = within(list).getByRole("group", {
+      name: "Team Agents",
+    });
+    expect(
+      within(teamAgents).getByRole("option", { name: /@scout/ }),
+    ).toBeInTheDocument();
+    expect(
+      within(teamAgents).getByRole("option", { name: /@implementer/ }),
+    ).toBeInTheDocument();
+    expect(
+      within(teamAgents).getByRole("option", { name: /@reviewer/ }),
+    ).toBeInTheDocument();
+    expect(
+      within(teamAgents).getByRole("option", { name: /@orchestrator/ }),
+    ).toBeInTheDocument();
+
+    const playbooks = within(list).getByRole("group", { name: "Playbooks" });
+    expect(
+      within(playbooks).getByRole("option", { name: /@feature-flow/ }),
+    ).toBeInTheDocument();
+    expect(
+      within(playbooks).getByRole("option", { name: /@review-gate/ }),
+    ).toBeInTheDocument();
+
+    const workers = within(list).getByRole("group", {
+      name: "Agent Workers",
+    });
+    const workerOption = within(workers).getByRole("option", {
+      name: /@worker:impl-2/,
+    });
+    expect(workerOption).toHaveTextContent("@implementer #impl-2");
+
+    const artifacts = within(list).getByRole("group", {
+      name: "Artifacts & Files",
+    });
+    expect(
+      within(artifacts).getByRole("option", { name: /@order-export-plan\.md/ }),
+    ).toBeInTheDocument();
+
+    const skills = within(list).getByRole("group", {
+      name: "Skills & Commands",
+    });
+    expect(
+      within(skills).getByRole("option", { name: /@skill:bro/ }),
+    ).toBeInTheDocument();
+    expect(
+      within(skills).getByRole("option", { name: /@command:review/ }),
+    ).toBeInTheDocument();
+  });
+
+  it("rejects duplicate and colliding namespace ids deterministically", async () => {
+    const user = userEvent.setup();
+    renderComposer({
+      agentTeamAgents: [
+        agentProfile({ agent_id: "scout" }),
+        agentProfile({ agent_id: "scout", display_name: "Scout Duplicate" }),
+        agentProfile({ agent_id: "worker:bad" }),
+      ],
+      agentTeamPlaybooks: [
+        playbookFixture({ playbook_id: "scout", display_name: "Collision" }),
+        playbookFixture({ playbook_id: "feature-flow" }),
+      ],
+      agentTeamWorkers: [
+        workerFixture({ worker_id: "w-1", short_id: "same" }),
+        workerFixture({ worker_id: "w-2", short_id: "same" }),
+      ],
+      threadArtifacts: [
+        artifactFixture({ path: "feature-flow", title: "Collision" }),
+        artifactFixture({ artifact_id: "art-2", path: "plan.md" }),
+      ],
+    });
+    await user.type(screen.getByLabelText("Message"), "@");
+    const list = await screen.findByRole("listbox", {
+      name: "Skills and commands",
+    });
+    await within(list).findByRole("group", { name: "Artifacts & Files" });
+
+    const allOptions = within(list).getAllByRole("option");
+    expect(
+      allOptions.filter((option) =>
+        (option.getAttribute("aria-label") ?? "").startsWith("@scout "),
+      ),
+    ).toHaveLength(1);
+    const playbooksGroup = within(list).getByRole("group", {
+      name: "Playbooks",
+    });
+    const artifactsGroup = within(list).getByRole("group", {
+      name: "Artifacts & Files",
+    });
+    const workersGroup = within(list).getByRole("group", {
+      name: "Agent Workers",
+    });
+    expect(
+      within(playbooksGroup).queryByRole("option", { name: /@scout/ }),
+    ).toBeNull();
+    expect(
+      within(artifactsGroup).queryByRole("option", { name: /@feature-flow/ }),
+    ).toBeNull();
+    expect(within(workersGroup).getAllByRole("option")).toHaveLength(1);
+  });
+
+  it("renders team agent and worker pills with unified provider icons", async () => {
+    const user = userEvent.setup();
+    renderComposer({
+      agentTeamAgents: defaultAgents,
+      agentTeamWorkers: [workerFixture()],
+    });
+    const composer = screen.getByLabelText("Message");
+
+    await user.type(composer, "@worker:impl");
+    await screen.findByRole("listbox", { name: "Skills and commands" });
+    await user.keyboard("{Enter}");
+
+    const workerPill = composer.querySelector('[data-token="@worker:impl-2"]');
+    expect(workerPill).not.toBeNull();
+    expect(workerPill).toHaveAttribute("data-extension-kind", "worker");
+    expect(
+      within(workerPill as HTMLElement).getByText("@implementer #impl-2"),
+    ).toBeInTheDocument();
+    expect(workerPill?.querySelector("svg")).not.toBeNull();
+  });
+
+  it("hides Agent Team groups, the drawer and interception when the plugin is disabled", async () => {
+    const user = userEvent.setup();
+    const { onSubmit } = renderComposer({
+      agentTeamAgents: defaultAgents,
+      agentTeamPlaybooks: defaultPlaybooks,
+      agentTeamWorkers: [workerFixture()],
+      threadArtifacts: [artifactFixture()],
+      agentTeamMenuEnabled: false,
+    });
+    const composer = screen.getByLabelText("Message");
+
+    await user.type(composer, "@");
+    const list = await screen.findByRole("listbox", {
+      name: "Skills and commands",
+    });
+    await within(list).findByRole("group", { name: "Artifacts & Files" });
+    expect(
+      within(list).queryByRole("group", { name: "Team Agents" }),
+    ).toBeNull();
+    expect(within(list).queryByRole("group", { name: "Playbooks" })).toBeNull();
+    expect(
+      within(list).queryByRole("group", { name: "Agent Workers" }),
+    ).toBeNull();
+    expect(
+      within(list).getByRole("group", { name: "Artifacts & Files" }),
+    ).toBeVisible();
+    await user.keyboard("{Escape}");
+
+    await user.clear(composer);
+    await user.type(composer, "@implementer ship it");
+    await user.keyboard("{Escape}");
+    expect(screen.queryByTestId("composer-task-packet")).toBeNull();
+    await user.keyboard("{Enter}");
+
+    expect(onSubmit).toHaveBeenCalledWith(
+      expect.objectContaining({
+        text: "@implementer ship it",
+        agentTeamEnabled: false,
+      }),
+    );
+    expect(onSubmit.mock.calls[0]?.[0]).not.toHaveProperty("agentTeamDispatch");
+  });
+});
+
 describe("composer agent extensions", () => {
   it("lists skills and commands with type, description and source", async () => {
     const user = userEvent.setup();
@@ -360,12 +916,12 @@ describe("composer agent extensions", () => {
     const list = await screen.findByRole("listbox", {
       name: "Skills and commands",
     });
-    expect(within(list).getByRole("group", { name: "Skills" })).toBeVisible();
-    expect(within(list).getByRole("group", { name: "Commands" })).toBeVisible();
+    expect(
+      within(list).getByRole("group", { name: "Skills & Commands" }),
+    ).toBeVisible();
     const rows = within(list).getAllByRole("option");
     expect(rows).toHaveLength(2);
     expect(rows[0]).toHaveTextContent("@skill:bro");
-    // The type prefix stays muted while the name carries the emphasis.
     expect(within(rows[0]).getByText("@skill:").className).toContain(
       "text-muted-foreground",
     );
@@ -380,19 +936,14 @@ describe("composer agent extensions", () => {
       "Review code for correctness and missing tests.",
     );
     expect(onLoadAgentExtensions).toHaveBeenCalledWith("codex");
-    // The description keeps its full text in the tooltip while the row
-    // ellipsizes it.
     const description = within(rows[0]).getByTitle(
       "Restate the last message in plain human language.",
     );
     expect(description.className).toContain("truncate");
     expect(within(rows[0]).getByTitle("User")).toBeInTheDocument();
     expect(within(rows[1]).getByTitle("Project")).toBeInTheDocument();
-    // The highlighted row stands out from its own hover tone with the outline
-    // the sidebar uses for a selected conversation.
     expect(rows[0]).toHaveAttribute("aria-selected", "true");
     expect(rows[0].className).toContain("ring-1");
-
     expect(rows[1]).not.toHaveAttribute("aria-selected", "true");
     expect(rows[1].className).not.toContain("ring-1");
   });
@@ -413,62 +964,9 @@ describe("composer agent extensions", () => {
     const list = await screen.findByRole("listbox", {
       name: "Skills and commands",
     });
-    const skills = within(list).getByRole("group", { name: "Skills" });
-    const commands = within(list).getByRole("group", { name: "Commands" });
-    expect(
-      within(skills).getByRole("option", { name: /@skill:bro/ }),
-    ).toBeInTheDocument();
-    expect(
-      within(commands).getByRole("option", { name: /@command:review/ }),
-    ).toBeInTheDocument();
     const options = within(list).getAllByRole("option");
     expect(options[0]).toHaveTextContent("@skill:bro");
     expect(options[1]).toHaveTextContent("@command:review");
-  });
-
-  it("lists existing Agent Team runs under Agents and inserts a reference pill", async () => {
-    const user = userEvent.setup();
-    const { onSubmit } = renderComposer({
-      agentTeamRuns: [agentTeamRunFixture()],
-    });
-    const composer = screen.getByLabelText("Message");
-
-    await user.type(composer, "@");
-
-    const list = await screen.findByRole("listbox", {
-      name: "Skills and commands",
-    });
-    const agents = within(list).getByRole("group", { name: "Agents" });
-    const option = within(agents).getByRole("option", {
-      name: /@Review auth flow \(Agent Team run run-1\)/,
-    });
-    expect(option).toHaveTextContent("Review auth flow");
-    expect(option).toHaveTextContent(
-      "reviewer · Running · claude/claude-sonnet-4-20250514",
-    );
-    await user.click(option);
-
-    const pill = composer.querySelector(
-      '[data-token="@Review auth flow (Agent Team run run-1)"]',
-    );
-    expect(pill).not.toBeNull();
-    expect(pill).toHaveAttribute("data-extension-kind", "agent");
-    await user.keyboard("please{Enter}");
-    expect(onSubmit).toHaveBeenCalledWith(
-      expect.objectContaining({
-        text: "@Review auth flow (Agent Team run run-1) please",
-      }),
-    );
-  });
-
-  it("keeps Agents hidden until the thread has an existing Agent Team run", async () => {
-    const user = userEvent.setup();
-    renderComposer();
-    await user.type(screen.getByLabelText("Message"), "@");
-    const list = await screen.findByRole("listbox", {
-      name: "Skills and commands",
-    });
-    expect(within(list).queryByRole("group", { name: "Agents" })).toBeNull();
   });
 
   it("searches files for the @ query and inserts the matched path", async () => {
@@ -489,7 +987,9 @@ describe("composer agent extensions", () => {
     const list = await screen.findByRole("listbox", {
       name: "Skills and commands",
     });
-    const files = await within(list).findByRole("group", { name: "Files" });
+    const files = await within(list).findByRole("group", {
+      name: "Artifacts & Files",
+    });
     const option = within(files).getByRole("option", {
       name: "@src/app.ts",
     });
@@ -518,13 +1018,10 @@ describe("composer agent extensions", () => {
     expect(
       screen.queryByRole("listbox", { name: "Skills and commands" }),
     ).toBeNull();
-    // The token now renders in place as one atomic pill (icon + name) whose
-    // serialized draft value is still the agent token.
     const pill = composer.querySelector('[data-token="@command:review"]');
     expect(pill).not.toBeNull();
     expect(pill).toHaveAttribute("data-extension-kind", "command");
     expect(composer.textContent).toBe("review ");
-    // Still no pinned chip row beside the field.
     expect(screen.queryByTestId("composer-extensions")).toBeNull();
     expect(screen.queryByRole("button", { name: "Remove review" })).toBeNull();
   });
@@ -536,7 +1033,6 @@ describe("composer agent extensions", () => {
 
     await user.click(composer);
     await user.keyboard("Please review  now");
-    // Land between the two spaces, so the typed trigger is followed by text.
     await user.keyboard("{ArrowLeft}{ArrowLeft}{ArrowLeft}{ArrowLeft}");
     await user.keyboard(" @rev");
     await screen.findByRole("listbox", { name: "Skills and commands" });
@@ -625,8 +1121,6 @@ describe("composer agent extensions", () => {
       within(models).getByRole("option", { name: /Claude Model/ }),
     );
 
-    // The previous provider's visible token and its separator are stripped, so
-    // neither the pill nor a stale invocation-map entry survives the switch.
     expect(composer.querySelector("[data-token]")).toBeNull();
     expect(composer.textContent).toBe("");
 
@@ -681,5 +1175,123 @@ describe("composer agent extensions", () => {
       screen.queryByRole("listbox", { name: "Skills and commands" }),
     ).toBeNull();
     expect(onLoadAgentExtensions).not.toHaveBeenCalled();
+  });
+});
+
+describe("composer quick dispatch drafts", () => {
+  it("sends a line-start @implementer with structured packet and attachments", async () => {
+    const user = userEvent.setup();
+    const { onSubmit } = renderComposer({
+      agentTeamAgents: defaultAgents,
+      agentTeamWorkers: [
+        workerFixture({
+          worker_id: "worker-1",
+          short_id: "scout-1",
+          agent_id: "scout",
+          isolation_mode: "shared_read",
+          worktree_merge_state: "none",
+        }),
+        workerFixture(),
+      ],
+      threadArtifacts: [artifactFixture()],
+      initialInput: { attachments: [attachmentFixture("att-9")] },
+    });
+    const composer = screen.getByLabelText("Message");
+
+    await user.click(composer);
+    await user.keyboard("@implementer use @worker:scout-1 findings");
+    await user.keyboard("{Escape}");
+    await user.keyboard("{Enter}");
+
+    await waitFor(() => expect(onSubmit).toHaveBeenCalled());
+    const draft = onSubmit.mock.calls[0]?.[0] as ComposerDraft;
+    expect(draft.text).toBe("@implementer use @worker:scout-1 findings");
+    expect(draft.agentTeamDispatch).toMatchObject({
+      kind: "spawn",
+      agentId: "implementer",
+      targets: [
+        expect.objectContaining({
+          agent_id: "implementer",
+          permission_policy: "isolated_write",
+          isolation_mode: "isolated_worktree",
+          task_packet: expect.objectContaining({
+            goal: "use @worker:scout-1 findings",
+            upstream_worker_ids: ["worker-1"],
+            parent_context_mode: "summary_and_pinned_artifacts",
+            artifact_refs: ["art-1"],
+            attachment_ids: ["att-9"],
+          }),
+        }),
+      ],
+    });
+  });
+
+  it("leaves an inline @agent mention to the Main Session message", async () => {
+    const user = userEvent.setup();
+    const { onSubmit } = renderComposer({
+      agentTeamAgents: defaultAgents,
+      agentTeamPlaybooks: defaultPlaybooks,
+    });
+    const composer = screen.getByLabelText("Message");
+
+    await user.type(composer, "please ask @implementer to review");
+    await user.keyboard("{Escape}");
+    await user.keyboard("{Enter}");
+
+    await waitFor(() => expect(onSubmit).toHaveBeenCalled());
+    const draft = onSubmit.mock.calls[0]?.[0] as ComposerDraft;
+    expect(draft.text).toBe("please ask @implementer to review");
+    expect(draft.agentTeamDispatch).toBeUndefined();
+    expect(draft.agentTeamEnabled).toBe(true);
+  });
+
+  it("routes line-start playbook and worker mentions directly", async () => {
+    const user = userEvent.setup();
+    const { onSubmit } = renderComposer({
+      agentTeamAgents: defaultAgents,
+      agentTeamPlaybooks: defaultPlaybooks,
+      agentTeamWorkers: [workerFixture()],
+    });
+    const composer = screen.getByLabelText("Message");
+
+    await user.type(composer, "@feature-flow ship the export");
+    await user.keyboard("{Escape}");
+    await user.keyboard("{Enter}");
+    await waitFor(() => expect(onSubmit).toHaveBeenCalled());
+    expect(onSubmit.mock.calls[0]?.[0]).toMatchObject({
+      agentTeamDispatch: {
+        kind: "playbook",
+        playbookId: "feature-flow",
+        goal: "ship the export",
+      },
+    });
+
+    await user.clear(composer);
+    await user.type(composer, "@worker:impl-2 add a regression test");
+    await user.keyboard("{Escape}");
+    await user.keyboard("{Enter}");
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(2));
+    expect(onSubmit.mock.calls[1]?.[0]).toMatchObject({
+      agentTeamDispatch: {
+        kind: "worker",
+        shortId: "impl-2",
+        workerId: "worker-2",
+        text: "add a regression test",
+      },
+    });
+  });
+
+  it("shows the collapsed Task Packet capsule for a line-start mention", async () => {
+    const user = userEvent.setup();
+    renderComposer({
+      agentTeamAgents: defaultAgents,
+      agentTeamWorkers: [workerFixture()],
+      threadArtifacts: [artifactFixture()],
+    });
+    await user.type(screen.getByLabelText("Message"), "@implementer ship it");
+    expect(
+      await screen.findByTestId("task-packet-capsule"),
+    ).toBeInTheDocument();
+    expect(screen.queryByTestId("task-packet-drawer")).toBeNull();
   });
 });

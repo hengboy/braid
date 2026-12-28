@@ -371,12 +371,7 @@ async function bootstrap(): Promise<void> {
         store.setHostDescriptor(hostId, descriptor);
         store.setProjects(hostId, await http.listProjects());
       },
-      agentTeamRoleList: (params) => rpc.agentTeamRoleList(params),
-      agentTeamRoleUpsert: (params) => rpc.agentTeamRoleUpsert(params),
-      agentTeamRoleReset: (params) => rpc.agentTeamRoleReset(params),
-      agentTeamRoleDelete: (params) => rpc.agentTeamRoleDelete(params),
-      agentTeamRolePreviewPrompt: (params) =>
-        rpc.agentTeamRolePreviewPrompt(params),
+      agentTeamWorkerTurns: (params) => rpc.agentTeamWorkerTurns(params),
       agentTeamPolicyUpdate: (params) => rpc.agentTeamPolicyUpdate(params),
       http,
       wsUrl: connection.wsUrl,

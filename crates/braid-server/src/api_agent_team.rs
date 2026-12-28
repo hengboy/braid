@@ -1,4 +1,7 @@
-//! Authenticated read-only HTTP endpoints for Agent Team role profiles and run worktrees.
+//! Authenticated HTTP endpoints for Agent Team agents, playbooks and worker worktrees.
+//!
+//! Every endpoint here belongs to the `braid.agent-team` plugin surface and is refused while the
+//! plugin is disabled or not installed.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -9,12 +12,13 @@ use axum::Json;
 use axum::extract::{Path as UrlPath, Query, State};
 use axum::http::StatusCode;
 use braid_core::auth::AuthContext;
-use braid_core::runtime::agent_team_roles;
+use braid_core::runtime::agent_team_agents;
+use braid_core::runtime::agent_team_playbooks;
 use braid_git::{WorktreeDiffRequest, worktree_diff};
 use braid_protocol::domain::{WorkspaceKind, WorkspaceStatus};
 use braid_protocol::error::ErrorCode;
 use braid_protocol::http::PaginatedDiffResponse;
-use braid_protocol::rpc::AgentTeamRoleListResult;
+use braid_protocol::rpc::{AgentTeamAgentListResult, AgentTeamPlaybookListResult};
 
 use crate::api_git;
 use crate::router::{ApiError, RateLimitClass, RateLimiter};
@@ -31,25 +35,36 @@ fn ensure_agent_team_plugin_active(state: &ServerState) -> Result<(), ApiError> 
     ))
 }
 
-pub(crate) async fn list_roles(
+/// List the effective global Agent Team agent profiles.
+pub(crate) async fn list_agents(
     State(state): State<Arc<ServerState>>,
-) -> Result<Json<AgentTeamRoleListResult>, ApiError> {
+) -> Result<Json<AgentTeamAgentListResult>, ApiError> {
     ensure_agent_team_plugin_active(&state)?;
-    let roles = agent_team_roles::load_effective_roles(&state.storage, state.providers.as_ref())
+    let agents = agent_team_agents::load_effective_agents(&state.storage, state.providers.as_ref())
         .await?
         .into_iter()
-        .map(agent_team_roles::public_role_profile)
+        .map(agent_team_agents::public_agent_profile)
         .collect();
 
-    Ok(Json(AgentTeamRoleListResult { roles }))
+    Ok(Json(AgentTeamAgentListResult { agents }))
 }
 
-/// Read the changed files and unified patches of one Agent Team child run's worktree.
-pub(crate) async fn agent_team_run_diff(
+/// List the built-in and custom Agent Team playbooks.
+pub(crate) async fn list_playbooks(
+    State(state): State<Arc<ServerState>>,
+) -> Result<Json<AgentTeamPlaybookListResult>, ApiError> {
+    ensure_agent_team_plugin_active(&state)?;
+    Ok(Json(AgentTeamPlaybookListResult {
+        playbooks: agent_team_playbooks::builtin_playbook_definitions(),
+    }))
+}
+
+/// Read the changed files and unified patches of one Agent Worker's worktree.
+pub(crate) async fn agent_team_worker_diff(
     State(state): State<Arc<ServerState>>,
     Extension(context): Extension<AuthContext>,
     Extension(limiter): Extension<Arc<RateLimiter>>,
-    UrlPath((thread_id, run_id)): UrlPath<(String, String)>,
+    UrlPath((thread_id, worker_id)): UrlPath<(String, String)>,
     Query(params): Query<HashMap<String, String>>,
 ) -> Result<Json<PaginatedDiffResponse>, ApiError> {
     ensure_agent_team_plugin_active(&state)?;
@@ -59,15 +74,15 @@ pub(crate) async fn agent_team_run_diff(
         .get_thread(&thread_id)
         .await?
         .ok_or_else(|| ApiError::not_found("thread not found"))?;
-    let run = state
+    let worker = state
         .storage
-        .get_agent_team_run(&run_id)
+        .get_agent_team_worker(&worker_id)
         .await?
-        .filter(|run| run.parent_thread_id == thread.thread_id)
-        .ok_or_else(|| ApiError::not_found("agent_team run not found"))?;
+        .filter(|worker| worker.parent_thread_id == thread.thread_id)
+        .ok_or_else(|| ApiError::not_found("agent_team worker not found"))?;
     let workspace = state
         .storage
-        .get_workspace(&run.workspace_id)
+        .get_workspace(&worker.workspace_id)
         .await?
         .ok_or_else(|| ApiError::not_found("agent_team worktree workspace not found"))?;
     if workspace.project_id != thread.project_id {
@@ -80,7 +95,7 @@ pub(crate) async fn agent_team_run_diff(
         return Err(ApiError::new(
             StatusCode::CONFLICT,
             ErrorCode::InvalidState,
-            "a agent_team worktree diff requires an active isolated worktree",
+            "an agent_team worktree diff requires an active isolated worktree",
         ));
     }
     let worktree_path = PathBuf::from(&workspace.worktree_path);

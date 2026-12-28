@@ -1,6 +1,6 @@
 import type {
   Activity,
-  AgentTeamRunSummary,
+  AgentTeamWorkerSummary,
   CreateProjectRequest,
   HostCapabilities,
   HostKind,
@@ -52,8 +52,8 @@ export type ProjectSidebarProps = {
   /** Loaded turns keyed by thread id, used to derive involved agents. */
   turnsByThread?: Readonly<Record<string, readonly Turn[]>>;
   /** Agent Team child runs keyed by parent thread id. */
-  agentTeamRunsByThread?: Readonly<
-    Record<string, readonly AgentTeamRunSummary[]>
+  agentTeamWorkersByThread?: Readonly<
+    Record<string, readonly AgentTeamWorkerSummary[]>
   >;
   /** Opens an Agent Team child run's dynamic trace tab. */
   onOpenAgentTeamRun?: (
@@ -159,7 +159,7 @@ export function ProjectSidebar({
   workspacesById,
   activitiesByThread,
   turnsByThread,
-  agentTeamRunsByThread,
+  agentTeamWorkersByThread,
   onOpenAgentTeamRun,
   capabilities,
   remoteFs,
@@ -376,7 +376,7 @@ export function ProjectSidebar({
         workspacesById={workspacesById}
         activitiesByThread={activitiesByThread}
         turnsByThread={turnsByThread}
-        agentTeamRunsByThread={agentTeamRunsByThread}
+        agentTeamWorkersByThread={agentTeamWorkersByThread}
         onOpenAgentTeamRun={onOpenAgentTeamRun}
         onSelectProject={onSelectProject}
         onSelectThread={onSelectThread}

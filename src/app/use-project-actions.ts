@@ -6,6 +6,7 @@ import {
   workspaceKeys,
 } from "@braid/client-runtime";
 import type {
+  AgentTeamWorkerSummary,
   CreateProjectRequest,
   InitProjectRequest,
   Project,
@@ -15,7 +16,14 @@ import type {
 import type { QueryClient, QueryKey } from "@tanstack/react-query";
 import { useRef, useState } from "react";
 import { isRejectedCommandResult } from "@/lib/errors";
-import { agentTeamTargetsForMessage } from "../features/thread/agent-team-runs";
+import {
+  type AgentTeamDispatchPlan,
+  agentTeamWorkerActive,
+  buildAgentTeamDispatch,
+  parseAgentTeamMentions,
+  stripLeadingAgentTeamMention,
+  workerShortId,
+} from "../features/thread/agent-team-runs";
 import type { ComposerDraft } from "../features/thread/Composer";
 import type { resolveComposerDefaults } from "../features/thread/composerDefaults";
 import {
@@ -607,38 +615,178 @@ export function useProjectActions(input: {
     }
   };
 
-  const submitMessage = async (draft: ComposerDraft): Promise<boolean> => {
-    if (selectedThread) {
-      const agentTeamTargets =
-        draft.agentTeamTargets && draft.agentTeamTargets.length > 0
-          ? draft.agentTeamTargets
-          : agentTeamTargetsForMessage(draft.text, draft.permissionMode);
-      if (agentTeamTargets.length > 0) {
-        try {
-          const result = await runCommand({
-            method: "agent_team_run_spawn",
-            thread_id: selectedThread.thread_id,
-            parent_turn_id: null,
-            trigger_source: "user_mention",
-            permission_mode: draft.permissionMode,
-            targets: agentTeamTargets,
-          });
-          if (isRejectedCommandResult(result)) {
-            setCommandError(
-              failureOf(result, t) ??
-                t("The Agent Team run could not be started."),
-            );
-            return false;
-          }
-          return true;
-        } catch (error) {
-          setCommandError(describeError(error));
+  const workersForThread = (threadId: string): AgentTeamWorkerSummary[] =>
+    client.store.getState().hosts[client.hostId]?.agentTeamWorkers?.[
+      threadId
+    ] ?? [];
+
+  const runAgentTeamDispatch = async (
+    threadId: string,
+    dispatch: AgentTeamDispatchPlan,
+    permissionMode: ComposerDraft["permissionMode"],
+  ): Promise<boolean> => {
+    try {
+      if (dispatch.kind === "spawn") {
+        const result = await runCommand({
+          method: "agent_team_worker_spawn",
+          thread_id: threadId,
+          parent_turn_id: null,
+          trigger_source: "user_mention",
+          permission_mode: permissionMode,
+          targets: dispatch.targets,
+        });
+        if (isRejectedCommandResult(result)) {
+          setCommandError(
+            failureOf(result, t) ??
+              t("The Agent Team worker could not be started."),
+          );
           return false;
         }
+        return true;
+      }
+      if (dispatch.kind === "playbook") {
+        const result = await runCommand({
+          method: "agent_team_playbook_run_start",
+          thread_id: threadId,
+          playbook_id: dispatch.playbookId,
+          parent_turn_id: null,
+          goal: dispatch.goal,
+        });
+        if (isRejectedCommandResult(result)) {
+          setCommandError(
+            failureOf(result, t) ??
+              t("The Agent Team playbook could not be started."),
+          );
+          return false;
+        }
+        return true;
+      }
+      const workers = workersForThread(threadId);
+      const worker = workers.find(
+        (candidate) =>
+          (dispatch.workerId !== null &&
+            candidate.worker_id === dispatch.workerId) ||
+          candidate.short_id === dispatch.shortId ||
+          candidate.worker_id === dispatch.shortId ||
+          workerShortId(candidate) === dispatch.shortId,
+      );
+      const workerId =
+        worker?.worker_id ?? dispatch.workerId ?? dispatch.shortId;
+      const active = worker ? agentTeamWorkerActive(worker) : false;
+      const result = await runCommand({
+        method: active
+          ? "agent_team_worker_steer"
+          : "agent_team_worker_followup",
+        thread_id: threadId,
+        worker_id: workerId,
+        text: dispatch.text,
+      });
+      if (isRejectedCommandResult(result)) {
+        setCommandError(
+          failureOf(result, t) ??
+            t(
+              active
+                ? "The Agent Worker steer could not be sent."
+                : "The Agent Worker follow-up could not be sent.",
+            ),
+        );
+        return false;
+      }
+      return true;
+    } catch (error) {
+      setCommandError(describeError(error));
+      return false;
+    }
+  };
+
+  /**
+   * Executes a line-start Agent Team dispatch and returns `null` when the draft
+   * is an ordinary message. The Worker branch resolves the live worker from the
+   * store so an active worker is steered and a finished one receives a
+   * follow-up turn.
+   */
+  const dispatchAgentTeamDraft = async (
+    threadId: string,
+    draft: ComposerDraft,
+  ): Promise<boolean | null> => {
+    if (draft.agentTeamEnabled === false) {
+      return null;
+    }
+    if (draft.agentTeamDispatch) {
+      return runAgentTeamDispatch(
+        threadId,
+        draft.agentTeamDispatch,
+        draft.permissionMode,
+      );
+    }
+    if (draft.agentTeamTargets && draft.agentTeamTargets.length > 0) {
+      return runAgentTeamDispatch(
+        threadId,
+        {
+          kind: "spawn",
+          agentId: draft.agentTeamTargets[0]?.agent_id ?? "",
+          targets: draft.agentTeamTargets,
+          taskPacket: draft.agentTeamTargets[0]?.task_packet ?? {
+            goal: draft.text,
+            read_scope: [],
+            write_scope: [],
+            anchor_refs: [],
+            verify_commands: [],
+            expected_verdict: null,
+            upstream_worker_ids: [],
+            parent_context_mode: "none",
+            handoff_digest: null,
+            artifact_refs: [],
+            attachment_ids: [],
+            workspace_from_worker_id: null,
+          },
+        },
+        draft.permissionMode,
+      );
+    }
+    const workers = workersForThread(threadId);
+    const leadingMention = parseAgentTeamMentions(draft.text, {
+      agentIds: ["scout", "implementer", "reviewer", "orchestrator"],
+      playbookIds: ["feature-flow", "review-gate", "parallel-implement"],
+    }).find((mention) => mention.lineStart);
+    if (!leadingMention) {
+      return null;
+    }
+    const plan = buildAgentTeamDispatch({
+      target: {
+        kind: leadingMention.kind,
+        id: leadingMention.id,
+        token: leadingMention.token,
+      },
+      typedMessage: draft.text,
+      goal: stripLeadingAgentTeamMention(draft.text, leadingMention.token),
+      permissionMode: draft.permissionMode,
+      workers,
+      taskPacketOptions: {
+        includeRecentDigest: true,
+        artifactRefs: [],
+        upstreamWorkerIds: [],
+        attachmentIds: draft.attachments,
+        readScope: "",
+        writeScope: "",
+        verifyCommands: "",
+      },
+    });
+    return plan
+      ? runAgentTeamDispatch(threadId, plan, draft.permissionMode)
+      : null;
+  };
+
+  const submitMessage = async (draft: ComposerDraft): Promise<boolean> => {
+    if (selectedThread) {
+      const threadId = selectedThread.thread_id;
+      const handled = await dispatchAgentTeamDraft(threadId, draft);
+      if (handled !== null) {
+        return handled;
       }
       void runCommand({
         method: "message_submit",
-        thread_id: selectedThread.thread_id,
+        thread_id: threadId,
         message: { text: draft.text, attachments: draft.attachments },
         dispatch_mode: draft.dispatchMode,
         delivery_intent: draft.deliveryIntent,
@@ -717,40 +865,34 @@ export function useProjectActions(input: {
         // message to be accepted.
         void refreshProjectProjections();
       }
-      const agentTeamTargets =
-        draft.agentTeamTargets && draft.agentTeamTargets.length > 0
-          ? draft.agentTeamTargets
-          : agentTeamTargetsForMessage(draft.text, draft.permissionMode);
-      const submitted =
-        agentTeamTargets.length > 0
-          ? await runCommand({
-              method: "agent_team_run_spawn",
-              thread_id: created.thread_id,
-              parent_turn_id: null,
-              trigger_source: "user_mention",
-              permission_mode: draft.permissionMode,
-              targets: agentTeamTargets,
-            })
-          : await runCommand({
-              method: "message_submit",
-              thread_id: created.thread_id,
-              message: { text: draft.text, attachments: draft.attachments },
-              dispatch_mode: draft.dispatchMode,
-              delivery_intent: draft.deliveryIntent,
-              interaction_mode: draft.interactionMode,
-              permission_mode: draft.permissionMode,
-              provider: draft.provider,
-              model: draft.model,
-              reasoning_effort: draft.reasoningEffort,
-            });
-      if (isRejectedCommandResult(submitted)) {
-        setCommandError(
-          failureOf(submitted, t) ??
-            describeError(
-              asRecord(submitted)?.error ?? t("The message could not be sent."),
-            ),
-        );
-        return false;
+      const handled = await dispatchAgentTeamDraft(created.thread_id, draft);
+      if (handled !== null) {
+        if (!handled) {
+          return false;
+        }
+      } else {
+        const submitted = await runCommand({
+          method: "message_submit",
+          thread_id: created.thread_id,
+          message: { text: draft.text, attachments: draft.attachments },
+          dispatch_mode: draft.dispatchMode,
+          delivery_intent: draft.deliveryIntent,
+          interaction_mode: draft.interactionMode,
+          permission_mode: draft.permissionMode,
+          provider: draft.provider,
+          model: draft.model,
+          reasoning_effort: draft.reasoningEffort,
+        });
+        if (isRejectedCommandResult(submitted)) {
+          setCommandError(
+            failureOf(submitted, t) ??
+              describeError(
+                asRecord(submitted)?.error ??
+                  t("The message could not be sent."),
+              ),
+          );
+          return false;
+        }
       }
       draftThreadsRef.current.delete(projectId);
       // Navigation follows the accepted submit: the created row stays in the

@@ -635,8 +635,10 @@ impl AcpClientEngine {
                     &mut next_id,
                     &session,
                     result,
-                    &launch,
-                    &ctx,
+                    &SessionConfigContext {
+                        launch: &launch,
+                        ctx: &ctx,
+                    },
                     &mut handshake_usage,
                 ),
             )
@@ -1062,16 +1064,21 @@ async fn establish_session(
     }
 }
 
+struct SessionConfigContext<'a> {
+    launch: &'a AcpTurnLaunch,
+    ctx: &'a TurnContext,
+}
+
 async fn apply_session_configuration(
     stdin: &mut ChildStdin,
     stdout: &mut BufReader<ChildStdout>,
     next_id: &mut u64,
     session_id: &str,
     session_result: &Value,
-    launch: &AcpTurnLaunch,
-    ctx: &TurnContext,
+    context: &SessionConfigContext<'_>,
     handshake_usage: &mut Option<(u64, u64)>,
 ) -> Result<(), AdapterError> {
+    let SessionConfigContext { launch, ctx } = context;
     let modes = protocol::parse_modes(session_result);
     if let Some(target_mode) =
         protocol::resolve_target_mode(modes.as_ref(), ctx.permission_mode, ctx.interaction_mode)

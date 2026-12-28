@@ -1,0 +1,225 @@
+//! Built-in Agent Team playbook definitions and state-machine helpers.
+
+use braid_protocol::agent_team::{
+    AgentTeamPlaybookDefinition, AgentTeamPlaybookGateKind, AgentTeamPlaybookRun,
+    AgentTeamPlaybookRunStatus, AgentTeamPlaybookStageDefinition, AgentTeamPlaybookStageState,
+    AgentTeamPlaybookStageStatus,
+};
+
+/// Built-in feature delivery flow playbook identifier.
+pub const BUILTIN_PLAYBOOK_FEATURE_FLOW: &str = "feature-flow";
+/// Built-in review gate playbook identifier.
+pub const BUILTIN_PLAYBOOK_REVIEW_GATE: &str = "review-gate";
+/// Built-in parallel implementation playbook identifier.
+pub const BUILTIN_PLAYBOOK_PARALLEL_IMPLEMENT: &str = "parallel-implement";
+
+/// Ordered list of all built-in Agent Team playbook identifiers.
+pub const BUILTIN_PLAYBOOK_IDS: [&str; 3] = [
+    BUILTIN_PLAYBOOK_FEATURE_FLOW,
+    BUILTIN_PLAYBOOK_REVIEW_GATE,
+    BUILTIN_PLAYBOOK_PARALLEL_IMPLEMENT,
+];
+
+/// Return whether `playbook_id` identifies one of the built-in playbooks.
+pub fn is_builtin_playbook(playbook_id: &str) -> bool {
+    BUILTIN_PLAYBOOK_IDS.contains(&playbook_id)
+}
+
+fn stage(
+    stage_id: &str,
+    title: &str,
+    gate: AgentTeamPlaybookGateKind,
+    agent_id: Option<&str>,
+    expected_verdict: Option<&str>,
+) -> AgentTeamPlaybookStageDefinition {
+    AgentTeamPlaybookStageDefinition {
+        stage_id: stage_id.to_owned(),
+        title: title.to_owned(),
+        description: None,
+        gate,
+        agent_id: agent_id.map(str::to_owned),
+        expected_verdict: expected_verdict.map(str::to_owned),
+    }
+}
+
+/// Every built-in playbook definition served by the host.
+pub fn builtin_playbook_definitions() -> Vec<AgentTeamPlaybookDefinition> {
+    vec![
+        AgentTeamPlaybookDefinition {
+            playbook_id: BUILTIN_PLAYBOOK_FEATURE_FLOW.to_owned(),
+            display_name: "Feature Flow".to_owned(),
+            description: "Scout, confirm the plan, implement, review and merge.".to_owned(),
+            builtin: true,
+            stages: vec![
+                stage(
+                    "scout",
+                    "Scout",
+                    AgentTeamPlaybookGateKind::Automatic,
+                    Some("scout"),
+                    None,
+                ),
+                stage(
+                    "plan",
+                    "Confirm Plan",
+                    AgentTeamPlaybookGateKind::HumanConfirm,
+                    None,
+                    None,
+                ),
+                stage(
+                    "implement",
+                    "Implement",
+                    AgentTeamPlaybookGateKind::Automatic,
+                    Some("implementer"),
+                    None,
+                ),
+                stage(
+                    "review",
+                    "Review",
+                    AgentTeamPlaybookGateKind::Automatic,
+                    Some("reviewer"),
+                    Some("approved"),
+                ),
+                stage(
+                    "merge",
+                    "Merge",
+                    AgentTeamPlaybookGateKind::HumanMerge,
+                    None,
+                    None,
+                ),
+            ],
+        },
+        AgentTeamPlaybookDefinition {
+            playbook_id: BUILTIN_PLAYBOOK_REVIEW_GATE.to_owned(),
+            display_name: "Review Gate".to_owned(),
+            description: "Independent read-only review followed by a human merge gate.".to_owned(),
+            builtin: true,
+            stages: vec![
+                stage(
+                    "review",
+                    "Review",
+                    AgentTeamPlaybookGateKind::Automatic,
+                    Some("reviewer"),
+                    Some("approved"),
+                ),
+                stage(
+                    "merge",
+                    "Merge",
+                    AgentTeamPlaybookGateKind::HumanMerge,
+                    None,
+                    None,
+                ),
+            ],
+        },
+        AgentTeamPlaybookDefinition {
+            playbook_id: BUILTIN_PLAYBOOK_PARALLEL_IMPLEMENT.to_owned(),
+            display_name: "Parallel Implement".to_owned(),
+            description: "Scout, implement and review one change with a human merge gate."
+                .to_owned(),
+            builtin: true,
+            stages: vec![
+                stage(
+                    "scout",
+                    "Scout",
+                    AgentTeamPlaybookGateKind::Automatic,
+                    Some("scout"),
+                    Some("done"),
+                ),
+                stage(
+                    "implement",
+                    "Implement",
+                    AgentTeamPlaybookGateKind::Automatic,
+                    Some("implementer"),
+                    Some("done"),
+                ),
+                stage(
+                    "review",
+                    "Review",
+                    AgentTeamPlaybookGateKind::Automatic,
+                    Some("reviewer"),
+                    Some("approved"),
+                ),
+                stage(
+                    "merge",
+                    "Merge",
+                    AgentTeamPlaybookGateKind::HumanMerge,
+                    None,
+                    None,
+                ),
+            ],
+        },
+    ]
+}
+
+/// Resolve one playbook definition by identifier.
+pub fn find_playbook(playbook_id: &str) -> Option<AgentTeamPlaybookDefinition> {
+    builtin_playbook_definitions()
+        .into_iter()
+        .find(|playbook| playbook.playbook_id == playbook_id)
+}
+
+/// Build the initial persisted state of one playbook run at stage `0`.
+pub fn initial_playbook_run(
+    playbook_run_id: String,
+    thread_id: String,
+    definition: &AgentTeamPlaybookDefinition,
+    review_rounds_limit: u32,
+    now: i64,
+) -> AgentTeamPlaybookRun {
+    let mut stages: Vec<AgentTeamPlaybookStageState> = definition
+        .stages
+        .iter()
+        .map(|stage| AgentTeamPlaybookStageState {
+            stage_id: stage.stage_id.clone(),
+            status: AgentTeamPlaybookStageStatus::Pending,
+            worker_id: None,
+            started_at: None,
+            completed_at: None,
+        })
+        .collect();
+    if let Some(first) = stages.first_mut() {
+        first.status = AgentTeamPlaybookStageStatus::Active;
+        first.started_at = Some(now);
+    }
+    let empty_stages = stages.is_empty();
+    AgentTeamPlaybookRun {
+        playbook_run_id,
+        thread_id,
+        playbook_id: definition.playbook_id.clone(),
+        status: if empty_stages {
+            AgentTeamPlaybookRunStatus::Completed
+        } else {
+            AgentTeamPlaybookRunStatus::Running
+        },
+        current_stage_index: 0,
+        stages,
+        review_round: 0,
+        review_rounds_limit,
+        started_at: now,
+        updated_at: now,
+        completed_at: empty_stages.then_some(now),
+    }
+}
+
+/// Whether a playbook run is still active.
+pub fn is_active_playbook_run(status: AgentTeamPlaybookRunStatus) -> bool {
+    matches!(
+        status,
+        AgentTeamPlaybookRunStatus::Running
+            | AgentTeamPlaybookRunStatus::WaitingGate
+            | AgentTeamPlaybookRunStatus::Paused
+    )
+}
+
+/// Whether one stage requires a human gate before the run may advance past it.
+pub fn stage_waits_for_human(gate: AgentTeamPlaybookGateKind) -> bool {
+    matches!(
+        gate,
+        AgentTeamPlaybookGateKind::HumanConfirm | AgentTeamPlaybookGateKind::HumanMerge
+    )
+}
+
+/// Whether a stage consumes one review round of the playbook budget.
+pub fn stage_consumes_review_round(stage: &AgentTeamPlaybookStageDefinition) -> bool {
+    stage.agent_id.as_deref() == Some("reviewer")
+        || stage.expected_verdict.as_deref() == Some("approved")
+}

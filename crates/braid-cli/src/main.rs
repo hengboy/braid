@@ -105,7 +105,7 @@ enum Command {
         #[command(subcommand)]
         action: skills::SkillsAction,
     },
-    /// Manage Agent Team child runs on a running-host thread.
+    /// Manage Agent Team agents, playbooks and workers on a running-host thread.
     AgentTeam {
         #[command(subcommand)]
         action: commands::AgentTeamAction,
@@ -626,34 +626,39 @@ mod tests {
     }
 
     #[test]
-    fn parses_agent_team_roles() {
-        match parse_agent_team(&["roles", "--json"]) {
-            AgentTeamAction::Roles { json } => {
-                assert!(json);
-            }
+    fn parses_agent_team_agents_and_playbooks() {
+        match parse_agent_team(&["agents", "--json"]) {
+            AgentTeamAction::Agents { json } => assert!(json),
             other => panic!("unexpected action: {other:?}"),
         }
-        match parse_agent_team(&["roles"]) {
-            AgentTeamAction::Roles { json } => {
-                assert!(!json);
-            }
+        match parse_agent_team(&["agents"]) {
+            AgentTeamAction::Agents { json } => assert!(!json),
             other => panic!("unexpected action: {other:?}"),
         }
+        match parse_agent_team(&["playbooks", "--json"]) {
+            AgentTeamAction::Playbooks { json } => assert!(json),
+            other => panic!("unexpected action: {other:?}"),
+        }
+        match parse_agent_team(&["playbooks"]) {
+            AgentTeamAction::Playbooks { json } => assert!(!json),
+            other => panic!("unexpected action: {other:?}"),
+        }
+        assert!(Cli::try_parse_from(["braid", "agent-team", "roles"]).is_err());
         assert!(
-            Cli::try_parse_from(["braid", "agent-team", "roles", "--project", "proj-1"]).is_err()
+            Cli::try_parse_from(["braid", "agent-team", "agents", "--project", "proj-1"]).is_err()
         );
         assert!(
-            Cli::try_parse_from(["braid", "agent-team", "roles", "--thread", "thread-1"]).is_err()
+            Cli::try_parse_from(["braid", "agent-team", "agents", "--thread", "thread-1"]).is_err()
         );
     }
 
     #[test]
-    fn parses_agent_team_spawn_role_and_provider_forms() {
+    fn parses_agent_team_spawn_agent_and_provider_forms() {
         match parse_agent_team(&[
             "spawn",
             "--thread",
             "thread-1",
-            "--role",
+            "--agent",
             "scout",
             "--goal",
             "inspect the scheduler",
@@ -665,28 +670,32 @@ mod tests {
             "high",
             "--permission",
             "read_only",
+            "--isolation",
+            "shared_read",
             "--wait",
         ]) {
             AgentTeamAction::Spawn {
                 thread,
-                role,
+                agent,
                 provider,
                 goal,
                 title,
                 model,
                 effort,
                 permission,
+                isolation,
                 wait,
                 ..
             } => {
                 assert_eq!(thread, "thread-1");
-                assert_eq!(role.as_deref(), Some("scout"));
+                assert_eq!(agent.as_deref(), Some("scout"));
                 assert!(provider.is_none());
                 assert_eq!(goal, "inspect the scheduler");
                 assert_eq!(title.as_deref(), Some("Scheduler scout"));
                 assert_eq!(model.as_deref(), Some("model-a"));
                 assert_eq!(effort.as_deref(), Some("high"));
                 assert_eq!(permission.as_deref(), Some("read_only"));
+                assert_eq!(isolation.as_deref(), Some("shared_read"));
                 assert!(wait);
             }
             other => panic!("unexpected action: {other:?}"),
@@ -701,10 +710,18 @@ mod tests {
             "fix tests",
             "--permission",
             "isolated_write",
+            "--isolation",
+            "isolated_worktree",
         ]) {
-            AgentTeamAction::Spawn { role, provider, .. } => {
-                assert!(role.is_none());
+            AgentTeamAction::Spawn {
+                agent,
+                provider,
+                isolation,
+                ..
+            } => {
+                assert!(agent.is_none());
                 assert_eq!(provider.as_deref(), Some("codex"));
+                assert_eq!(isolation.as_deref(), Some("isolated_worktree"));
             }
             other => panic!("unexpected action: {other:?}"),
         }
@@ -719,7 +736,24 @@ mod tests {
                 "missing target",
             ])
             .is_err(),
-            "spawn requires --role or --provider"
+            "spawn requires --agent or --provider"
+        );
+        assert!(
+            Cli::try_parse_from([
+                "braid",
+                "agent-team",
+                "spawn",
+                "--thread",
+                "thread-1",
+                "--agent",
+                "scout",
+                "--provider",
+                "codex",
+                "--goal",
+                "both targets",
+            ])
+            .is_err(),
+            "spawn rejects --agent together with --provider"
         );
         assert!(
             Cli::try_parse_from([
@@ -730,13 +764,11 @@ mod tests {
                 "thread-1",
                 "--role",
                 "scout",
-                "--provider",
-                "codex",
                 "--goal",
-                "both targets",
+                "legacy role",
             ])
             .is_err(),
-            "spawn rejects --role together with --provider"
+            "spawn rejects the removed --role flag"
         );
         assert!(
             Cli::try_parse_from([
@@ -745,7 +777,7 @@ mod tests {
                 "spawn",
                 "--thread",
                 "thread-1",
-                "--role",
+                "--agent",
                 "scout",
                 "--goal",
                 "bad permission",
@@ -763,7 +795,7 @@ mod tests {
             "spawn",
             "--thread",
             "thread-1",
-            "--role",
+            "--agent",
             "implementer",
             "--goal",
             "ship the change",
@@ -778,50 +810,59 @@ mod tests {
     }
 
     #[test]
-    fn parses_agent_team_status_steer_cancel_merge_and_discard() {
-        match parse_agent_team(&["status", "--thread", "thread-1", "--run", "run-1"]) {
-            AgentTeamAction::Status {
-                thread, run, json, ..
+    fn parses_agent_team_workers_steer_cancel_merge_and_discard() {
+        match parse_agent_team(&["workers", "--thread", "thread-1", "--worker", "worker-1"]) {
+            AgentTeamAction::Workers {
+                thread,
+                worker,
+                json,
             } => {
                 assert_eq!(thread, "thread-1");
-                assert_eq!(run.as_deref(), Some("run-1"));
+                assert_eq!(worker.as_deref(), Some("worker-1"));
                 assert!(!json);
             }
             other => panic!("unexpected action: {other:?}"),
         }
         match parse_agent_team(&[
-            "steer", "--thread", "thread-1", "--run", "run-1", "--text", "focus",
+            "steer", "--thread", "thread-1", "--worker", "worker-1", "--text", "focus",
         ]) {
             AgentTeamAction::Steer {
-                thread, run, text, ..
+                thread,
+                worker,
+                text,
+                ..
             } => {
                 assert_eq!(thread, "thread-1");
-                assert_eq!(run, "run-1");
+                assert_eq!(worker, "worker-1");
                 assert_eq!(text, "focus");
             }
             other => panic!("unexpected action: {other:?}"),
         }
-        match parse_agent_team(&["cancel", "--thread", "thread-1", "--run", "run-1"]) {
-            AgentTeamAction::Cancel { thread, run, .. } => {
+        match parse_agent_team(&["cancel", "--thread", "thread-1", "--worker", "worker-1"]) {
+            AgentTeamAction::Cancel { thread, worker, .. } => {
                 assert_eq!(thread, "thread-1");
-                assert_eq!(run, "run-1");
+                assert_eq!(worker, "worker-1");
             }
             other => panic!("unexpected action: {other:?}"),
         }
-        match parse_agent_team(&["merge", "--thread", "thread-1", "--run", "run-1", "--json"]) {
+        match parse_agent_team(&[
+            "merge", "--thread", "thread-1", "--worker", "worker-1", "--json",
+        ]) {
             AgentTeamAction::Merge {
-                thread, run, json, ..
+                thread,
+                worker,
+                json,
             } => {
                 assert_eq!(thread, "thread-1");
-                assert_eq!(run, "run-1");
+                assert_eq!(worker, "worker-1");
                 assert!(json);
             }
             other => panic!("unexpected action: {other:?}"),
         }
-        match parse_agent_team(&["discard", "--thread", "thread-1", "--run", "run-1"]) {
-            AgentTeamAction::Discard { thread, run, .. } => {
+        match parse_agent_team(&["discard", "--thread", "thread-1", "--worker", "worker-1"]) {
+            AgentTeamAction::Discard { thread, worker, .. } => {
                 assert_eq!(thread, "thread-1");
-                assert_eq!(run, "run-1");
+                assert_eq!(worker, "worker-1");
             }
             other => panic!("unexpected action: {other:?}"),
         }

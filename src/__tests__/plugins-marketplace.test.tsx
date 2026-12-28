@@ -77,7 +77,7 @@ function contributions(
     composer_mentions: [],
     commands: [],
     mcp_servers: [],
-    roles: [],
+    agents: [],
     skills: [],
     ...overrides,
   };
@@ -798,9 +798,9 @@ describe("plugin marketplace model helpers", () => {
           },
         ],
         composer_mentions: ["@mention"],
-        roles: [
+        agents: [
           {
-            role_id: "lead",
+            agent_id: "lead",
             display_name: "Lead",
             can_delegate: true,
             max_child_depth: 1,
@@ -813,7 +813,7 @@ describe("plugin marketplace model helpers", () => {
     expect(groups.map((group) => group.id)).toEqual([
       "skills",
       "commands",
-      "roles",
+      "agents",
       "mcp",
     ]);
     expect(groups[1]?.items).toHaveLength(2);
@@ -1104,7 +1104,7 @@ describe("PluginMarketplacePage", () => {
         "thread:read",
         "thread:wakeup",
         "agent:spawn",
-        "role:orchestrate",
+        "agent:orchestrate",
         "workspace:read",
       ],
       release_notes: [
@@ -1131,25 +1131,25 @@ describe("PluginMarketplacePage", () => {
           settingsSection({
             id: "agent-team",
             title: "Agent Team",
-            description: "Manage roles.",
+            description: "Manage agents.",
             order: 10,
             mode: "panel",
             panel_id: "agent-team-overview",
             scopes: ["global"],
           }),
         ],
-        composer_mentions: ["@agent", "@role:scout"],
+        composer_mentions: ["@agent", "@scout"],
         commands: [
           {
-            id: "agent-team.open_roles",
-            title: "Agent Team roles...",
-            description: "Open roles.",
+            id: "agent-team.open_agents",
+            title: "Agent Team agents...",
+            description: "Open agents.",
             surfaces: ["palette"],
           },
         ],
-        roles: [
+        agents: [
           {
-            role_id: "orchestrator",
+            agent_id: "orchestrator",
             display_name: "Orchestrator",
             can_delegate: true,
             max_child_depth: 1,
@@ -1232,11 +1232,9 @@ describe("PluginMarketplacePage", () => {
       "plugin-detail-commands",
     ) as HTMLElement;
     expect(
-      within(commandsSection).getByText("Agent Team roles..."),
+      within(commandsSection).getByText("Agent Team agents..."),
     ).toBeInTheDocument();
-    expect(
-      within(commandsSection).getByText("@role:scout"),
-    ).toBeInTheDocument();
+    expect(within(commandsSection).getByText("@scout")).toBeInTheDocument();
     const skillsSection = document.getElementById(
       "plugin-detail-skills",
     ) as HTMLElement;
@@ -2276,9 +2274,9 @@ describe("PluginMarketplacePage", () => {
           surfaces: ["palette"] as const,
         })),
         composer_mentions: ["@mention-one", "@mention-two"],
-        roles: [
+        agents: [
           {
-            role_id: "lead",
+            agent_id: "lead",
             display_name: "Lead",
             can_delegate: true,
             max_child_depth: 1,
@@ -2352,7 +2350,9 @@ describe("PluginMarketplacePage", () => {
     );
     expect(within(commandsGroup).getByText("Command 7")).toBeInTheDocument();
     expect(within(commandsGroup).getByText("@mention-one")).toBeInTheDocument();
-    expect(screen.getByTestId("content-group-roles")).toHaveTextContent("Lead");
+    expect(screen.getByTestId("content-group-agents")).toHaveTextContent(
+      "Lead",
+    );
     expect(screen.getByTestId("content-group-mcp")).toHaveTextContent(
       "pack-server",
     );

@@ -3,14 +3,19 @@ export {
   type AgentTeamDiffPanelProps,
   AgentTeamRunPanel,
   type AgentTeamRunPanelProps,
+  type AgentTeamWorkerDiffPanelProps,
+  type AgentTeamWorkerPanelProps,
 } from "./AgentTeamRunPanel";
 export {
-  AgentTeamApprovalBars,
   AgentTeamRunRow,
   type AgentTeamRunRowProps,
-  AgentTeamWorktreeActions,
-  type AgentTeamWorktreeActionsProps,
 } from "./AgentTeamRunRow";
+export { AgentTeamWorkerPanel } from "./AgentTeamWorkerPanel";
+export {
+  AgentTeamApprovalBars,
+  AgentTeamWorkerRow,
+  type AgentTeamWorkerRowProps,
+} from "./AgentTeamWorkerRow";
 export {
   ArchivedCleanupDialog,
   type ArchivedCleanupDialogProps,

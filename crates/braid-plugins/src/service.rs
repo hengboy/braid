@@ -2777,28 +2777,32 @@ impl PluginService {
                     ),
                 }
             }
-            "host.agent_team.roles.list" => {
-                self.bridge_host_call(method, self.host_bridge.agent_team_roles_list(params))
+            "host.agent_team.agents.list" => {
+                self.bridge_host_call(method, self.host_bridge.agent_team_agents_list(params))
                     .await
             }
-            "host.agent_team.roles.upsert" => {
-                self.bridge_host_call(method, self.host_bridge.agent_team_roles_upsert(params))
+            "host.agent_team.agents.upsert" => {
+                self.bridge_host_call(method, self.host_bridge.agent_team_agents_upsert(params))
                     .await
             }
-            "host.agent_team.roles.reset" => {
-                self.bridge_host_call(method, self.host_bridge.agent_team_roles_reset(params))
+            "host.agent_team.agents.reset" => {
+                self.bridge_host_call(method, self.host_bridge.agent_team_agents_reset(params))
                     .await
             }
-            "host.agent_team.roles.delete" => {
-                self.bridge_host_call(method, self.host_bridge.agent_team_roles_delete(params))
+            "host.agent_team.agents.delete" => {
+                self.bridge_host_call(method, self.host_bridge.agent_team_agents_delete(params))
                     .await
             }
-            "host.agent_team.roles.preview_prompt" => {
+            "host.agent_team.agents.preview_prompt" => {
                 self.bridge_host_call(
                     method,
-                    self.host_bridge.agent_team_roles_preview_prompt(params),
+                    self.host_bridge.agent_team_agents_preview_prompt(params),
                 )
                 .await
+            }
+            "host.agent_team.playbooks.list" => {
+                self.bridge_host_call(method, self.host_bridge.agent_team_playbooks_list(params))
+                    .await
             }
             "host.agent_team.policy.get" => {
                 self.bridge_host_call(method, self.host_bridge.agent_team_policy_get())

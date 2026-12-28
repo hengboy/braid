@@ -35,22 +35,16 @@ import type {
   AgentSessionPreviewMessage,
   AgentSessionsHistoryAdoptResult,
   AgentSessionsHistoryScanResult,
+  AgentTeamAgentProfile,
+  AgentTeamPlaybookDefinition,
+  AgentTeamPlaybookRun,
   AgentTeamPolicy,
   AgentTeamPolicyUpdateParams,
-  AgentTeamRoleDeleteParams,
-  AgentTeamRoleListParams,
-  AgentTeamRoleListResult,
-  AgentTeamRolePreviewPromptParams,
-  AgentTeamRolePreviewPromptResult,
-  AgentTeamRoleProfile,
-  AgentTeamRoleResetParams,
-  AgentTeamRoleResetResult,
-  AgentTeamRoleUpsertParams,
-  AgentTeamRoleUpsertResult,
-  AgentTeamRunHistoryParams,
-  AgentTeamRunHistoryResult,
-  AgentTeamRunItem,
-  AgentTeamRunSummary,
+  AgentTeamWorkerHotSnapshot,
+  AgentTeamWorkerSummary,
+  AgentTeamWorkerTurn,
+  AgentTeamWorkerTurnsParams,
+  AgentTeamWorkerTurnsResult,
   Approval,
   ApprovalDecision,
   ArchivedSessionCleanupResponse,
@@ -96,6 +90,7 @@ import type {
   SubagentItem,
   SubagentSummary,
   Thread,
+  ThreadArtifact,
   ThreadSearchResponse,
   ThreadSearchResult,
   ThreadSubscribeResult,
@@ -433,13 +428,20 @@ export type AppHttp = {
     provider: string,
     projectId: string,
   ) => Promise<AgentExtensionList>;
-  /** Global Agent Team role profiles. */
-  listAgentTeamRoles?: () => Promise<AgentTeamRoleProfile[]>;
-  /** Changed files and patches of one Agent Team run's isolated worktree. */
-  getAgentTeamRunDiff?: (
+  /** Effective global Agent Team agent profiles. */
+  listAgentTeamAgents?: () => Promise<AgentTeamAgentProfile[]>;
+  /** Built-in and custom Agent Team playbooks. */
+  listAgentTeamPlaybooks?: () => Promise<AgentTeamPlaybookDefinition[]>;
+  /** Changed files and patches of one Agent Worker's isolated worktree. */
+  getAgentTeamWorkerDiff?: (
     threadId: string,
-    runId: string,
+    workerId: string,
   ) => Promise<PaginatedDiffResponse>;
+  /** Persisted artifacts of one generic thread. */
+  listThreadArtifacts?: HttpClient["listThreadArtifacts"];
+  upsertThreadArtifact?: HttpClient["upsertThreadArtifact"];
+  setThreadArtifactPinned?: HttpClient["setThreadArtifactPinned"];
+  deleteThreadArtifact?: HttpClient["deleteThreadArtifact"];
   /** Plugin marketplace and plugin-panel HTTP surface. */
   listPlugins?: HttpClient["listPlugins"];
   validatePlugin?: HttpClient["validatePlugin"];
@@ -470,32 +472,10 @@ export type BraidClient = {
     subagentId: string,
     afterSequence?: number,
   ) => Promise<SubagentHistoryResult>;
-  /** Reads one Agent Team child run's trace history. */
-  agentTeamRunHistory?: (
-    params: AgentTeamRunHistoryParams,
-  ) => Promise<AgentTeamRunHistoryResult>;
-  /** Lists effective Agent Team role profiles for a scope. */
-  agentTeamRoleList?: (
-    params?: AgentTeamRoleListParams,
-  ) => Promise<AgentTeamRoleListResult>;
-  /** Creates or updates one Agent Team role profile override. */
-  agentTeamRoleUpsert?: (
-    params: AgentTeamRoleUpsertParams,
-  ) => Promise<AgentTeamRoleUpsertResult>;
-  /** Resets Agent Team role overrides at one scope. */
-  agentTeamRoleReset?: (
-    params: AgentTeamRoleResetParams,
-  ) => Promise<AgentTeamRoleResetResult>;
-  /** Deletes one custom Agent Team role profile. */
-  agentTeamRoleDelete?: (params: AgentTeamRoleDeleteParams) => Promise<{
-    role_id: string;
-    deleted: boolean;
-    deleted_count: number;
-  }>;
-  /** Previews the composed prompt and host guardrails of one role. */
-  agentTeamRolePreviewPrompt?: (
-    params: AgentTeamRolePreviewPromptParams,
-  ) => Promise<AgentTeamRolePreviewPromptResult>;
+  /** Reads one Agent Worker's structured turns and live hot snapshot. */
+  agentTeamWorkerTurns?: (
+    params: AgentTeamWorkerTurnsParams,
+  ) => Promise<AgentTeamWorkerTurnsResult>;
   /** Updates the global agent-team scheduling and review policy. */
   agentTeamPolicyUpdate?: (
     params: AgentTeamPolicyUpdateParams,
@@ -938,11 +918,18 @@ const EMPTY_APPROVALS: Approval[] = [];
 const EMPTY_ATTACHMENTS: AttachmentInfo[] = [];
 const EMPTY_ACTIVITIES: Activity[] = [];
 const EMPTY_SUBAGENTS: SubagentSummary[] = [];
-const EMPTY_AGENT_TEAM_RUNS: AgentTeamRunSummary[] = [];
-const EMPTY_AGENT_TEAM_ITEMS: Record<string, AgentTeamRunItem[]> = {};
-const EMPTY_AGENT_TEAM_ROLES: AgentTeamRoleProfile[] = [];
+const EMPTY_AGENT_TEAM_WORKERS: AgentTeamWorkerSummary[] = [];
+const EMPTY_AGENT_TEAM_WORKERS_BY_THREAD: Record<
+  string,
+  AgentTeamWorkerSummary[]
+> = {};
+const EMPTY_AGENT_TEAM_AGENTS: AgentTeamAgentProfile[] = [];
 const EMPTY_AGENT_TEAM_POLICY_BY_THREAD: Record<string, AgentTeamPolicy> = {};
-const EMPTY_AGENT_TEAM_RUNS_BY_THREAD: Record<string, AgentTeamRunSummary[]> =
+const EMPTY_WORKER_TURNS: Record<string, AgentTeamWorkerTurn[]> = {};
+const EMPTY_WORKER_HOT_SNAPSHOTS: Record<string, AgentTeamWorkerHotSnapshot> =
+  {};
+const EMPTY_THREAD_ARTIFACTS_BY_THREAD: Record<string, ThreadArtifact[]> = {};
+const EMPTY_PLAYBOOK_RUNS_BY_THREAD: Record<string, AgentTeamPlaybookRun[]> =
   {};
 const EMPTY_BACKGROUND_TASKS: BackgroundTaskSummary[] = [];
 const EMPTY_BACKGROUND_RUNNING_THREAD_IDS: ReadonlySet<string> = new Set();
@@ -1125,7 +1112,6 @@ type HostSidebarSlice = {
   archivedThreads: Record<string, Thread>;
   workspacesByProject: Record<string, Workspace[]>;
   backgroundRunningThreadIds: ReadonlySet<string>;
-  agentTeamRunsByThread: Record<string, AgentTeamRunSummary[]>;
 };
 
 const EMPTY_HOST_SIDEBAR_SLICE: HostSidebarSlice = {
@@ -1134,7 +1120,6 @@ const EMPTY_HOST_SIDEBAR_SLICE: HostSidebarSlice = {
   archivedThreads: EMPTY_ARCHIVED_THREADS,
   workspacesByProject: EMPTY_WORKSPACES_BY_PROJECT,
   backgroundRunningThreadIds: EMPTY_BACKGROUND_RUNNING_THREAD_IDS,
-  agentTeamRunsByThread: EMPTY_AGENT_TEAM_RUNS_BY_THREAD,
 };
 
 /** Localized catalog keys for each pooled host status label. */
@@ -1164,8 +1149,6 @@ function selectHostSidebarSlices(
           backgroundRunningThreadIds: runningBackgroundThreadIds(
             host.backgroundTasksByThread ?? EMPTY_BACKGROUND_BY_THREAD,
           ),
-          agentTeamRunsByThread:
-            host.agentTeamRunsByThread ?? EMPTY_AGENT_TEAM_RUNS_BY_THREAD,
         }
       : EMPTY_HOST_SIDEBAR_SLICE;
   }
@@ -1193,7 +1176,6 @@ function sameHostSidebarSlices(
       leftSlice.threads !== rightSlice.threads ||
       leftSlice.archivedThreads !== rightSlice.archivedThreads ||
       leftSlice.workspacesByProject !== rightSlice.workspacesByProject ||
-      leftSlice.agentTeamRunsByThread !== rightSlice.agentTeamRunsByThread ||
       !sameStringSets(
         leftSlice.backgroundRunningThreadIds,
         rightSlice.backgroundRunningThreadIds,
@@ -1510,16 +1492,30 @@ function AppContent({
       ),
     sameStringSets,
   );
-  const agentTeamRunsByThread = useBraidSlice(
+  const agentTeamWorkersByThread = useBraidSlice(
     store,
     (state) =>
-      state.hosts[hostId]?.agentTeamRunsByThread ??
-      EMPTY_AGENT_TEAM_RUNS_BY_THREAD,
+      state.hosts[hostId]?.agentTeamWorkers ??
+      EMPTY_AGENT_TEAM_WORKERS_BY_THREAD,
   );
-  const agentTeamItemsByRun = useBraidSlice(
+  const workerTurnsByWorker = useBraidSlice(
+    store,
+    (state) => state.hosts[hostId]?.workerTurns ?? EMPTY_WORKER_TURNS,
+  );
+  const workerHotSnapshotsByWorker = useBraidSlice(
     store,
     (state) =>
-      state.hosts[hostId]?.agentTeamItemsByRun ?? EMPTY_AGENT_TEAM_ITEMS,
+      state.hosts[hostId]?.workerHotSnapshots ?? EMPTY_WORKER_HOT_SNAPSHOTS,
+  );
+  const threadArtifactsByThread = useBraidSlice(
+    store,
+    (state) =>
+      state.hosts[hostId]?.threadArtifacts ?? EMPTY_THREAD_ARTIFACTS_BY_THREAD,
+  );
+  const playbookRunsByThread = useBraidSlice(
+    store,
+    (state) =>
+      state.hosts[hostId]?.playbookRuns ?? EMPTY_PLAYBOOK_RUNS_BY_THREAD,
   );
   const agentTeamPolicyByThread = useBraidSlice(
     store,
@@ -2189,9 +2185,15 @@ function AppContent({
     },
     sameSubagentHistoryCompleteByRun,
   );
-  const agentTeamRuns: AgentTeamRunSummary[] = selectedThreadId
-    ? (agentTeamRunsByThread[selectedThreadId] ?? EMPTY_AGENT_TEAM_RUNS)
-    : EMPTY_AGENT_TEAM_RUNS;
+  const agentTeamWorkers: AgentTeamWorkerSummary[] = selectedThreadId
+    ? (agentTeamWorkersByThread[selectedThreadId] ?? EMPTY_AGENT_TEAM_WORKERS)
+    : EMPTY_AGENT_TEAM_WORKERS;
+  const threadArtifacts: ThreadArtifact[] = selectedThreadId
+    ? (threadArtifactsByThread[selectedThreadId] ?? [])
+    : [];
+  const playbookRuns: AgentTeamPlaybookRun[] = selectedThreadId
+    ? (playbookRunsByThread[selectedThreadId] ?? [])
+    : [];
   const agentTeamPolicy: AgentTeamPolicy | null =
     (selectedThreadId
       ? agentTeamPolicyByThread[selectedThreadId]
@@ -2206,20 +2208,35 @@ function AppContent({
         EMPTY_BACKGROUND_TASKS)
       : EMPTY_BACKGROUND_TASKS,
   );
-  const agentTeamRolesQuery = useQuery<AgentTeamRoleProfile[]>({
-    queryKey: agentTeamKeys.roles(client.hostId).queryKey,
+  const agentTeamAgentsQuery = useQuery<AgentTeamAgentProfile[]>({
+    queryKey: agentTeamKeys.agents(client.hostId).queryKey,
     queryFn: async () => {
-      const listRoles = client.http.listAgentTeamRoles;
-      if (!listRoles) {
+      const listAgents = client.http.listAgentTeamAgents;
+      if (!listAgents) {
         return [];
       }
-      return await listRoles();
+      return await listAgents();
     },
-    enabled: agentTeamPluginActive && Boolean(client.http.listAgentTeamRoles),
+    enabled: agentTeamPluginActive && Boolean(client.http.listAgentTeamAgents),
   });
-  const agentTeamRoles = agentTeamPluginActive
-    ? (agentTeamRolesQuery.data ?? EMPTY_AGENT_TEAM_ROLES)
-    : EMPTY_AGENT_TEAM_ROLES;
+  const agentTeamAgents = agentTeamPluginActive
+    ? (agentTeamAgentsQuery.data ?? EMPTY_AGENT_TEAM_AGENTS)
+    : EMPTY_AGENT_TEAM_AGENTS;
+  const agentTeamPlaybooksQuery = useQuery<AgentTeamPlaybookDefinition[]>({
+    queryKey: agentTeamKeys.playbooks(client.hostId).queryKey,
+    queryFn: async () => {
+      const listPlaybooks = client.http.listAgentTeamPlaybooks;
+      if (!listPlaybooks) {
+        return [];
+      }
+      return await listPlaybooks();
+    },
+    enabled:
+      agentTeamPluginActive && Boolean(client.http.listAgentTeamPlaybooks),
+  });
+  const agentTeamPlaybooks = agentTeamPluginActive
+    ? (agentTeamPlaybooksQuery.data ?? [])
+    : [];
   const activeTurn =
     turns.find((turn) => ACTIVE_STATUSES.has(turn.status)) ?? undefined;
   useTrayMenu({
@@ -2364,7 +2381,6 @@ function AppContent({
           : flattenWorkspacesById(slice.workspacesByProject),
         activitiesByThread: isActive ? activitiesByThread : undefined,
         turnsByThread: isActive ? turnsByThread : undefined,
-        agentTeamRunsByThread: slice.agentTeamRunsByThread,
         doneThreadTimes: isActive
           ? hostCompletionMarks
           : marksByHost[groupHostId],
@@ -2709,8 +2725,8 @@ function AppContent({
     canOpenDiff,
     openFile: openFileInTab,
     openSubagent,
-    openAgentTeam,
-    openAgentTeamDiff,
+    openAgentTeamWorker,
+    openAgentTeamWorkerDiff,
     openPluginPanel,
     openBackgroundTask,
     openToolCall,
@@ -3995,30 +4011,27 @@ function AppContent({
     [client],
   );
 
-  const loadAgentTeamHistory = useCallback(
-    async (threadId: string, runId: string): Promise<unknown> => {
-      const result = client.agentTeamRunHistory
-        ? await client.agentTeamRunHistory({
+  const loadAgentTeamWorkerTurns = useCallback(
+    async (threadId: string, workerId: string): Promise<unknown> => {
+      const result = client.agentTeamWorkerTurns
+        ? await client.agentTeamWorkerTurns({
             thread_id: threadId,
-            run_id: runId,
-            after_sequence: 0,
+            worker_id: workerId,
           })
-        : ((await client.submit({
-            method: "agent_team_run_history",
+        : await client.submit({
+            method: "agent_team_worker_turns",
             thread_id: threadId,
-            run_id: runId,
-            after_sequence: 0,
-            limit: null,
+            worker_id: workerId,
             command_id: nextCommandId(),
-          })) as AgentTeamRunHistoryResult);
+          });
       if (
         result &&
         typeof result === "object" &&
-        Array.isArray((result as AgentTeamRunHistoryResult).items)
+        Array.isArray((result as AgentTeamWorkerTurnsResult).turns)
       ) {
-        client.store.applyAgentTeamHistory(
+        client.store.applyAgentTeamWorkerTurns(
           client.hostId,
-          result as AgentTeamRunHistoryResult,
+          result as AgentTeamWorkerTurnsResult,
         );
       }
       return result;
@@ -5429,27 +5442,6 @@ function AppContent({
             providers={descriptor?.available_providers}
             workspacesById={sidebarWorkspacesById}
             activitiesByThread={activitiesByThread}
-            agentTeamRunsByThread={
-              agentTeamPluginActive
-                ? agentTeamRunsByThread
-                : EMPTY_AGENT_TEAM_RUNS_BY_THREAD
-            }
-            onOpenAgentTeamRun={(threadId, runId, title, targetHostId) => {
-              if (!hostActionAllowed(targetHostId) || !agentTeamPluginActive) {
-                return;
-              }
-              const target = knownThreadRows.find(
-                (row) => row.thread_id === threadId,
-              );
-              if (target && threadId !== selectedThreadId) {
-                selectSidebarThread(
-                  target.thread_id,
-                  target.project_id,
-                  targetHostId,
-                );
-              }
-              openAgentTeam(runId, title, threadId);
-            }}
             capabilities={descriptor?.capabilities}
             remoteFs={remoteFs}
             noProjectThreads={
@@ -5770,25 +5762,28 @@ function AppContent({
         onOpenFile={openFile}
         onOpenSubagent={openSubagent}
         agentTeamPluginActive={agentTeamPluginActive}
-        agentTeamRuns={
-          agentTeamPluginActive ? agentTeamRuns : EMPTY_AGENT_TEAM_RUNS
+        agentTeamWorkers={agentTeamWorkers}
+        agentTeamWorkerTurns={workerTurnsByWorker}
+        agentTeamWorkerHotSnapshots={workerHotSnapshotsByWorker}
+        threadArtifacts={threadArtifacts}
+        playbookRuns={playbookRuns}
+        agentTeamAgents={agentTeamAgents}
+        agentTeamPlaybooks={agentTeamPlaybooks}
+        onLoadAgentTeamAgents={async () =>
+          client.http.listAgentTeamAgents
+            ? await client.http.listAgentTeamAgents()
+            : []
         }
-        agentTeamItemsByRun={
-          agentTeamPluginActive ? agentTeamItemsByRun : EMPTY_AGENT_TEAM_ITEMS
+        onLoadAgentTeamPlaybooks={async () =>
+          client.http.listAgentTeamPlaybooks
+            ? await client.http.listAgentTeamPlaybooks()
+            : []
         }
-        agentTeamPolicy={agentTeamPluginActive ? agentTeamPolicy : null}
-        agentTeamRoles={
-          agentTeamPluginActive ? agentTeamRoles : EMPTY_AGENT_TEAM_ROLES
-        }
-        onLoadAgentTeamHistory={
-          agentTeamPluginActive ? loadAgentTeamHistory : undefined
-        }
-        onOpenAgentTeamRun={agentTeamPluginActive ? openAgentTeam : undefined}
-        onOpenAgentTeamDiff={
-          agentTeamPluginActive
-            ? (threadId, runId, title) =>
-                openAgentTeamDiff(runId, title, threadId)
-            : undefined
+        agentTeamPolicy={agentTeamPolicy}
+        onLoadAgentTeamWorkerTurns={loadAgentTeamWorkerTurns}
+        onOpenAgentTeamWorker={openAgentTeamWorker}
+        onOpenAgentTeamDiff={(threadId, workerId, title) =>
+          openAgentTeamWorkerDiff(workerId, title, threadId)
         }
         plugins={pluginsState.items}
         pluginThreadActionCommands={pluginThreadActionCommands}
@@ -5948,24 +5943,27 @@ function AppContent({
     [approvals, subagents],
   );
 
-  const resolveAgentTeamMeta = useCallback(
-    (runId: string) => {
-      const run = agentTeamRuns.find((candidate) => candidate.run_id === runId);
+  const resolveAgentTeamWorkerMeta = useCallback(
+    (workerId: string) => {
+      const worker = agentTeamWorkers.find(
+        (candidate) => candidate.worker_id === workerId,
+      );
       const hasPendingApproval = approvals.some(
         (approval) =>
-          approval.agent_team_run_id === runId && approval.status === "pending",
+          approval.agent_team_worker_id === workerId &&
+          approval.status === "pending",
       );
-      if (!run && !hasPendingApproval) {
+      if (!worker && !hasPendingApproval) {
         return undefined;
       }
       return {
-        title: run?.title,
-        provider: run?.provider,
-        status: run?.status,
+        title: worker?.title,
+        provider: worker?.provider,
+        status: worker?.status,
         hasPendingApproval,
       };
     },
-    [approvals, agentTeamRuns],
+    [approvals, agentTeamWorkers],
   );
 
   const resolveBackgroundTask = useCallback(
@@ -6028,31 +6026,21 @@ function AppContent({
         resolveTool={resolveOpenTool}
         resolveAttachment={resolveOpenAttachment}
         resolveSubagentMeta={resolveSubagentMeta}
-        resolveAgentTeamMeta={resolveAgentTeamMeta}
-        agentTeamRuns={
-          agentTeamPluginActive ? agentTeamRuns : EMPTY_AGENT_TEAM_RUNS
-        }
-        agentTeamItemsByRun={
-          agentTeamPluginActive ? agentTeamItemsByRun : EMPTY_AGENT_TEAM_ITEMS
-        }
+        resolveAgentTeamWorkerMeta={resolveAgentTeamWorkerMeta}
+        agentTeamWorkers={agentTeamWorkers}
+        agentTeamWorkerTurns={workerTurnsByWorker}
+        agentTeamWorkerHotSnapshots={workerHotSnapshotsByWorker}
         agentTeamApprovals={approvals}
-        agentTeamRoles={
-          agentTeamPluginActive ? agentTeamRoles : EMPTY_AGENT_TEAM_ROLES
-        }
-        agentTeamPolicy={agentTeamPluginActive ? agentTeamPolicy : null}
+        agentTeamPolicy={agentTeamPolicy}
         agentTeamPluginActive={agentTeamPluginActive}
         pluginPanelClient={pluginPanelClient}
         pluginRevision={pluginsState.revision}
         onPluginNavigation={handlePluginNavigation}
-        onLoadAgentTeamHistory={
-          agentTeamPluginActive ? loadAgentTeamHistory : undefined
+        onLoadAgentTeamWorkerTurns={loadAgentTeamWorkerTurns}
+        onOpenAgentTeamDiff={(threadId, workerId, title) =>
+          openAgentTeamWorkerDiff(workerId, title, threadId)
         }
-        onOpenAgentTeamDiff={
-          agentTeamPluginActive
-            ? (threadId, runId, title) =>
-                openAgentTeamDiff(runId, title, threadId)
-            : undefined
-        }
+        onOpenToolCall={openToolCall}
         resolveBackgroundTask={resolveBackgroundTask}
         renderSubagent={(tab) => {
           const run = subagents.find(

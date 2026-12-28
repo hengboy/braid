@@ -48,23 +48,27 @@ export type SubagentTab = {
   title: string;
 };
 
-/** Agent Team child run trace tab, unique per thread + run id. */
-export type AgentTeamTab = {
+/** Agent Worker conversation tab, unique per thread + worker id. */
+export type AgentTeamWorkerTab = {
   id: string;
-  kind: "agent_team";
+  kind: "agent_team_worker";
   threadId: string;
-  runId: string;
+  workerId: string;
   title: string;
 };
 
-/** Agent Team child run worktree diff tab, unique per thread + run id. */
-export type AgentTeamDiffTab = {
+/** Agent Worker isolated worktree diff tab, unique per thread + worker id. */
+export type AgentTeamWorkerDiffTab = {
   id: string;
-  kind: "agent_team_diff";
+  kind: "agent_team_worker_diff";
   threadId: string;
-  runId: string;
+  workerId: string;
   title: string;
 };
+
+/** Backwards-compatible type aliases for v5 worker tabs. */
+export type AgentTeamTab = AgentTeamWorkerTab;
+export type AgentTeamDiffTab = AgentTeamWorkerDiffTab;
 
 /** Background task detail tab, unique per thread + task id. */
 export type BackgroundTaskTab = {
@@ -214,8 +218,8 @@ export type WorkbenchTab =
   | FilesTab
   | FileTab
   | SubagentTab
-  | AgentTeamTab
-  | AgentTeamDiffTab
+  | AgentTeamWorkerTab
+  | AgentTeamWorkerDiffTab
   | PluginPanelTab
   | BackgroundTaskTab
   | ToolTab
@@ -294,13 +298,22 @@ export function subagentTabId(threadId: string, subagentId: string): string {
   return `subagent:${threadId}:${subagentId}`;
 }
 
-export function agentTeamTabId(threadId: string, runId: string): string {
-  return `agent_team:${threadId}:${runId}`;
+export function agentTeamWorkerTabId(
+  threadId: string,
+  workerId: string,
+): string {
+  return `agent_team_worker:${threadId}:${workerId}`;
 }
 
-export function agentTeamDiffTabId(threadId: string, runId: string): string {
-  return `agent_team_diff:${threadId}:${runId}`;
+export function agentTeamWorkerDiffTabId(
+  threadId: string,
+  workerId: string,
+): string {
+  return `agent_team_worker_diff:${threadId}:${workerId}`;
 }
+
+export const agentTeamTabId = agentTeamWorkerTabId;
+export const agentTeamDiffTabId = agentTeamWorkerDiffTabId;
 
 export function pluginPanelTabId(pluginKey: string, panelId: string): string {
   return `plugin_panel:${pluginKey}:${panelId}`;

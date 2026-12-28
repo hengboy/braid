@@ -5,21 +5,24 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use braid_protocol::agent_team::{AgentTeamPolicy, AgentTeamRunSummary};
+use braid_protocol::agent_team::{
+    AgentTeamPlaybookRun, AgentTeamPolicy, AgentTeamWorkerSummary, ThreadArtifact,
+};
 use braid_protocol::domain::{
     ActionApproval, ActionApprovalOutcome, ActionApprovalStatus, Activity, Approval,
     ApprovalDecision, ApprovalKind, ApprovalRequest, ApprovalStatus, BackgroundTaskClass,
     BackgroundTaskKind, BackgroundTaskSource, BackgroundTaskStatus, BackgroundTaskSummary,
-    BackgroundTaskWakePolicy, CheckpointKind, ContextUsage, InteractionMode, MergeConflict,
-    PermissionMode, Project, QuickActionCommand, ReviewNote, ReviewNoteSide, ReviewNoteStatus,
-    ServerEvent, SubagentCapabilities, SubagentItem, SubagentItemKind, SubagentRun, SubagentStatus,
-    SubagentSummary, Thread, ThreadStatus, ToolCallProgress, Turn, TurnItem, TurnOrigin,
-    TurnStatus, TurnUsage, TurnWaitKind, TurnWaitSummary, UserMessage, Workspace, WorkspaceKind,
-    WorkspaceStatus,
+    BackgroundTaskWakePolicy, CheckpointKind, ContextUsage, DirectedWakeSource, InteractionMode,
+    MergeConflict, PermissionMode, Project, QuickActionCommand, ReviewNote, ReviewNoteSide,
+    ReviewNoteStatus, ServerEvent, SubagentCapabilities, SubagentItem, SubagentItemKind,
+    SubagentRun, SubagentStatus, SubagentSummary, Thread, ThreadStatus, ToolCallProgress, Turn,
+    TurnItem, TurnOrigin, TurnStatus, TurnUsage, TurnWaitKind, TurnWaitSummary, UserMessage,
+    Workspace, WorkspaceKind, WorkspaceStatus,
 };
 use braid_protocol::http::{
     ArchivedSessionCleanupRules, AttachmentInfo, ThreadMatchKind, ThreadSearchResponse,
-    ThreadSearchResult, UsageBucket, UsageCost, UsageGroup, UsageSummary, WorktreeCleanupRules,
+    ThreadSearchResult, UsageBucket, UsageCost, UsageGroup, UsageSource, UsageSourceUsage,
+    UsageSummary, WorktreeCleanupRules,
 };
 use braid_protocol::rpc::EventEnvelope;
 use sqlx::query::Query;
@@ -32,9 +35,13 @@ use uuid::Uuid;
 
 pub mod agent_history;
 pub mod agent_team;
+pub mod artifacts;
 pub mod browser;
 
-pub use agent_team::{AgentTeamRoleProfileField, AgentTeamRoleProfileRecord, AgentTeamRunPatch};
+pub use agent_team::{
+    AgentTeamAgentProfileField, AgentTeamAgentProfileRecord, AgentTeamWorkerPatch,
+};
+pub use artifacts::ThreadArtifactUpsert;
 
 /// Recovery snapshot of a running turn's live output written during host shutdown.
 pub struct TurnProgressOutputs<'a> {
@@ -98,7 +105,7 @@ pub struct ObservationEventRecord {
 /// unaliased for `proj_turns.turn_id` to resolve.
 pub(crate) const TURN_COLUMNS: &str = "turn_id, thread_id, ordinal, status, queue_position, \
      steer_when_ready_turn_id, provider, model, reasoning_effort, user_message_json, origin, \
-     wake_of_turn_id, usage_json, \
+     wake_of_turn_id, wake_source, usage_json, \
      error_code, error_message, created_at, started_at, finished_at, first_token_at, \
      checkpoint_id, assistant_message, reasoning_summary, assistant_blob_sha256, tool_calls_json, \
      items_json, rolled_back_at, rolled_back_by_checkpoint_id, \
@@ -121,7 +128,7 @@ pub(crate) const TURN_COLUMNS: &str = "turn_id, thread_id, ordinal, status, queu
 /// Selected columns of a persisted approval, in the order [`approval_from_row`] reads them.
 pub(crate) const APPROVAL_COLUMNS: &str = "approval_id, thread_id, turn_id, kind, status, \
      request_json, decision_json, resolved_by_client, created_at, resolved_at, subagent_id, \
-     agent_team_run_id";
+     agent_team_worker_id";
 
 /// Selected columns of a persisted subagent run, in the order [`subagent_from_row`] reads them.
 pub(crate) const SUBAGENT_COLUMNS: &str = "subagent_id, thread_id, parent_turn_id, \
@@ -424,10 +431,14 @@ pub struct ThreadSubscriptionSnapshot {
     pub hidden_project: bool,
     /// Workspace row of the thread, when it still exists.
     pub workspace: Option<Workspace>,
-    /// Agent Team child runs attached to the thread, oldest first.
-    pub agent_team_runs: Vec<AgentTeamRunSummary>,
+    /// Agent Team workers attached to the thread, oldest first.
+    pub agent_team_workers: Vec<AgentTeamWorkerSummary>,
     /// Persisted Agent Team policy of the thread, when explicitly configured.
     pub agent_team_policy: Option<AgentTeamPolicy>,
+    /// Agent Team playbook runs attached to the thread, oldest first.
+    pub agent_team_playbook_runs: Vec<AgentTeamPlaybookRun>,
+    /// Persisted generic thread artifacts, oldest first.
+    pub thread_artifacts: Vec<ThreadArtifact>,
 }
 
 /// A host's local database with a serial writer pool and a read-only reader pool.
@@ -1562,13 +1573,13 @@ impl Storage {
 
     /// Aggregate turn usage over the trailing `days` local calendar days, clamped to 1..=365.
     ///
-    /// Tokens sum across every stored turn whose local calendar day falls inside the period,
-    /// including today. A cost is reported only when every included turn reports a finite one,
-    /// so a mixed group omits cost instead of exposing a partial total; `cost` carries the
-    /// reported-cost sum, the count of turns that reported one (including a zero cost) and the
-    /// count of turns that omitted one. Daily buckets cover every local calendar day of the period
-    /// and weekly buckets every Monday-start week touching it.
-    /// Missing usage rows contribute no tokens.
+    /// Tokens sum across every stored Main Session turn and every Agent Team worker (from its
+    /// cumulative `total_usage_json`) whose local calendar day falls inside the period, including
+    /// today. A cost is reported only when every included record reports a finite one, so a mixed
+    /// group omits cost instead of exposing a partial total; `cost` carries the reported-cost sum,
+    /// the count of records that reported one (including a zero cost) and the count of records that
+    /// omitted one. Daily buckets cover every local calendar day of the period and weekly buckets
+    /// every Monday-start week touching it. Missing usage rows contribute no tokens.
     pub async fn usage_summary(&self, days: i64) -> Result<UsageSummary, CoreError> {
         let days = days.clamp(1, 365);
         let keys = self
@@ -1607,7 +1618,28 @@ impl Storage {
                 .bind(&today_key),
             )
             .await?;
+        let worker_rows = self
+            .fetch_all_read(
+                sqlx::query(
+                    "SELECT w.provider, w.model, w.agent_id, th.project_id, w.total_usage_json, \
+                     date(w.created_at / 1000, 'unixepoch', 'localtime') AS day_key \
+                     FROM proj_agent_team_workers w \
+                     JOIN proj_threads th ON th.thread_id = w.parent_thread_id \
+                     WHERE w.created_at >= ? \
+                     AND date(w.created_at / 1000, 'unixepoch', 'localtime') >= ? \
+                     AND date(w.created_at / 1000, 'unixepoch', 'localtime') <= ?",
+                )
+                .bind(cutoff)
+                .bind(&start_key)
+                .bind(&today_key),
+            )
+            .await?;
         let mut totals = UsageAccumulator::default();
+        let mut main_source = UsageAccumulator::default();
+        let mut agent_source = UsageAccumulator::default();
+        let mut main_seen = false;
+        let mut agent_seen = false;
+        let mut by_agent = BTreeMap::<String, UsageAccumulator>::new();
         let mut providers = BTreeMap::<String, UsageAccumulator>::new();
         let mut models = BTreeMap::<String, UsageAccumulator>::new();
         let mut projects = BTreeMap::<String, UsageAccumulator>::new();
@@ -1625,6 +1657,40 @@ impl Storage {
             let week_key = monday_key(&day_key)
                 .ok_or_else(|| CoreError::Internal(format!("invalid usage day key: {day_key}")))?;
             totals.add(usage.as_ref());
+            main_seen = true;
+            main_source.add(usage.as_ref());
+            by_agent
+                .entry("main_session".to_owned())
+                .or_default()
+                .add(usage.as_ref());
+            providers.entry(provider).or_default().add(usage.as_ref());
+            models.entry(model).or_default().add(usage.as_ref());
+            projects.entry(project_id).or_default().add(usage.as_ref());
+            daily.entry(day_key).or_default().add(usage.as_ref());
+            weekly.entry(week_key).or_default().add(usage.as_ref());
+        }
+        for row in &worker_rows {
+            let usage = match row.try_get::<Option<String>, _>("total_usage_json")? {
+                Some(raw) if !raw.trim().is_empty() => {
+                    serde_json::from_str::<Option<TurnUsage>>(&raw)?
+                }
+                _ => None,
+            };
+            let provider: String = row.try_get("provider")?;
+            let model: String = row.try_get("model")?;
+            let project_id: String = row.try_get("project_id")?;
+            let day_key: String = row.try_get("day_key")?;
+            let week_key = monday_key(&day_key)
+                .ok_or_else(|| CoreError::Internal(format!("invalid usage day key: {day_key}")))?;
+            let agent_key = row
+                .try_get::<Option<String>, _>("agent_id")?
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty())
+                .unwrap_or_else(|| "unknown".to_owned());
+            totals.add(usage.as_ref());
+            agent_seen = true;
+            agent_source.add(usage.as_ref());
+            by_agent.entry(agent_key).or_default().add(usage.as_ref());
             providers.entry(provider).or_default().add(usage.as_ref());
             models.entry(model).or_default().add(usage.as_ref());
             projects.entry(project_id).or_default().add(usage.as_ref());
@@ -1646,9 +1712,26 @@ impl Storage {
             weekly_buckets.push(accumulator.finish_bucket(&key));
             monday += 7;
         }
+        let mut sources = Vec::new();
+        if main_seen {
+            sources.push(UsageSourceUsage {
+                source: UsageSource::MainSession,
+                usage: main_source.finish(),
+                cost: main_source.cost(),
+            });
+        }
+        if agent_seen {
+            sources.push(UsageSourceUsage {
+                source: UsageSource::AgentTeam,
+                usage: agent_source.finish(),
+                cost: agent_source.cost(),
+            });
+        }
         Ok(UsageSummary {
             days,
             totals: totals.finish(),
+            sources,
+            by_agent: usage_groups(by_agent),
             providers: usage_groups(providers),
             models: usage_groups(models),
             projects: usage_groups(projects),
@@ -3898,18 +3981,18 @@ impl Storage {
             .await?;
         let workspace = workspace_row.as_ref().map(workspace_from_row).transpose()?;
 
-        let agent_team_runs_sql = format!(
-            "SELECT {} FROM proj_agent_team_runs WHERE parent_thread_id = ? \
-             ORDER BY created_at ASC, run_id ASC",
-            agent_team::AGENT_TEAM_RUN_COLUMNS
+        let agent_team_workers_sql = format!(
+            "SELECT {} FROM proj_agent_team_workers WHERE parent_thread_id = ? \
+             ORDER BY created_at ASC, worker_id ASC",
+            agent_team::AGENT_TEAM_WORKER_COLUMNS
         );
-        let agent_team_run_rows = sqlx::query(AssertSqlSafe(agent_team_runs_sql))
+        let agent_team_worker_rows = sqlx::query(AssertSqlSafe(agent_team_workers_sql))
             .bind(thread_id)
             .fetch_all(&mut *conn)
             .await?;
-        let agent_team_runs: Vec<AgentTeamRunSummary> = agent_team_run_rows
+        let agent_team_workers: Vec<AgentTeamWorkerSummary> = agent_team_worker_rows
             .iter()
-            .map(agent_team::agent_team_run_from_row)
+            .map(agent_team::agent_team_worker_from_row)
             .collect::<Result<_, _>>()?;
 
         let agent_team_policy_sql = format!(
@@ -3923,6 +4006,34 @@ impl Storage {
             Some(row) => agent_team::agent_team_policy_from_row(row)?,
             None => AgentTeamPolicy::default(),
         });
+
+        let playbook_runs_sql = format!(
+            "SELECT {} FROM proj_agent_team_playbook_runs WHERE thread_id = ? \
+             ORDER BY started_at ASC, playbook_run_id ASC",
+            agent_team::AGENT_TEAM_PLAYBOOK_RUN_COLUMNS
+        );
+        let playbook_run_rows = sqlx::query(AssertSqlSafe(playbook_runs_sql))
+            .bind(thread_id)
+            .fetch_all(&mut *conn)
+            .await?;
+        let agent_team_playbook_runs: Vec<AgentTeamPlaybookRun> = playbook_run_rows
+            .iter()
+            .map(agent_team::agent_team_playbook_run_from_row)
+            .collect::<Result<_, _>>()?;
+
+        let artifacts_sql = format!(
+            "SELECT {} FROM proj_thread_artifacts WHERE thread_id = ? \
+             ORDER BY created_at ASC, artifact_id ASC",
+            artifacts::THREAD_ARTIFACT_COLUMNS
+        );
+        let artifact_rows = sqlx::query(AssertSqlSafe(artifacts_sql))
+            .bind(thread_id)
+            .fetch_all(&mut *conn)
+            .await?;
+        let thread_artifacts: Vec<ThreadArtifact> = artifact_rows
+            .iter()
+            .map(artifacts::thread_artifact_from_row)
+            .collect::<Result<_, _>>()?;
 
         Ok(ThreadSubscriptionSnapshot {
             thread,
@@ -3941,8 +4052,10 @@ impl Storage {
             replay_truncated,
             hidden_project,
             workspace,
-            agent_team_runs,
+            agent_team_workers,
             agent_team_policy,
+            agent_team_playbook_runs,
+            thread_artifacts,
         })
     }
 
@@ -4557,6 +4670,12 @@ pub(crate) fn turn_from_row(row: &SqliteRow) -> Result<Turn, CoreError> {
             &row.try_get::<String, _>("origin")?,
         )?),
         wake_of_turn_id: row.try_get("wake_of_turn_id")?,
+        wake_source: match row.try_get::<Option<String>, _>("wake_source")? {
+            Some(raw) if !raw.trim().is_empty() => {
+                Some(decode_wire_enum::<DirectedWakeSource>(&raw)?)
+            }
+            _ => None,
+        },
         usage,
         error_code: row.try_get("error_code")?,
         error_message: row.try_get("error_message")?,
@@ -4675,7 +4794,7 @@ pub(crate) fn approval_from_row(row: &SqliteRow) -> Result<Approval, CoreError> 
         thread_id: row.try_get("thread_id")?,
         turn_id: row.try_get("turn_id")?,
         subagent_id: row.try_get("subagent_id")?,
-        agent_team_run_id: row.try_get("agent_team_run_id")?,
+        agent_team_worker_id: row.try_get("agent_team_worker_id")?,
         kind: decode_wire_enum::<ApprovalKind>(&row.try_get::<String, _>("kind")?)?,
         status: decode_wire_enum::<ApprovalStatus>(&row.try_get::<String, _>("status")?)?,
         request: serde_json::from_str::<ApprovalRequest>(
