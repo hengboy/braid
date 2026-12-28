@@ -1,5 +1,6 @@
 import {
   type ComposerDefaultPreferences,
+  DEFAULT_COMPOSER_UNDO_SHORTCUT,
   type FavoriteModelPreference,
   NO_PROJECT_ID,
 } from "@braid/client-runtime";
@@ -50,6 +51,10 @@ import {
   useRef,
   useState,
 } from "react";
+import {
+  eventMatchesShortcut,
+  resolvedComposerUndoShortcut,
+} from "@/app/keyboard-shortcuts";
 import { AgentLogo } from "@/components/agentic/agent-logo";
 import { AttachmentChip } from "@/components/agentic/attachment-chip";
 import { Badge } from "@/components/ui/badge";
@@ -93,6 +98,7 @@ import {
 import {
   ComposerInput,
   type ComposerInputCaret,
+  type ComposerInputChangeKind,
   isComposingKey,
 } from "./ComposerInput";
 import {
@@ -111,6 +117,15 @@ import {
   defaultComposerTaskPacketValue,
   emptyComposerTaskPacketValue,
 } from "./ComposerTaskPacketDrawer";
+import {
+  beginComposerComposition,
+  type ComposerUndoState,
+  clearComposerUndo,
+  commitComposerComposition,
+  createComposerUndoState,
+  recordComposerChange,
+  undoComposerChange,
+} from "./composer-undo";
 import type { ResolvedComposerDefaults } from "./composerDefaults";
 import { continueListPrefix } from "./composerListContinuation";
 import {
@@ -316,6 +331,8 @@ export type ComposerProps = {
   onInputChange?: (input: ComposerInputState) => void;
   /** Earlier user prompts, oldest first, recalled with ArrowUp when empty. */
   userInputHistory?: readonly string[];
+  /** Chord that undoes the last composer input batch; defaults to Mod+Z. */
+  undoShortcut?: string;
   /** Whether turns older than the loaded window remain available. */
   hasOlderTurns?: boolean;
   /** Requests the older turn page when recall reaches the loaded boundary. */
@@ -670,6 +687,7 @@ export function Composer({
   initialInput,
   onInputChange,
   userInputHistory = [],
+  undoShortcut,
   hasOlderTurns = false,
   onLoadOlderTurns,
   focusOnMount = false,
@@ -813,6 +831,11 @@ export function Composer({
     offsetFromNewest: number;
     text: string;
   } | null>(null);
+  // Mirror of the draft text and caret plus the batch undo stack. They live in
+  // refs so recording a keystroke costs no render and no extra DOM walk.
+  const draftRef = useRef({ text: initialInput?.text ?? "", caret: 0 });
+  const undoStateRef = useRef<ComposerUndoState>(createComposerUndoState());
+  const resolvedUndoShortcut = resolvedComposerUndoShortcut(undoShortcut);
   // The provider of the previous render, so a restored draft is not cleared by
   // the mount-time run of the provider-change effect below.
   const extensionProviderRef = useRef(providerId);
@@ -1444,7 +1467,16 @@ export function Composer({
     extensionProviderRef.current = providerId;
     if (selectedExtensions.length > 0) {
       historyBrowsingRef.current = null;
-      setText((current) => removeExtensionTokens(current, selectedExtensions));
+      const nextText = removeExtensionTokens(
+        draftRef.current.text,
+        selectedExtensions,
+      );
+      clearComposerUndo(undoStateRef.current);
+      draftRef.current = {
+        text: nextText,
+        caret: Math.min(draftRef.current.caret, nextText.length),
+      };
+      setText(nextText);
       // The visible pills live in the same DOM, so the field must rebuild from
       // the stripped text even though the tokens are also dropped below.
       setSync((current) => ({
@@ -1947,7 +1979,25 @@ export function Composer({
     );
   };
 
-  const applyDraftText = (next: string, caretOffset: number | null) => {
+  const applyDraftText = (
+    next: string,
+    caretOffset: number | null,
+    undo: "batch" | "clear" = "batch",
+  ) => {
+    const nextCaret =
+      caretOffset === null ? draftRef.current.caret : caretOffset;
+    if (undo === "clear") {
+      clearComposerUndo(undoStateRef.current);
+    } else {
+      recordComposerChange(
+        undoStateRef.current,
+        draftRef.current,
+        next,
+        "programmatic",
+        Date.now(),
+      );
+    }
+    draftRef.current = { text: next, caret: nextCaret };
     setText(next);
     if (caretOffset !== null) {
       setCaret(caretOffset);
@@ -1965,9 +2015,63 @@ export function Composer({
    * Rewrites the draft from plain text and lets the rich field rebuild its DOM,
    * placing the caret when an offset is given.
    */
-  const rewrite = (next: string, caretOffset: number | null) => {
+  const rewrite = (
+    next: string,
+    caretOffset: number | null,
+    undo: "batch" | "clear" = "batch",
+  ) => {
     historyBrowsingRef.current = null;
-    applyDraftText(next, caretOffset);
+    applyDraftText(next, caretOffset, undo);
+  };
+
+  const handleDraftChange = (
+    next: string,
+    nextCaret: number,
+    kind: ComposerInputChangeKind = "typing",
+  ) => {
+    historyBrowsingRef.current = null;
+    const before = draftRef.current;
+    setText(next);
+    setCaret(nextCaret);
+    if (kind === "composition") {
+      draftRef.current = { text: next, caret: nextCaret };
+      return;
+    }
+    recordComposerChange(undoStateRef.current, before, next, kind, Date.now());
+    draftRef.current = { text: next, caret: nextCaret };
+  };
+
+  const handleCompositionStart = () => {
+    beginComposerComposition(undoStateRef.current, draftRef.current);
+  };
+
+  const handleCompositionEnd = (next: string, nextCaret: number) => {
+    draftRef.current = { text: next, caret: nextCaret };
+    setText(next);
+    setCaret(nextCaret);
+    commitComposerComposition(undoStateRef.current, next);
+  };
+
+  const performUndo = () => {
+    const snapshot = undoComposerChange(undoStateRef.current);
+    if (!snapshot) {
+      return;
+    }
+    historyBrowsingRef.current = null;
+    draftRef.current = { text: snapshot.text, caret: snapshot.caret };
+    setText(snapshot.text);
+    setCaret(snapshot.caret);
+    // A restored draft without the pill token no longer selects that pill.
+    setSelectedExtensions((current) =>
+      current.filter((entry) => snapshot.text.includes(extensionToken(entry))),
+    );
+    setSelectedMentions((current) =>
+      current.filter((mention) => snapshot.text.includes(mention.token)),
+    );
+    setSync((current) => ({
+      revision: current.revision + 1,
+      caret: { offset: snapshot.caret, nonce: current.revision + 1 },
+    }));
   };
 
   const recalledHistory = userInputHistory.filter(
@@ -1986,7 +2090,7 @@ export function Composer({
       return false;
     }
     historyBrowsingRef.current = { offsetFromNewest, text: entry };
-    applyDraftText(entry, entry.length);
+    applyDraftText(entry, entry.length, "clear");
     return true;
   };
 
@@ -2121,7 +2225,7 @@ export function Composer({
       : "start_immediately";
     const deliveryIntent: DeliveryIntent = running ? "explicit" : "auto";
     const clearDraft = () => {
-      rewrite("", 0);
+      rewrite("", 0, "clear");
       setAttachments([]);
       setAnnotations([]);
       setContexts([]);
@@ -3474,12 +3578,15 @@ export function Composer({
               placeholder={t("Ask anything, @ for skills and commands")}
               disabled={readOnly}
               focusOnMount={focusOnMount}
-              onChange={(next, nextCaret) => {
-                historyBrowsingRef.current = null;
-                setText(next);
+              onChange={(next, nextCaret, kind) =>
+                handleDraftChange(next, nextCaret, kind)
+              }
+              onCaretChange={(nextCaret) => {
+                draftRef.current = { ...draftRef.current, caret: nextCaret };
                 setCaret(nextCaret);
               }}
-              onCaretChange={setCaret}
+              onCompositionStart={handleCompositionStart}
+              onCompositionEnd={handleCompositionEnd}
               onPasteFiles={canAttach ? uploadFiles : undefined}
               onDragOver={(event) => {
                 if (!readOnly && hasThreadDrag(event.dataTransfer)) {
@@ -3506,6 +3613,27 @@ export function Composer({
               onKeyDown={(event) => {
                 if (isComposingKey(event.nativeEvent)) {
                   return;
+                }
+                if (!readOnly) {
+                  const undoes = eventMatchesShortcut(
+                    event.nativeEvent,
+                    resolvedUndoShortcut,
+                  );
+                  // Keep the browser's own edit history out of the field: an
+                  // unbound default chord is inert, not a character-level undo.
+                  const nativeHistoryChord =
+                    eventMatchesShortcut(
+                      event.nativeEvent,
+                      DEFAULT_COMPOSER_UNDO_SHORTCUT,
+                    ) || eventMatchesShortcut(event.nativeEvent, "Mod+Shift+Z");
+                  if (undoes || nativeHistoryChord) {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    if (undoes) {
+                      performUndo();
+                    }
+                    return;
+                  }
                 }
                 if (extensionOpen && extensionMenuAvailable) {
                   if (event.key === "ArrowDown" || event.key === "ArrowUp") {

@@ -6449,6 +6449,34 @@ describe("new thread shortcut preference", () => {
     );
   });
 
+  it("composer_undo_shortcut_round_trips_and_keeps_siblings_when_invalid", () => {
+    const store = createBraidStore();
+    store.setPreferences({ shortcuts: { composerUndo: "mod+z" } });
+
+    expect(store.getState().preferences.shortcuts?.composerUndo).toBe("Mod+Z");
+    const stored = JSON.parse(
+      window.localStorage.getItem(preferencesKey) ?? "{}",
+    ) as { shortcuts?: { composerUndo?: unknown } };
+    expect(stored.shortcuts?.composerUndo).toBe("Mod+Z");
+    expect(
+      createBraidStore().getState().preferences.shortcuts?.composerUndo,
+    ).toBe("Mod+Z");
+
+    store.setPreferences({ shortcuts: { newThread: "Mod+Shift+T" } });
+    expect(store.getState().preferences.shortcuts).toEqual({
+      composerUndo: "Mod+Z",
+      newThread: "Mod+Shift+T",
+    });
+
+    store.setPreferences({ shortcuts: { composerUndo: "Mod+Space" } });
+    expect(
+      store.getState().preferences.shortcuts?.composerUndo,
+    ).toBeUndefined();
+    expect(store.getState().preferences.shortcuts?.newThread).toBe(
+      "Mod+Shift+T",
+    );
+  });
+
   it("unparseable_shortcuts_are_dropped_and_leave_other_groups_intact", () => {
     expect(parseShortcut("N")).toBeNull();
     expect(parseShortcut("Mod+")).toBeNull();

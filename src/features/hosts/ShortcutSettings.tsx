@@ -1,4 +1,5 @@
 import {
+  DEFAULT_COMPOSER_UNDO_SHORTCUT,
   DEFAULT_NEW_THREAD_SHORTCUT,
   parseShortcut,
 } from "@braid/client-runtime";
@@ -9,6 +10,7 @@ import {
   formatShortcut,
   isMacPlatform,
   reservedShortcutReason,
+  resolvedComposerUndoShortcut,
   resolvedNewThreadShortcut,
   storedShortcutFromChord,
 } from "@/app/keyboard-shortcuts";
@@ -21,6 +23,10 @@ export type ShortcutSettingsProps = {
   newThreadShortcut: string;
   /** Persists a new chord; the value is canonical text from this recorder. */
   onChangeNewThreadShortcut: (shortcut: string) => void;
+  /** Persisted composer undo chord; omitted keeps the undo row unmounted. */
+  composerUndoShortcut?: string;
+  /** Applies a recorded composer undo chord. */
+  onChangeComposerUndoShortcut?: (shortcut: string) => void;
 };
 
 /**
@@ -35,14 +41,95 @@ export type ShortcutSettingsProps = {
 export function ShortcutSettings({
   newThreadShortcut,
   onChangeNewThreadShortcut,
+  composerUndoShortcut,
+  onChangeComposerUndoShortcut,
 }: ShortcutSettingsProps) {
+  const t = useT();
+  const resolvedNewThread = resolvedNewThreadShortcut(newThreadShortcut);
+  const resolvedComposerUndo =
+    resolvedComposerUndoShortcut(composerUndoShortcut);
+
+  return (
+    <section className="flex flex-col gap-2">
+      <h3 className="text-xs font-semibold tracking-wide text-foreground uppercase">
+        {t("Shortcuts")}
+      </h3>
+      <ShortcutRecorderRow
+        title={t("New thread")}
+        description={t(
+          "Opens a conversation in the selected project, or in No Project when the host lists none.",
+        )}
+        recordAriaLabel={t("Record new thread shortcut")}
+        resetAriaLabel={t("Reset new thread shortcut")}
+        value={resolvedNewThread}
+        defaultValue={DEFAULT_NEW_THREAD_SHORTCUT}
+        onChange={onChangeNewThreadShortcut}
+        conflictName={(stored) =>
+          reservedShortcutReason(stored, t, {
+            ...(composerUndoShortcut !== undefined
+              ? {
+                  taken: [
+                    {
+                      shortcut: resolvedComposerUndo,
+                      name: "Undo input",
+                    },
+                  ],
+                }
+              : {}),
+          })
+        }
+      />
+      {composerUndoShortcut !== undefined &&
+      onChangeComposerUndoShortcut !== undefined ? (
+        <ShortcutRecorderRow
+          title={t("Undo input")}
+          description={t(
+            "Reverts the last input batch in the message field instead of clearing it all.",
+          )}
+          recordAriaLabel={t("Record undo input shortcut")}
+          resetAriaLabel={t("Reset undo input shortcut")}
+          value={resolvedComposerUndo}
+          defaultValue={DEFAULT_COMPOSER_UNDO_SHORTCUT}
+          onChange={onChangeComposerUndoShortcut}
+          conflictName={(stored) =>
+            reservedShortcutReason(stored, t, {
+              allowUndo: true,
+              taken: [{ shortcut: resolvedNewThread, name: "New thread" }],
+            })
+          }
+        />
+      ) : null}
+    </section>
+  );
+}
+
+type ShortcutRecorderRowProps = {
+  title: string;
+  description: string;
+  recordAriaLabel: string;
+  resetAriaLabel: string;
+  value: string;
+  defaultValue: string;
+  onChange: (shortcut: string) => void;
+  conflictName: (stored: string) => string | null;
+};
+
+function ShortcutRecorderRow({
+  title,
+  description,
+  recordAriaLabel,
+  resetAriaLabel,
+  value,
+  defaultValue,
+  onChange,
+  conflictName,
+}: ShortcutRecorderRowProps) {
   const t = useT();
   const [recording, setRecording] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const buttonRef = useRef<HTMLButtonElement | null>(null);
   const mac = isMacPlatform();
-  const currentStored = resolvedNewThreadShortcut(newThreadShortcut);
-  const isDefault = currentStored === DEFAULT_NEW_THREAD_SHORTCUT;
+  const isDefault = value === defaultValue;
 
   const startRecording = () => {
     setNotice(null);
@@ -72,7 +159,7 @@ export function ShortcutSettings({
       return;
     }
     const stored = storedShortcutFromChord(chord);
-    const reserved = reservedShortcutReason(stored, t);
+    const reserved = conflictName(stored);
     if (reserved) {
       setNotice(
         t("{name} already uses that key combination.", { name: reserved }),
@@ -92,37 +179,28 @@ export function ShortcutSettings({
       setNotice(t("Shift works with letters and digits only."));
       return;
     }
-    onChangeNewThreadShortcut(stored);
+    onChange(stored);
     stopRecording();
   };
 
   const reset = () => {
     stopRecording();
-    onChangeNewThreadShortcut(DEFAULT_NEW_THREAD_SHORTCUT);
+    onChange(defaultValue);
   };
 
   return (
-    <section className="flex flex-col gap-2">
-      <h3 className="text-xs font-semibold tracking-wide text-foreground uppercase">
-        {t("Shortcuts")}
-      </h3>
+    <div className="flex flex-col gap-2">
       <div className="flex items-center justify-between gap-3 rounded-md border border-border p-2">
         <div className="flex min-w-0 flex-col">
-          <span className="text-sm font-medium text-foreground">
-            {t("New thread")}
-          </span>
-          <span className="text-xs text-muted-foreground">
-            {t(
-              "Opens a conversation in the selected project, or in No Project when the host lists none.",
-            )}
-          </span>
+          <span className="text-sm font-medium text-foreground">{title}</span>
+          <span className="text-xs text-muted-foreground">{description}</span>
         </div>
         <div className="flex shrink-0 items-center gap-1">
           <Button
             ref={buttonRef}
             size="sm"
             variant="secondary"
-            aria-label={t("Record new thread shortcut")}
+            aria-label={recordAriaLabel}
             aria-pressed={recording}
             data-recording={recording ? "true" : undefined}
             className={cn(
@@ -139,14 +217,12 @@ export function ShortcutSettings({
               }
             }}
           >
-            {recording
-              ? t("Press keys…")
-              : formatShortcut(newThreadShortcut, mac)}
+            {recording ? t("Press keys…") : formatShortcut(value, mac)}
           </Button>
           <Button
             size="sm"
             variant="ghost"
-            aria-label={t("Reset new thread shortcut")}
+            aria-label={resetAriaLabel}
             title={t("Reset to default")}
             disabled={isDefault}
             onClick={reset}
@@ -159,7 +235,7 @@ export function ShortcutSettings({
         {recording
           ? t("Press Command or Control plus a key. Escape cancels.")
           : t("Default {shortcut}.", {
-              shortcut: formatShortcut(DEFAULT_NEW_THREAD_SHORTCUT, mac),
+              shortcut: formatShortcut(defaultValue, mac),
             })}
       </p>
       {notice ? (
@@ -167,6 +243,6 @@ export function ShortcutSettings({
           {notice}
         </p>
       ) : null}
-    </section>
+    </div>
   );
 }

@@ -9,6 +9,7 @@
  */
 
 import {
+  DEFAULT_COMPOSER_UNDO_SHORTCUT,
   DEFAULT_NEW_THREAD_SHORTCUT,
   parseShortcut,
   type ShortcutChord,
@@ -114,6 +115,18 @@ export function resolvedNewThreadShortcut(stored: string | undefined): string {
     : DEFAULT_NEW_THREAD_SHORTCUT;
 }
 
+/**
+ * The chord the composer honours for batch undo: the stored value when it
+ * still parses, otherwise the documented default.
+ */
+export function resolvedComposerUndoShortcut(
+  stored: string | undefined,
+): string {
+  return parseShortcut(stored)
+    ? (stored as string)
+    : DEFAULT_COMPOSER_UNDO_SHORTCUT;
+}
+
 const MAC_MODIFIER_LABELS: Readonly<Record<"mod" | "alt" | "shift", string>> = {
   mod: "⌘",
   alt: "⌥",
@@ -171,14 +184,31 @@ const RESERVED_NEW_THREAD_SHORTCUTS: Readonly<Record<string, string>> = {
   "Mod+K": "Command palette",
   "Mod+V": "Paste",
   "Mod+X": "Cut",
-  "Mod+Z": "Undo",
+  "Mod+Z": "Undo input",
 };
 
-/** Why a chord may not be bound to New Thread, or `null` when it is free. */
+/** Another configurable shortcut that already owns a chord. */
+export type TakenShortcut = { shortcut: string; name: string };
+
+/**
+ * Why a chord may not be bound, or `null` when it is free. `options.taken`
+ * names sibling configurable bindings (the recorder passes the other one), and
+ * `allowUndo` lets the undo recorder keep its own default while still refusing
+ * the platform editing chords around it.
+ */
 export function reservedShortcutReason(
   stored: string,
   t: Translate = english,
+  options: { allowUndo?: boolean; taken?: readonly TakenShortcut[] } = {},
 ): string | null {
+  for (const entry of options.taken ?? []) {
+    if (entry.shortcut === stored) {
+      return t(entry.name);
+    }
+  }
+  if (options.allowUndo && stored === DEFAULT_COMPOSER_UNDO_SHORTCUT) {
+    return null;
+  }
   const reason = RESERVED_NEW_THREAD_SHORTCUTS[stored];
   return reason === undefined ? null : t(reason);
 }

@@ -162,6 +162,8 @@ export type SidebarPreferences = {
 export type ShortcutPreferences = {
   /** New Thread chord, serialized by `serializeShortcut`. */
   newThread?: string;
+  /** Composer undo chord, serialized by `serializeShortcut`. */
+  composerUndo?: string;
 };
 
 /**
@@ -1115,10 +1117,13 @@ function readShortcuts(value: unknown): ShortcutPreferences | undefined {
     return undefined;
   }
   const shortcuts: ShortcutPreferences = {};
-  if (typeof value.newThread === "string") {
-    const chord = parseShortcut(value.newThread);
-    if (chord) {
-      shortcuts.newThread = serializeShortcut(chord);
+  for (const field of ["newThread", "composerUndo"] as const) {
+    const raw = value[field];
+    if (typeof raw === "string") {
+      const chord = parseShortcut(raw);
+      if (chord) {
+        shortcuts[field] = serializeShortcut(chord);
+      }
     }
   }
   return Object.keys(shortcuts).length > 0 ? shortcuts : undefined;

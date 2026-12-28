@@ -20,6 +20,9 @@ export type ShortcutChord = {
 /** Default New Thread binding, the value used when nothing else is stored. */
 export const DEFAULT_NEW_THREAD_SHORTCUT = "Mod+N";
 
+/** Default composer-undo binding, the value used when nothing else is stored. */
+export const DEFAULT_COMPOSER_UNDO_SHORTCUT = "Mod+Z";
+
 const MODIFIER_TOKENS: Readonly<Record<string, "mod" | "alt" | "shift">> = {
   mod: "mod",
   cmd: "mod",

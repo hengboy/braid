@@ -230,6 +230,11 @@ export const zhHosts: Record<string, string> = {
   "Quiet while Braid is focused": "Braid 聚焦时静音",
   "Reasoning effort": "推理强度",
   "Record new thread shortcut": "录制新会话快捷键",
+  "Record undo input shortcut": "录制撤销输入快捷键",
+  "Reset undo input shortcut": "重置撤销输入快捷键",
+  "Reverts the last input batch in the message field instead of clearing it all.":
+    "按输入批次撤回消息输入框中的上一段内容，而不是全部清空。",
+  "Undo input": "撤销输入",
   "Redacted host configuration, recent logs and runtime counters. Nothing from project files is included.":
     "已脱敏的主机配置、最近日志与运行时计数。不包含任何项目文件内容。",
   Remote: "远程",
