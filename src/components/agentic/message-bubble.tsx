@@ -4,15 +4,27 @@ import type {
   TurnItem,
 } from "@braid/protocol-ts";
 import { MessageSquareText } from "lucide-react";
-import { memo, type ReactNode, useCallback, useEffect, useState } from "react";
+import {
+  memo,
+  type ReactNode,
+  useCallback,
+  useEffect,
+  useMemo,
+  useState,
+} from "react";
 import { parseComposerAnnotationsFromMessage } from "../../lib/composer-annotations";
 import { useT } from "../../lib/i18n";
 import { computeTps, formatTps, formatTtft } from "../../lib/token-speed";
 import { cn } from "../../lib/utils";
 import { AttachmentChip } from "./attachment-chip";
 import { BlobOutput } from "./blob-output";
-import type { CompletionReportMeta } from "./completion-report";
+import {
+  type CompletionReportMeta,
+  splitCompletionReport,
+} from "./completion-report";
 import { CopyButton } from "./copy-button";
+import { parseMarkdownDocument } from "./markdown-document";
+import { MarkdownDocumentCard } from "./markdown-document-card";
 import { MarkdownText } from "./markdown-text";
 import type { OpenFileHandler } from "./open-file";
 import { SaveMarkdownButton } from "./save-markdown-button";
@@ -289,6 +301,18 @@ export const MessageBubble = memo(function MessageBubble({
   const hasWork =
     isAssistant &&
     ((tools !== undefined && tools.length > 0) || Boolean(reasoning?.trim()));
+  // A completed assistant reply that reads as a Markdown document renders as
+  // an inline card; structured completion reports keep the delivery card and
+  // streaming replies keep the streaming Markdown path.
+  const markdownDocument = useMemo(() => {
+    if (!isAssistant || streaming || !text) {
+      return null;
+    }
+    if (enhanceCompletionReport && splitCompletionReport(text).report) {
+      return null;
+    }
+    return parseMarkdownDocument(text);
+  }, [isAssistant, streaming, text, enhanceCompletionReport]);
   // MarkdownText may call the diff handler without a path ("Open full diff"),
   // while this component's own contract keeps the path required.
   const openDiffFromMarkdown = useCallback(
@@ -400,7 +424,18 @@ export const MessageBubble = memo(function MessageBubble({
         />
       ) : null}
       {isAssistant ? (
-        text ? (
+        markdownDocument ? (
+          <MarkdownDocumentCard
+            document={markdownDocument}
+            enhanceCompletionReport={enhanceCompletionReport}
+            summarizeChangedFiles={summarizeChangedFiles}
+            completionMeta={completionMeta}
+            completionFooter={completionFooter}
+            onFocusChangedFiles={onFocusChangedFiles}
+            onOpenFile={onOpenFile}
+            onOpenDiff={onOpenDiff ? openDiffFromMarkdown : undefined}
+          />
+        ) : text ? (
           <MarkdownText
             text={text}
             enhanceCompletionReport={enhanceCompletionReport}
@@ -517,7 +552,7 @@ export const MessageBubble = memo(function MessageBubble({
       ) : null}
       {isAssistant && text ? (
         <div className="flex items-center gap-1 pt-0.5">
-          <CopyButton text={text} iconOnly />
+          {markdownDocument ? null : <CopyButton text={text} iconOnly />}
           {promptText !== undefined ? (
             <SaveMarkdownButton content={text} promptText={promptText} />
           ) : null}
