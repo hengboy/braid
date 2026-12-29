@@ -190,7 +190,7 @@ import {
   type SidebarProjectFilterHostGroup,
 } from "../features/projects/SidebarProjectFilter";
 import { providerQuotaQueryKey } from "../features/provider-quota";
-import type { WorkbenchTab } from "../features/review";
+import type { BrowserTab, WorkbenchTab } from "../features/review";
 import { useThreadDraftIds } from "../features/thread/composer-drafts";
 import {
   resolveAnalysisRunner,
@@ -953,6 +953,12 @@ const EMPTY_BROWSER_SESSIONS: BraidState["hosts"][string]["browser"]["sessions"]
   [];
 const EMPTY_BROWSER_APPROVALS: BraidState["hosts"][string]["browser"]["approvalsById"] =
   {};
+const EMPTY_BROWSER_LEASES: BraidState["hosts"][string]["browser"]["leasesBySessionId"] =
+  {};
+const EMPTY_BROWSER_SPACES: BraidState["hosts"][string]["browser"]["spaces"] =
+  [];
+const EMPTY_BROWSER_SUBAGENTS: BraidState["hosts"][string]["browser"]["subagentsById"] =
+  {};
 const EMPTY_BROWSER_NOTICES: BrowserTimelineNotice[] = [];
 
 /** Stable key for one browser session within its host. */
@@ -1438,6 +1444,20 @@ function AppContent({
     store,
     (state) =>
       state.hosts[hostId]?.browser.approvalsById ?? EMPTY_BROWSER_APPROVALS,
+  );
+  const browserLeasesBySessionId = useBraidSlice(
+    store,
+    (state) =>
+      state.hosts[hostId]?.browser.leasesBySessionId ?? EMPTY_BROWSER_LEASES,
+  );
+  const browserSpaces = useBraidSlice(
+    store,
+    (state) => state.hosts[hostId]?.browser.spaces ?? EMPTY_BROWSER_SPACES,
+  );
+  const browserSubagentsById = useBraidSlice(
+    store,
+    (state) =>
+      state.hosts[hostId]?.browser.subagentsById ?? EMPTY_BROWSER_SUBAGENTS,
   );
   const hostThreads = useBraidSlice(
     store,
@@ -2668,6 +2688,8 @@ function AppContent({
     drawerExpanded,
     drawerProjectId,
     drawerTargetVisible,
+    scopeKey: workbenchScopeKey,
+    tabsByScope,
     diffActive,
     drawerFiles,
     activateTab,
@@ -2742,6 +2764,84 @@ function AppContent({
       (drawerProjectId === NO_PROJECT_ID ? noProjectProject?.name : undefined),
     [drawerProjectId, headerProject?.projectName, noProjectProject?.name],
   );
+
+  // Agent-owned browser tabs keep their live surface mounted across
+  // conversation, tool-page and panel-visibility switches so the Electron
+  // webview stays attached and agent control continues; tabs from other
+  // scopes render as parked hidden surfaces and return without remounting.
+  const workbenchHostKey = client.hostId ?? "local";
+  const { parkedBrowserTabs, hasPersistentBrowserTabs } = useMemo(() => {
+    const sessionsById = new Map(
+      browserSessions.map((session) => [session.session_id, session]),
+    );
+    const spacesById = new Map(
+      browserSpaces.map((space) => [space.space_id, space]),
+    );
+    const threadProjectById = new Map(
+      knownThreadRows.map((row) => [row.thread_id, row.project_id]),
+    );
+    const parked: BrowserTab[] = [];
+    let persistentCount = 0;
+    for (const [scopeKey, scoped] of Object.entries(tabsByScope)) {
+      for (const tab of scoped.tabs) {
+        if (tab.kind !== "browser" || !tab.sessionId) {
+          continue;
+        }
+        const session = sessionsById.get(tab.sessionId);
+        if (
+          !session ||
+          session.status === "closed" ||
+          session.status === "crashed"
+        ) {
+          continue;
+        }
+        const lease = browserLeasesBySessionId[tab.sessionId] ?? null;
+        const activeAgentLease =
+          lease?.status === "active" && lease.owner_kind === "agent";
+        const runningSubagent = Object.values(browserSubagentsById).some(
+          (run) =>
+            run.session_id === tab.sessionId &&
+            run.status !== "completed" &&
+            run.status !== "failed" &&
+            run.status !== "cancelled" &&
+            run.status !== "unknown",
+        );
+        if (!activeAgentLease && !runningSubagent) {
+          continue;
+        }
+        persistentCount += 1;
+        if (scopeKey === workbenchScopeKey) {
+          continue;
+        }
+        const scopeThreadId = scopeKey.startsWith(`thread:${workbenchHostKey}:`)
+          ? scopeKey.slice(`thread:${workbenchHostKey}:`.length)
+          : null;
+        const threadId =
+          tab.threadId !== undefined
+            ? tab.threadId
+            : (session.thread_id ?? scopeThreadId);
+        const projectId =
+          tab.projectId ??
+          (threadId ? threadProjectById.get(threadId) : undefined) ??
+          spacesById.get(session.space_id)?.project_id ??
+          null;
+        parked.push({ ...tab, threadId, projectId });
+      }
+    }
+    return {
+      parkedBrowserTabs: parked,
+      hasPersistentBrowserTabs: persistentCount > 0,
+    };
+  }, [
+    browserLeasesBySessionId,
+    browserSessions,
+    browserSpaces,
+    browserSubagentsById,
+    knownThreadRows,
+    tabsByScope,
+    workbenchHostKey,
+    workbenchScopeKey,
+  ]);
 
   const browserClient = useMemo(() => {
     if (!client.baseUrl) {
@@ -5831,17 +5931,20 @@ function AppContent({
     [backgroundTasks],
   );
 
-  const drawerBody = drawerTargetVisible ? (
+  const drawerMounted = drawerTargetVisible || hasPersistentBrowserTabs;
+  const drawerBody = drawerMounted ? (
     <Suspense
       fallback={
-        <div
-          className="min-h-0 flex-1 border-l border-border bg-surface/60"
-          aria-hidden="true"
-        />
+        drawerTargetVisible ? (
+          <div
+            className="min-h-0 flex-1 border-l border-border bg-surface/60"
+            aria-hidden="true"
+          />
+        ) : null
       }
     >
       <WorkbenchPanel
-        open
+        open={drawerTargetVisible}
         tabs={workbenchTabs}
         activeTabId={activeTabId}
         client={client}
@@ -5861,6 +5964,7 @@ function AppContent({
         onBrowserSessionResolved={resolveBrowserSession}
         onOpenBrowserSession={openBrowserSession}
         browserAttentionSessionIds={browserAttentionSessionIds}
+        parkedBrowserTabs={parkedBrowserTabs}
         onActivateTab={activateTab}
         onCloseTab={handleCloseTab}
         onCloseOtherTabs={handleCloseOtherTabs}
@@ -6152,12 +6256,21 @@ function AppContent({
           </div>
           {drawerBody ? (
             <>
+              {drawerTargetVisible ? (
+                <div
+                  className="absolute inset-0 z-20 bg-scrim backdrop-blur-sm"
+                  onClick={closeNarrowDrawer}
+                  aria-hidden="true"
+                />
+              ) : null}
               <div
-                className="absolute inset-0 z-20 bg-scrim backdrop-blur-sm"
-                onClick={closeNarrowDrawer}
-                aria-hidden="true"
-              />
-              <div className="absolute inset-y-0 right-0 z-30 flex w-[85vw] max-w-[420px] flex-col border-l border-border bg-surface shadow-2xl">
+                aria-hidden={!drawerTargetVisible || undefined}
+                className={
+                  drawerTargetVisible
+                    ? "absolute inset-y-0 right-0 z-30 flex w-[85vw] max-w-[420px] flex-col border-l border-border bg-surface shadow-2xl"
+                    : "pointer-events-none invisible absolute inset-0 overflow-hidden"
+                }
+              >
                 {drawerBody}
               </div>
             </>
@@ -6238,10 +6351,15 @@ function AppContent({
           </Panel>
           {drawerBody ? (
             <>
-              <Separator className="w-px bg-border" />
+              <Separator
+                aria-hidden={!drawerTargetVisible || undefined}
+                className={drawerTargetVisible ? "w-px bg-border" : "hidden"}
+              />
               <Panel
                 id="review"
                 panelRef={drawerPanelRef}
+                collapsible
+                collapsedSize={0}
                 minSize={
                   drawerSizeForRegion(DRAWER_MIN_REGION_PERCENT) ?? "30%"
                 }
@@ -6249,7 +6367,9 @@ function AppContent({
                   drawerSizeForRegion(DRAWER_MAX_REGION_PERCENT) ?? "70%"
                 }
                 defaultSize={
-                  drawerSizeForRegion(DRAWER_WIDE_REGION_PERCENT) ?? "60%"
+                  drawerTargetVisible
+                    ? (drawerSizeForRegion(DRAWER_WIDE_REGION_PERCENT) ?? "60%")
+                    : 0
                 }
               >
                 {drawerBody}

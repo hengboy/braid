@@ -684,6 +684,77 @@ describe("inline browser notices and non-stealing opens", () => {
     );
   });
 
+  it("keeps an agent-controlled browser tab mounted hidden across conversation switches", async () => {
+    const user = userEvent.setup();
+    const { client, emit } = setupTwoThreads();
+    renderApp(client);
+    await openThread("Alpha");
+
+    emit({
+      type: "browser_session_opened_by_agent",
+      session: browserSession({
+        session_id: "session-agent-live",
+        thread_id: "thread-1",
+        title: "Agent live page",
+      }),
+      project_id: "proj-1",
+    });
+    emit({
+      type: "browser_lease_changed",
+      session_id: "session-agent-live",
+      lease: {
+        session_id: "session-agent-live",
+        lease_id: "lease-agent-live",
+        owner_kind: "agent",
+        owner_id: "agent-1",
+        fencing_token: 3,
+        status: "active",
+        acquired_at: 1,
+        expires_at: 100,
+        updated_at: 1,
+      },
+    });
+    const panel = await screen.findByRole("region", {
+      name: "Workbench panel",
+    });
+    expect(panel).toBeInTheDocument();
+    const stub = await screen.findByTestId("browser-panel-stub");
+    await waitFor(() =>
+      expect(stub).toHaveAttribute("data-session-id", "session-agent-live"),
+    );
+
+    await openThread("Beta");
+    expect(
+      screen.queryByRole("region", { name: "Workbench panel" }),
+    ).toBeNull();
+    const parkedStub = screen.getByTestId("browser-panel-stub");
+    expect(parkedStub).toBe(stub);
+    expect(parkedStub.closest('[aria-hidden="true"]')).not.toBeNull();
+
+    await openThread("Alpha");
+    expect(
+      screen.getByRole("region", { name: "Workbench panel" }),
+    ).toBeInTheDocument();
+    expect(screen.getByTestId("browser-panel-stub")).toBe(stub);
+
+    // Switching the active workbench tab to Files and leaving the
+    // conversation again still preserves the same hidden browser surface.
+    await user.click(
+      within(panel).getByRole("button", { name: "New workbench tab" }),
+    );
+    await user.click(screen.getByRole("menuitem", { name: "Files" }));
+    await waitFor(() =>
+      expect(within(panel).getByRole("tab", { name: "Files" })).toHaveAttribute(
+        "aria-selected",
+        "true",
+      ),
+    );
+    await openThread("Beta");
+    expect(screen.getByTestId("browser-panel-stub")).toBe(stub);
+    await openThread("Alpha");
+    expect(screen.getByTestId("browser-panel-stub")).toBe(stub);
+  });
+
   it("orders approval before handoff inline notices and clears each independently", async () => {
     const { client, emit } = setupTwoThreads();
     renderApp(client);

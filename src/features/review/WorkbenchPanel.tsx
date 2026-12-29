@@ -30,6 +30,7 @@ import {
   X,
 } from "lucide-react";
 import {
+  Fragment,
   type ReactNode,
   useCallback,
   useEffect,
@@ -61,7 +62,7 @@ import { FilesPanel, type FilesSource } from "./FilesPanel";
 import { FileViewerPane } from "./FileViewerPane";
 import { FileKindIcon, fileKind } from "./fileIcons";
 import { BlobViewerPane, ToolCallPane } from "./ToolCallPane";
-import type { SubagentTab, WorkbenchTab } from "./tabs";
+import type { BrowserTab, SubagentTab, WorkbenchTab } from "./tabs";
 import { WorkbenchTabMenu } from "./WorkbenchTabMenu";
 
 export type AgentTeamWorkerTabMeta = {
@@ -219,6 +220,8 @@ export type WorkbenchPanelProps = {
   onOpenBrowserSession?: (sessionId: string) => void;
   /** Browser sessions whose tab pill should show a compact attention dot. */
   browserAttentionSessionIds?: ReadonlySet<string>;
+  /** Agent-owned browser tabs from other scopes kept mounted while hidden. */
+  parkedBrowserTabs?: readonly BrowserTab[];
 };
 
 /** Whether a stored diff view preference applies. */
@@ -422,6 +425,7 @@ export function WorkbenchPanel({
   onBrowserSessionResolved,
   onOpenBrowserSession,
   browserAttentionSessionIds,
+  parkedBrowserTabs = [],
 }: WorkbenchPanelProps) {
   const t = useT();
   const [view, setView] = useState<DiffViewSettings>(() =>
@@ -455,9 +459,10 @@ export function WorkbenchPanel({
     [threadScope],
   );
 
-  const activeTab =
-    tabs.find((tab) => tab.id === activeTabId) ??
-    (tabs.length > 0 ? tabs[tabs.length - 1] : null);
+  const activeTab = open
+    ? (tabs.find((tab) => tab.id === activeTabId) ??
+      (tabs.length > 0 ? tabs[tabs.length - 1] : null))
+    : null;
 
   // Keep the newly activated tab scrolled into view inside the horizontal strip.
   useEffect(() => {
@@ -518,8 +523,147 @@ export function WorkbenchPanel({
     };
   }, [files, onOpenDiff, onOpenFiles, open, tabs.length, threadId, workspace]);
 
-  if (!open || !activeTab) {
+  const currentBrowserTabs = tabs.filter(
+    (tab): tab is BrowserTab => tab.kind === "browser",
+  );
+  const currentBrowserTabIds = new Set(currentBrowserTabs.map((tab) => tab.id));
+  const browserTabs = [
+    ...currentBrowserTabs,
+    ...parkedBrowserTabs.filter((tab) => !currentBrowserTabIds.has(tab.id)),
+  ].sort((left, right) => left.id.localeCompare(right.id));
+  const browserSlots = (
+    <Fragment key="browser-slots">
+      {browserTabs.map((browserTab) => {
+        const isActive = activeTab?.id === browserTab.id;
+        const isCurrentTab = currentBrowserTabIds.has(browserTab.id);
+        const hostId = client.hostId;
+        const store = client.store;
+        const attachmentHttp = client.http as {
+          uploadAttachment?: (
+            threadId: string,
+            file: File,
+          ) => Promise<AttachmentInfo>;
+        };
+        const uploadAttachment = attachmentHttp.uploadAttachment
+          ? async (targetThreadId: string, file: File) => {
+              const uploaded = await attachmentHttp.uploadAttachment?.(
+                targetThreadId,
+                file,
+              );
+              if (!uploaded) {
+                throw new Error(t("attachment upload is unavailable"));
+              }
+              if (store && hostId) {
+                store.addAttachment(hostId, targetThreadId, uploaded);
+              }
+              return uploaded;
+            }
+          : undefined;
+        return (
+          <div
+            key={browserTab.id}
+            data-browser-tab-slot={browserTab.id}
+            data-browser-tab-active={isActive ? "true" : "false"}
+            aria-hidden={!isActive || undefined}
+            className={
+              isActive
+                ? "relative flex min-h-0 flex-1 flex-col"
+                : "pointer-events-none invisible absolute inset-0 flex min-h-0 flex-col"
+            }
+            style={
+              isActive
+                ? undefined
+                : {
+                    visibility: "hidden",
+                    pointerEvents: "none",
+                    position: "absolute",
+                    inset: 0,
+                  }
+            }
+          >
+            {hostId && store ? (
+              <BrowserPanel
+                client={{
+                  hostId,
+                  store,
+                  baseUrl: client.baseUrl,
+                  wsUrl: client.wsUrl,
+                }}
+                browserClient={browserClient}
+                nativeBrowserSurface={nativeBrowserSurface}
+                projectId={
+                  browserTab.projectId ??
+                  (isCurrentTab ? (projectId ?? null) : null)
+                }
+                projectName={browserProjectName}
+                threadId={
+                  browserTab.threadId !== undefined
+                    ? browserTab.threadId
+                    : isCurrentTab
+                      ? (threadId ?? null)
+                      : null
+                }
+                sessionId={browserTab.sessionId ?? null}
+                onSessionResolved={
+                  onBrowserSessionResolved
+                    ? (session: BrowserSession) =>
+                        onBrowserSessionResolved(browserTab.id, session)
+                    : undefined
+                }
+                onSwitchSession={onOpenBrowserSession}
+                openUrlRequest={
+                  isCurrentTab
+                    ? (openUrlRequests?.[browserTab.id] ?? null)
+                    : null
+                }
+                onOpenUrlHandled={
+                  isCurrentTab && onOpenUrlHandled
+                    ? (requestId) => onOpenUrlHandled(requestId, browserTab.id)
+                    : undefined
+                }
+                onTitleChange={
+                  onBrowserTitleChange
+                    ? (title) => onBrowserTitleChange(browserTab.id, title)
+                    : undefined
+                }
+                onFaviconChange={
+                  onBrowserFaviconChange
+                    ? (faviconUrl) =>
+                        onBrowserFaviconChange(browserTab.id, faviconUrl)
+                    : undefined
+                }
+                visible={isActive}
+                onUploadAttachment={uploadAttachment}
+              />
+            ) : (
+              <p className="px-3 pt-2 text-xs text-muted-foreground">
+                Browser panel needs a connected host.
+              </p>
+            )}
+          </div>
+        );
+      })}
+    </Fragment>
+  );
+  if (!activeTab && browserTabs.length === 0) {
     return null;
+  }
+  if (!activeTab) {
+    return (
+      <section
+        aria-label={t("Workbench panel")}
+        aria-hidden="true"
+        data-width={widthExpanded ? "expanded" : "compact"}
+        className="pointer-events-none invisible fixed top-0 left-[-20000px] flex h-[768px] w-[1024px] flex-col border-l border-border bg-surface/60"
+      >
+        {null}
+        {null}
+        <div className="relative flex min-h-0 flex-1 flex-col">
+          {browserSlots}
+        </div>
+        {null}
+      </section>
+    );
   }
 
   const menuTabIndex = tabMenu
@@ -944,109 +1088,7 @@ export function WorkbenchPanel({
           )
         ) : null}
 
-        {tabs
-          .filter((tab) => tab.kind === "browser")
-          .map((browserTab) => {
-            const isActive = activeTab.id === browserTab.id;
-            const hostId = client.hostId;
-            const store = client.store;
-            const attachmentHttp = client.http as {
-              uploadAttachment?: (
-                threadId: string,
-                file: File,
-              ) => Promise<AttachmentInfo>;
-            };
-            const uploadAttachment = attachmentHttp.uploadAttachment
-              ? async (targetThreadId: string, file: File) => {
-                  const uploaded = await attachmentHttp.uploadAttachment?.(
-                    targetThreadId,
-                    file,
-                  );
-                  if (!uploaded) {
-                    throw new Error(t("attachment upload is unavailable"));
-                  }
-                  if (store && hostId) {
-                    store.addAttachment(hostId, targetThreadId, uploaded);
-                  }
-                  return uploaded;
-                }
-              : undefined;
-            return (
-              <div
-                key={browserTab.id}
-                data-browser-tab-slot={browserTab.id}
-                data-browser-tab-active={isActive ? "true" : "false"}
-                aria-hidden={!isActive || undefined}
-                className={
-                  isActive
-                    ? "relative flex min-h-0 flex-1 flex-col"
-                    : "pointer-events-none invisible absolute inset-0 flex min-h-0 flex-col"
-                }
-                style={
-                  isActive
-                    ? undefined
-                    : {
-                        visibility: "hidden",
-                        pointerEvents: "none",
-                        position: "absolute",
-                        inset: 0,
-                      }
-                }
-              >
-                {hostId && store ? (
-                  <BrowserPanel
-                    client={{
-                      hostId,
-                      store,
-                      baseUrl: client.baseUrl,
-                      wsUrl: client.wsUrl,
-                    }}
-                    browserClient={browserClient}
-                    nativeBrowserSurface={nativeBrowserSurface}
-                    projectId={browserTab.projectId ?? projectId ?? null}
-                    projectName={browserProjectName}
-                    threadId={
-                      browserTab.threadId !== undefined
-                        ? browserTab.threadId
-                        : (threadId ?? null)
-                    }
-                    sessionId={browserTab.sessionId ?? null}
-                    onSessionResolved={
-                      onBrowserSessionResolved
-                        ? (session: BrowserSession) =>
-                            onBrowserSessionResolved(browserTab.id, session)
-                        : undefined
-                    }
-                    onSwitchSession={onOpenBrowserSession}
-                    openUrlRequest={openUrlRequests?.[browserTab.id] ?? null}
-                    onOpenUrlHandled={
-                      onOpenUrlHandled
-                        ? (requestId) =>
-                            onOpenUrlHandled(requestId, browserTab.id)
-                        : undefined
-                    }
-                    onTitleChange={
-                      onBrowserTitleChange
-                        ? (title) => onBrowserTitleChange(browserTab.id, title)
-                        : undefined
-                    }
-                    onFaviconChange={
-                      onBrowserFaviconChange
-                        ? (faviconUrl) =>
-                            onBrowserFaviconChange(browserTab.id, faviconUrl)
-                        : undefined
-                    }
-                    visible={isActive}
-                    onUploadAttachment={uploadAttachment}
-                  />
-                ) : (
-                  <p className="px-3 pt-2 text-xs text-muted-foreground">
-                    Browser panel needs a connected host.
-                  </p>
-                )}
-              </div>
-            );
-          })}
+        {browserSlots}
       </div>
 
       <ContextMenu
