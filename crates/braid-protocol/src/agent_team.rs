@@ -191,6 +191,14 @@ pub struct AgentTeamTaskPacket {
     pub anchor_refs: Vec<String>,
     #[serde(default)]
     pub verify_commands: Vec<String>,
+    /// Optional capability names the worker requires (`network`, `shell`, `write`, `browser`).
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub required_capabilities: Option<Vec<String>>,
+    /// Optional per-command accepted exit codes overriding the default `[0]`.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub verify_exit_codes: Option<std::collections::BTreeMap<String, Vec<i32>>>,
     #[serde(default)]
     #[ts(optional = nullable)]
     pub expected_verdict: Option<String>,
@@ -367,6 +375,10 @@ pub struct AgentTeamWorkerSummary {
     #[serde(default)]
     #[ts(optional = nullable)]
     pub verdict: Option<AgentTeamVerdict>,
+    /// Verdict parsed from the worker report before host completion gating.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub reported_verdict: Option<AgentTeamVerdict>,
     #[serde(default)]
     #[ts(optional = nullable)]
     pub result_summary: Option<String>,

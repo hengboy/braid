@@ -18,8 +18,8 @@ use axum::{Json, Router};
 use braid_adapters::opencode::OpenCodeAdapter;
 use braid_core::config::OpenCodeMcpPolicy;
 use braid_core::ports::{
-    NormalizedAgentEvent, ProviderAdapter, ResolvedAttachment, TurnContext, UserInputAnswers,
-    WaitOutcome,
+    LightweightKind, LightweightRequest, NormalizedAgentEvent, ProviderAdapter, ResolvedAttachment,
+    TurnContext, UserInputAnswers, WaitOutcome,
 };
 use braid_protocol::domain::{
     ApprovalDecision, ApprovalKind, ApprovalOutcome, BackgroundTaskSource, BackgroundTaskStatus,
@@ -53,6 +53,7 @@ fn ctx(dir: &Path, session: Option<&str>) -> TurnContext {
         agent_team_depth: 0,
         agent_team_can_delegate: false,
         agent_team_max_child_depth: 0,
+        lightweight: false,
     }
 }
 
@@ -9114,4 +9115,152 @@ async fn failed_follow_up_launcher_does_not_close_the_previous_round() {
         vec![SubagentStatus::Completed],
         "a rejected follow-up must not rewrite the previous successful round: {events:?}"
     );
+}
+
+/// Writes a fake `opencode serve` that records each spawn and a termination marker, then
+/// announces `url` and stays alive until signalled.
+#[cfg(unix)]
+fn write_lightweight_isolation_managed_script(
+    dir: &Path,
+    name: &str,
+    password: &str,
+    url: &str,
+    marker: &Path,
+    spawn_log: &Path,
+) -> PathBuf {
+    let executable = dir.join(name);
+    let script = format!(
+        r#"#!/bin/sh
+trap 'printf x > "{marker}"; exit 0' TERM INT
+printf 'spawn\n' >> "{spawn_log}"
+printf 'server listening on {url}\n'
+printf 'server password {password}\n'
+while :; do sleep 1; done
+"#,
+        marker = marker.display(),
+        spawn_log = spawn_log.display(),
+        url = url,
+        password = password,
+    );
+    std::fs::write(&executable, script).expect("write isolation executable");
+    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755))
+        .expect("make isolation executable runnable");
+    executable
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn lightweight_generation_never_shares_the_managed_server() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = start_mock(
+        "managed-pass",
+        vec![
+            json!({"type":"session.text.delta","data":{"sessionID":"session-1","assistantMessageID":"msg-1","ordinal":0,"delta":"lw answer"}}).to_string(),
+            json!({"type":"session.execution.succeeded","data":{"sessionID":"session-1"}}).to_string(),
+        ],
+        "recovered final",
+    )
+    .await;
+    server
+        .set_catalog(json!({
+            "data": [catalog_model("gateway", "deepseek-v4.1-flash", "DeepSeek V4.1 Flash (latest)", true, &["high"])]
+        }))
+        .await;
+    let marker = dir.path().join("terminated.marker");
+    let spawn_log = dir.path().join("spawns.log");
+    let executable = write_lightweight_isolation_managed_script(
+        dir.path(),
+        "fake-opencode-lightweight.sh",
+        "managed-pass",
+        &server.url,
+        &marker,
+        &spawn_log,
+    );
+    let adapter = OpenCodeAdapter::new()
+        .with_executable(executable)
+        .with_idle_reap_secs(Duration::from_millis(50));
+    let spawn_count = || {
+        std::fs::read_to_string(&spawn_log)
+            .map(|log| log.lines().filter(|line| *line == "spawn").count())
+            .unwrap_or(0)
+    };
+
+    let text = adapter
+        .generate_lightweight(LightweightRequest {
+            kind: LightweightKind::BranchName,
+            prompt: "name the branch".to_owned(),
+            model: Some("opencode-fake".to_owned()),
+            timeout: Duration::from_secs(5),
+        })
+        .await
+        .expect("lightweight generation");
+    assert_eq!(text, "lw answer");
+    wait_for_marker(&marker).await;
+    assert_eq!(
+        spawn_count(),
+        1,
+        "lightweight generation starts one dedicated server"
+    );
+    let discovered = adapter.list_models().await.expect("discovery");
+    assert_eq!(
+        discovered
+            .iter()
+            .map(|model| model.model_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["opencode/default"],
+        "lightweight must not populate the shared managed server entry: {discovered:?}"
+    );
+
+    let (tx, mut rx) = mpsc::channel(64);
+    adapter
+        .start_turn(ctx(dir.path(), None), tx)
+        .await
+        .expect("start real managed turn");
+    let events = collect_to_completion(&mut rx).await;
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, NormalizedAgentEvent::TurnCompleted { .. })),
+        "real turn did not complete: {events:?}"
+    );
+    assert_eq!(
+        spawn_count(),
+        2,
+        "a real turn must start its own shared server instead of reusing the lightweight one"
+    );
+    let catalog = adapter.list_models().await.expect("shared discovery");
+    assert_eq!(
+        catalog
+            .iter()
+            .map(|model| model.model_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["gateway/deepseek-v4.1-flash"],
+        "the real turn's shared server serves its catalog: {catalog:?}"
+    );
+
+    let reused = adapter
+        .generate_lightweight(LightweightRequest {
+            kind: LightweightKind::BranchName,
+            prompt: "name the branch again".to_owned(),
+            model: Some("opencode-fake".to_owned()),
+            timeout: Duration::from_secs(5),
+        })
+        .await
+        .expect("lightweight reuse of shared server");
+    assert_eq!(reused, "lw answer");
+    assert_eq!(
+        spawn_count(),
+        2,
+        "lightweight generation reuses an already running shared server"
+    );
+    let still_running = adapter.list_models().await.expect("shared discovery again");
+    assert_eq!(
+        still_running
+            .iter()
+            .map(|model| model.model_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["gateway/deepseek-v4.1-flash"],
+        "the shared server must stay registered after lightweight generation: {still_running:?}"
+    );
+    drop(adapter);
 }

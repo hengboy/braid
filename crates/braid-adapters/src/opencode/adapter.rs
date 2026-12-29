@@ -834,6 +834,9 @@ struct TurnRuntime {
     wait: Mutex<Option<ActiveWait>>,
     /// Model selected for this turn, matching the qualified `<providerID>/<modelID>` catalog id.
     model: String,
+    /// Dedicated managed server owned by a lightweight turn, terminated when the runtime closes
+    /// or drops; `None` for real turns that share the adapter server.
+    owned_server: Mutex<Option<Arc<ManagedServer>>>,
     /// Adapter-level model context windows, keyed by `<providerID>/<modelID>`.
     context_windows: Arc<Mutex<HashMap<String, u64>>>,
 }
@@ -1562,13 +1565,23 @@ impl OpenCodeAdapter {
         &self,
         ctx: Option<&TurnContext>,
     ) -> (bool, Option<BrowserMcpAccess>) {
+        // Lightweight generation never receives browser or agent-team MCP credentials.
+        if ctx.is_some_and(|ctx| ctx.lightweight) {
+            return (false, None);
+        }
         let binding = self.browser_binding(ctx);
         let restricted = binding.restricted_browser_only;
         (restricted, browser_mcp::resolve_access(&binding).await)
     }
 
     /// Resolves the server this turn talks to, keeping restricted subagent turns isolated.
-    async fn endpoint(&self, ctx: &TurnContext) -> Result<Arc<ServerEndpoint>, AdapterError> {
+    ///
+    /// A lightweight turn also returns the dedicated managed server it owns, when it had to start
+    /// one, so the caller can retain and terminate it with the turn runtime.
+    async fn endpoint(
+        &self,
+        ctx: &TurnContext,
+    ) -> Result<(Arc<ServerEndpoint>, Option<Arc<ManagedServer>>), AdapterError> {
         let (restricted, access) = self.browser_access_for_turn(Some(ctx)).await;
         if restricted {
             if self.attached_url.is_some() {
@@ -1584,16 +1597,45 @@ impl OpenCodeAdapter {
             };
             return self
                 .restricted_managed_endpoint(&ctx.cwd, &ctx.env, &access)
-                .await;
+                .await
+                .map(|endpoint| (endpoint, None));
         }
         if let Some(url) = &self.attached_url {
-            return Ok(Arc::new(ServerEndpoint {
-                base_url: url.clone(),
-                password: self.password.clone(),
-            }));
+            return Ok((
+                Arc::new(ServerEndpoint {
+                    base_url: url.clone(),
+                    password: self.password.clone(),
+                }),
+                None,
+            ));
+        }
+        if ctx.lightweight {
+            return self.lightweight_managed_endpoint(&ctx.cwd, &ctx.env).await;
         }
         self.managed_endpoint(&ctx.cwd, &ctx.env, access.as_ref())
             .await
+            .map(|endpoint| (endpoint, None))
+    }
+
+    /// Resolves the managed server for a lightweight turn without claiming the shared server slot.
+    ///
+    /// An already running shared child is reused with browser access disabled; otherwise a
+    /// dedicated server starts without browser access and is returned for the turn runtime to own,
+    /// so a later real thread never reuses a server started from lightweight generation.
+    async fn lightweight_managed_endpoint(
+        &self,
+        cwd: &std::path::Path,
+        env: &[(String, String)],
+    ) -> Result<(Arc<ServerEndpoint>, Option<Arc<ManagedServer>>), AdapterError> {
+        {
+            let managed = self.managed.lock().await;
+            if let Some(server) = managed.get(MANAGED_SERVER_KEY) {
+                *self.last_used.lock_or_recover() = Instant::now();
+                return Ok((server.endpoint.clone(), None));
+            }
+        }
+        let server = self.spawn_managed(cwd, env, None).await?;
+        Ok((server.endpoint.clone(), Some(server)))
     }
 
     /// Resolves the isolated managed server for a restricted browser-only subagent turn.
@@ -2353,6 +2395,7 @@ impl OpenCodeAdapter {
         endpoint: Arc<ServerEndpoint>,
         session_id: String,
         model: String,
+        owned_server: Option<Arc<ManagedServer>>,
     ) -> TurnRuntime {
         let usage_baseline = self
             .session_usages
@@ -2392,6 +2435,7 @@ impl OpenCodeAdapter {
             wake_serial: Arc::clone(&self.wake_serial),
             wait: Mutex::new(None),
             model,
+            owned_server: Mutex::new(owned_server),
             context_windows: Arc::clone(&self.context_windows),
         }
     }
@@ -2557,7 +2601,7 @@ impl ProviderAdapter for OpenCodeAdapter {
         ctx: TurnContext,
         tx: mpsc::Sender<NormalizedAgentEvent>,
     ) -> Result<TurnHandle, AdapterError> {
-        let endpoint = self.endpoint(&ctx).await?;
+        let (endpoint, owned_server) = self.endpoint(&ctx).await?;
         // The event subscription and the session setup are independent; starting both at once
         // overlaps the server handshake with the permission/model updates instead of running them
         // serially before the prompt.
@@ -2632,6 +2676,7 @@ impl ProviderAdapter for OpenCodeAdapter {
             Arc::clone(&endpoint),
             session_id.clone(),
             ctx.model.clone(),
+            owned_server,
         ));
         self.turns.insert(ctx.turn_id.clone(), runtime.clone());
         let had_pending_interrupt = ctx
@@ -2715,6 +2760,7 @@ impl ProviderAdapter for OpenCodeAdapter {
             Arc::clone(&old_runtime.endpoint),
             session_id.clone(),
             ctx.model.clone(),
+            None,
         ));
         if let Some(abort) = old_runtime.abort.lock_or_recover().clone() {
             *runtime.abort.lock_or_recover() = Some(abort);
@@ -2814,6 +2860,10 @@ impl ProviderAdapter for OpenCodeAdapter {
         }
         self.cancel_live_jobs(live_jobs).await;
         self.clear_turn_jobs(&handle.turn_id);
+        let owned_server = runtime.owned_server.lock_or_recover().take();
+        if let Some(server) = owned_server {
+            server.process.terminate().await;
+        }
         let Some(session) = handle
             .provider_session_id
             .clone()
@@ -3104,10 +3154,15 @@ impl ProviderAdapter for OpenCodeAdapter {
             if let Some(abort) = runtime.abort.lock_or_recover().take() {
                 abort.abort();
             }
+            let owned_server = runtime.owned_server.lock_or_recover().take();
+            if let Some(server) = owned_server {
+                server.process.terminate().await;
+            }
         }
         // The managed child is shared with sibling sessions and every later turn, so closing one
         // session only releases its tracking state; `reap_idle_processes` stops the server once it
-        // is unused and `Drop` terminates it immediately.
+        // is unused and `Drop` terminates it immediately. A lightweight turn's dedicated server is
+        // owned by its runtime and is terminated here instead.
         Ok(())
     }
 
@@ -4537,6 +4592,9 @@ fn normalize_url(url: &str) -> String {
 mod tests {
     use super::*;
     use crate::provider_message::MAX_PROVIDER_MESSAGE_BYTES;
+    use braid_protocol::domain::{InteractionMode, UserMessage};
+    use std::future::Future;
+    use std::pin::Pin;
 
     #[test]
     fn silence_is_ignored_while_a_child_session_is_live() {
@@ -4553,6 +4611,88 @@ mod tests {
             Some(ActivityStage::Streaming),
             "the same silence expires while the parent is on its own"
         );
+    }
+
+    struct RecordingBrowserProvider {
+        calls: Arc<Mutex<Vec<Option<String>>>>,
+    }
+
+    impl browser_mcp::BrowserMcpProvider for RecordingBrowserProvider {
+        fn issue_access<'a>(
+            &'a self,
+            binding: &'a BrowserMcpBinding,
+        ) -> Pin<Box<dyn Future<Output = Option<BrowserMcpAccess>> + Send + 'a>> {
+            Box::pin(async move {
+                self.calls.lock().unwrap().push(binding.thread_id.clone());
+                Some(BrowserMcpAccess {
+                    base_url: "http://127.0.0.1:7420".to_owned(),
+                    token: "recording-token".to_owned(),
+                    actor: binding.actor.clone(),
+                    project_id: None,
+                    thread_id: binding.thread_id.clone(),
+                    subagent_id: None,
+                    restricted_browser_only: false,
+                    session_ids: Vec::new(),
+                })
+            })
+        }
+    }
+
+    fn browser_test_context(lightweight: bool) -> TurnContext {
+        TurnContext {
+            thread_id: if lightweight {
+                "braid-lightweight-1".to_owned()
+            } else {
+                "thread-real".to_owned()
+            },
+            turn_id: "turn".to_owned(),
+            provider_session_id: None,
+            user_message: UserMessage {
+                text: "name it".to_owned(),
+                attachments: Vec::new(),
+            },
+            model: PLACEHOLDER_MODEL_ID.to_owned(),
+            reasoning_effort: None,
+            permission_mode: PermissionMode::Supervised,
+            interaction_mode: InteractionMode::Normal,
+            cwd: std::env::temp_dir(),
+            env: Vec::new(),
+            resolved_attachments: Vec::new(),
+            session_instructions: None,
+            agent_team_leaf: false,
+            agent_team_run_id: None,
+            agent_team_depth: 0,
+            agent_team_can_delegate: false,
+            agent_team_max_child_depth: 0,
+            lightweight,
+        }
+    }
+
+    #[tokio::test]
+    async fn lightweight_browser_access_is_disabled_before_resolving_a_token() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        browser_mcp::install_provider(Arc::new(RecordingBrowserProvider {
+            calls: Arc::clone(&calls),
+        }));
+        let adapter = OpenCodeAdapter::new();
+        let lightweight = adapter
+            .browser_access_for_turn(Some(&browser_test_context(true)))
+            .await;
+        let lightweight_calls = calls.lock().unwrap().clone();
+        let real = adapter
+            .browser_access_for_turn(Some(&browser_test_context(false)))
+            .await;
+        let real_calls = calls.lock().unwrap().clone();
+        browser_mcp::clear_provider();
+
+        assert_eq!(lightweight, (false, None));
+        assert!(
+            lightweight_calls.is_empty(),
+            "lightweight turns must not resolve browser access: {lightweight_calls:?}"
+        );
+        assert!(!real.0);
+        assert!(real.1.is_some());
+        assert_eq!(real_calls, vec![Some("thread-real".to_owned())]);
     }
 
     fn test_runtime() -> Arc<TurnRuntime> {
@@ -4591,6 +4731,7 @@ mod tests {
             wake_serial: Arc::new(AtomicU64::new(0)),
             wait: Mutex::new(None),
             model: String::new(),
+            owned_server: Mutex::new(None),
             context_windows: Arc::new(Mutex::new(HashMap::new())),
         })
     }

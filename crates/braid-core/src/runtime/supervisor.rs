@@ -702,6 +702,7 @@ impl ActiveRunSupervisor {
             agent_team_depth: context.worker.depth,
             agent_team_can_delegate: context.agent_team_can_delegate,
             agent_team_max_child_depth: context.agent_team_max_child_depth,
+            lightweight: false,
         };
         let synthetic_handle = TurnHandle {
             thread_id: context.parent_thread_id.clone(),
@@ -1344,6 +1345,7 @@ impl ActiveRunSupervisor {
             agent_team_depth: 0,
             agent_team_can_delegate: false,
             agent_team_max_child_depth: 0,
+            lightweight: false,
         };
         // Only a provider background wake attaches the provider's already-started execution at
         // position zero through `attach_wake`. Host-directed wakes (`DirectedWake`) are ordinary

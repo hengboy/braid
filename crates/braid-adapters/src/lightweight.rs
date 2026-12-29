@@ -49,6 +49,7 @@ pub(crate) async fn generate_via_turn(
         agent_team_depth: 0,
         agent_team_can_delegate: false,
         agent_team_max_child_depth: 0,
+        lightweight: true,
     };
     let (tx, mut rx) = tokio::sync::mpsc::channel(64);
     let handle = match tokio::time::timeout_at(deadline, adapter.start_turn(context, tx)).await {
@@ -142,6 +143,7 @@ mod tests {
         events: Mutex<Option<Vec<NormalizedAgentEvent>>>,
         closed: Mutex<Vec<String>>,
         denied: AtomicBool,
+        seen: Mutex<Vec<TurnContext>>,
     }
 
     #[async_trait]
@@ -163,9 +165,10 @@ mod tests {
         }
         async fn start_turn(
             &self,
-            _ctx: TurnContext,
+            ctx: TurnContext,
             tx: tokio::sync::mpsc::Sender<NormalizedAgentEvent>,
         ) -> Result<TurnHandle, AdapterError> {
+            self.seen.lock().unwrap().push(ctx);
             let handle = TurnHandle {
                 thread_id: "thread".to_owned(),
                 turn_id: "turn".to_owned(),
@@ -261,6 +264,7 @@ mod tests {
             ])),
             closed: Mutex::new(Vec::new()),
             denied: AtomicBool::new(false),
+            seen: Mutex::new(Vec::new()),
         });
         let text = generate_via_turn(adapter.as_ref(), request(Duration::from_secs(5)))
             .await
@@ -279,11 +283,40 @@ mod tests {
             }])),
             closed: Mutex::new(Vec::new()),
             denied: AtomicBool::new(false),
+            seen: Mutex::new(Vec::new()),
         });
         let error = generate_via_turn(adapter.as_ref(), request(Duration::from_millis(30)))
             .await
             .expect_err("timeout");
         assert!(error.to_string().contains("timed out"));
         assert_eq!(adapter.closed.lock().unwrap().as_slice(), ["session-1"]);
+    }
+
+    #[tokio::test]
+    async fn marks_the_turn_as_lightweight_for_a_synthetic_thread() {
+        let adapter = Arc::new(FakeAdapter {
+            events: Mutex::new(Some(vec![
+                NormalizedAgentEvent::TextDelta {
+                    text: "feature/".to_owned(),
+                    segment_id: None,
+                },
+                NormalizedAgentEvent::TurnCompleted { usage: None },
+            ])),
+            closed: Mutex::new(Vec::new()),
+            denied: AtomicBool::new(false),
+            seen: Mutex::new(Vec::new()),
+        });
+        let text = generate_via_turn(adapter.as_ref(), request(Duration::from_secs(5)))
+            .await
+            .expect("lightweight text");
+        assert_eq!(text, "feature/");
+        let seen = adapter.seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert!(seen[0].lightweight, "lightweight turns must be marked");
+        assert!(
+            seen[0].thread_id.starts_with("braid-lightweight-"),
+            "lightweight thread must remain synthetic: {}",
+            seen[0].thread_id
+        );
     }
 }

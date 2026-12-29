@@ -491,6 +491,13 @@ impl BrowserMcpProvider for BrowserGateway {
         binding: &'a BrowserMcpBinding,
     ) -> Pin<Box<dyn Future<Output = Option<BrowserMcpAccess>> + Send + 'a>> {
         Box::pin(async move {
+            if binding
+                .thread_id
+                .as_deref()
+                .is_some_and(|thread_id| thread_id.starts_with("braid-lightweight-"))
+            {
+                return None;
+            }
             let base_url = self.base_url();
             if base_url.is_empty() {
                 return None;
@@ -1955,6 +1962,20 @@ async fn call_agent_team_tool(
     arguments: Value,
 ) -> Result<Value, ToolFailure> {
     let thread_id = token_thread(token)?.to_owned();
+    let thread_exists = gateway
+        .storage
+        .get_thread(&thread_id)
+        .await
+        .map_err(ToolFailure::from)?
+        .is_some();
+    if !thread_exists {
+        return Err(ToolFailure {
+            code: "not_found".to_owned(),
+            message: format!(
+                "agent_team tools require an existing bound thread; thread `{thread_id}` not found"
+            ),
+        });
+    }
     match name {
         "agent_team_list_agents" | "agent_team_agent_list" => {
             agent_team_list_agents(gateway, &thread_id).await
@@ -2096,6 +2117,87 @@ fn optional_string_array(arguments: &Value, key: &str) -> Option<Vec<String>> {
             .map(str::to_owned)
             .collect()
     })
+}
+
+fn parse_required_capabilities(
+    packet: &Value,
+    raw: &Value,
+) -> Result<Option<Vec<String>>, ToolFailure> {
+    let source = match packet.get("required_capabilities") {
+        Some(Value::Null) => None,
+        Some(value) => Some(value),
+        None if !std::ptr::eq(packet, raw) => raw
+            .get("required_capabilities")
+            .filter(|value| !value.is_null()),
+        None => None,
+    };
+    let Some(value) = source else {
+        return Ok(None);
+    };
+    let Some(items) = value.as_array() else {
+        return Err(validation_failed(
+            "required_capabilities must be an array of capability names",
+        ));
+    };
+    let mut capabilities = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(capability) = item.as_str() else {
+            return Err(validation_failed(
+                "required_capabilities must be an array of capability names",
+            ));
+        };
+        capabilities.push(capability.trim().to_ascii_lowercase());
+    }
+    Ok(Some(capabilities))
+}
+
+fn parse_verify_exit_codes(
+    value: Option<&Value>,
+) -> Result<Option<std::collections::BTreeMap<String, Vec<i32>>>, ToolFailure> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    if value.is_null() {
+        return Ok(None);
+    }
+    let Some(object) = value.as_object() else {
+        return Err(validation_failed(
+            "verify_exit_codes must be an object mapping verification commands to accepted exit code arrays",
+        ));
+    };
+    let mut map = std::collections::BTreeMap::new();
+    for (command, codes) in object {
+        let trimmed = command.trim();
+        if trimmed.is_empty() {
+            return Err(validation_failed(
+                "verify_exit_codes keys must be non-empty verification commands",
+            ));
+        }
+        let Some(items) = codes.as_array() else {
+            return Err(validation_failed(format!(
+                "verify_exit_codes entry for `{command}` must be an array of integers"
+            )));
+        };
+        let mut accepted = Vec::with_capacity(items.len());
+        for item in items {
+            let Some(code) = item
+                .as_i64()
+                .or_else(|| item.as_u64().and_then(|value| i64::try_from(value).ok()))
+            else {
+                return Err(validation_failed(format!(
+                    "verify_exit_codes entry for `{command}` must be an array of integers"
+                )));
+            };
+            let code = i32::try_from(code).map_err(|_| {
+                validation_failed(format!(
+                    "verify_exit_codes entry for `{command}` contains an out-of-range exit code"
+                ))
+            })?;
+            accepted.push(code);
+        }
+        map.insert(trimmed.to_owned(), accepted);
+    }
+    Ok(Some(map))
 }
 
 fn parse_permission_policy(
@@ -2249,6 +2351,16 @@ async fn agent_team_spawn(
                 values
             }
         };
+        let required_capabilities = parse_required_capabilities(packet, raw)?;
+        let verify_exit_codes_value = match packet.get("verify_exit_codes") {
+            Some(Value::Null) => None,
+            Some(value) => Some(value),
+            None if !std::ptr::eq(packet, raw) => raw
+                .get("verify_exit_codes")
+                .filter(|value| !value.is_null()),
+            None => None,
+        };
+        let verify_exit_codes = parse_verify_exit_codes(verify_exit_codes_value)?;
         targets.push(AgentTeamWorkerSpawnTarget {
             agent_id: packet_string("agent_id"),
             provider: optional_string(raw, "provider"),
@@ -2264,6 +2376,8 @@ async fn agent_team_spawn(
                 write_scope: packet_array("write_scope"),
                 anchor_refs: packet_array("anchor_refs"),
                 verify_commands: packet_array("verify_commands"),
+                required_capabilities,
+                verify_exit_codes,
                 expected_verdict: packet_string("expected_verdict"),
                 upstream_worker_ids: packet_array("upstream_worker_ids"),
                 parent_context_mode,
@@ -3062,6 +3176,22 @@ pub fn agent_team_tool_definitions() -> Vec<Value> {
                                 "write_scope": { "type": "array", "items": { "type": "string" } },
                                 "anchor_refs": { "type": "array", "items": { "type": "string" } },
                                 "verify_commands": { "type": "array", "items": { "type": "string" } },
+                                "required_capabilities": {
+                                    "type": "array",
+                                    "items": {
+                                        "type": "string",
+                                        "enum": ["network", "shell", "write", "browser"]
+                                    },
+                                    "description": "Optional capability requirements for the worker. Allowed names are network, shell, write and browser; a read_only worker cannot require network, shell or write."
+                                },
+                                "verify_exit_codes": {
+                                    "type": "object",
+                                    "additionalProperties": {
+                                        "type": "array",
+                                        "items": { "type": "integer" }
+                                    },
+                                    "description": "Optional map from exact verification command to accepted exit codes overriding the default [0]. Example: {\"cargo test -p braid-core\": [0], \"exit 100\": [100]}."
+                                },
                                 "expected_verdict": { "type": "string" },
                                 "upstream_worker_ids": { "type": "array", "items": { "type": "string" } },
                                 "parent_context_mode": {

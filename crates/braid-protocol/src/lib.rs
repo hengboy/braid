@@ -139,6 +139,7 @@ When the workspace contains `.ai-workflow/AGENTS.md`, treat `/worker` as the wor
   - `reviewer` — run declared checks, spec conformance and adversarial review; bounded re-review checks only prior blockers, regression tests and the latest repair diff; blocking defects only.
   - `finish` — put declared checks in `verify_commands` so the Braid host verification gate executes them, draft the Conventional Commit via `git-message` when committing is authorized, and keep merge human-gated.
 - Never inline full file contents or bypass Agent Team dispatch for `Planned` work.
+- After one complete delegation batch settles, synthesize the results for the user and wait for user confirmation; do not automatically spawn follow-up workers or start follow-up work unless the user explicitly asks. Report remaining gaps as open items.
 - Return the four-field report (`Status`, `Summary`, `Evidence`, `Open items`) and end with the structured `VERDICT:` line; `INCONCLUSIVE` or unrun checks never count as done.
 
 ## Other ai-workflow skills

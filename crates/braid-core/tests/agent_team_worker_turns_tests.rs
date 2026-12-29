@@ -1348,3 +1348,248 @@ async fn blank_edit_paths_are_filtered_from_changed_files() {
     assert_eq!(paths, vec!["src/math.js"]);
     rig.handle.shutdown().await;
 }
+
+fn text_script(text: &str) -> MockTurnScript {
+    MockTurnScript {
+        events: vec![
+            NormalizedAgentEvent::TextDelta {
+                text: text.to_owned(),
+                segment_id: None,
+            },
+            NormalizedAgentEvent::TurnCompleted { usage: None },
+        ],
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn spawn_preflight_rejects_placeholder_verify_commands() {
+    let alpha = provider("alpha");
+    let rig = Rig::new(vec![alpha]).await;
+    let mut placeholder_target = target(
+        None,
+        Some("alpha"),
+        "run placeholder verification",
+        Some(AgentTeamPermissionPolicy::ReadOnly),
+    );
+    placeholder_target.task_packet.verify_commands = vec!["pnpm --filter <pkg> test".to_owned()];
+    let response = rig
+        .submit(
+            "spawn-placeholder-verify",
+            Command::AgentTeamWorkerSpawn(spawn_params(&rig.thread_id, vec![placeholder_target])),
+        )
+        .await;
+    assert_eq!(response.status, CommandStatus::Rejected);
+    let error = response.error.expect("placeholder rejection error");
+    assert_eq!(error.code, ErrorCode::ValidationFailed);
+    assert!(
+        error.message.contains("<pkg>"),
+        "rejection must name the placeholder command: {}",
+        error.message
+    );
+    let workers = rig
+        .storage
+        .list_agent_team_workers(&rig.thread_id)
+        .await
+        .expect("workers");
+    assert!(
+        workers.is_empty(),
+        "no worker row may be created on rejection"
+    );
+    rig.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn spawn_preflight_rejects_read_only_worker_requiring_network() {
+    let alpha = provider("alpha");
+    let rig = Rig::new(vec![alpha]).await;
+    let mut network_target = target(
+        None,
+        Some("alpha"),
+        "needs network",
+        Some(AgentTeamPermissionPolicy::ReadOnly),
+    );
+    network_target.task_packet.required_capabilities = Some(vec!["network".to_owned()]);
+    let response = rig
+        .submit(
+            "spawn-read-only-network",
+            Command::AgentTeamWorkerSpawn(spawn_params(&rig.thread_id, vec![network_target])),
+        )
+        .await;
+    assert_eq!(response.status, CommandStatus::Rejected);
+    let error = response.error.expect("capability rejection error");
+    assert_eq!(error.code, ErrorCode::ValidationFailed);
+    assert!(
+        error
+            .message
+            .contains("read-only worker cannot perform required capability `network`"),
+        "unexpected capability rejection: {}",
+        error.message
+    );
+
+    let mut unknown_target = target(
+        None,
+        Some("alpha"),
+        "unknown capability",
+        Some(AgentTeamPermissionPolicy::ReadOnly),
+    );
+    unknown_target.task_packet.required_capabilities = Some(vec!["gpu".to_owned()]);
+    let unknown = rig
+        .submit(
+            "spawn-unknown-capability",
+            Command::AgentTeamWorkerSpawn(spawn_params(&rig.thread_id, vec![unknown_target])),
+        )
+        .await;
+    assert_eq!(unknown.status, CommandStatus::Rejected);
+    let error = unknown.error.expect("unknown capability rejection");
+    assert_eq!(error.code, ErrorCode::ValidationFailed);
+    assert!(
+        error.message.contains("unknown required capability `gpu`"),
+        "unexpected unknown capability message: {}",
+        error.message
+    );
+    rig.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn spawn_preflight_rejects_missing_parent_workspace() {
+    let alpha = provider("alpha");
+    let rig = Rig::new(vec![alpha]).await;
+    let root = rig._dir.path().join("repo");
+    assert!(root.is_dir(), "rig project root must exist before removal");
+    std::fs::remove_dir_all(&root).expect("remove project root");
+    let response = rig
+        .submit(
+            "spawn-missing-workspace",
+            Command::AgentTeamWorkerSpawn(spawn_params(
+                &rig.thread_id,
+                vec![target(
+                    None,
+                    Some("alpha"),
+                    "missing workspace",
+                    Some(AgentTeamPermissionPolicy::ReadOnly),
+                )],
+            )),
+        )
+        .await;
+    assert_eq!(response.status, CommandStatus::Rejected);
+    let error = response.error.expect("workspace rejection error");
+    assert_eq!(error.code, ErrorCode::InvalidState);
+    assert!(
+        error.message.contains("missing or not a directory"),
+        "unexpected workspace rejection: {}",
+        error.message
+    );
+    let workers = rig
+        .storage
+        .list_agent_team_workers(&rig.thread_id)
+        .await
+        .expect("workers");
+    assert!(
+        workers.is_empty(),
+        "no worker row may be created on rejection"
+    );
+    rig.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn failed_verification_downgrades_self_reported_done_to_blocked() {
+    let alpha = provider("alpha");
+    let report = "**Status**: done\n**Summary**: implemented\n**Evidence**: ran checks\n\
+                  **Open items**: none\n\nVERDICT: done";
+    alpha.queue_turn(text_script(report));
+    let rig = Rig::new(vec![alpha]).await;
+    let mut worker_target = target(
+        None,
+        Some("alpha"),
+        "verify failure",
+        Some(AgentTeamPermissionPolicy::ReadOnly),
+    );
+    worker_target.task_packet.verify_commands = vec!["exit 3".to_owned()];
+    let response = rig
+        .submit(
+            "spawn-failed-verify",
+            Command::AgentTeamWorkerSpawn(spawn_params(&rig.thread_id, vec![worker_target])),
+        )
+        .await;
+    assert_eq!(response.status, CommandStatus::Accepted);
+    let worker = spawn_workers(&response).workers.remove(0);
+    let finished = wait_worker(&rig, &worker.worker_id).await;
+    assert_eq!(finished.status, AgentTeamWorkerStatus::Completed);
+    assert_eq!(finished.reported_verdict, Some(AgentTeamVerdict::Done));
+    assert_eq!(finished.verdict, Some(AgentTeamVerdict::Blocked));
+    assert_eq!(finished.verification_results.len(), 1);
+    assert!(!finished.verification_results[0].passed);
+    assert_eq!(finished.verification_results[0].exit_code, Some(3));
+    rig.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn long_result_summary_over_4000_chars_is_stored_intact() {
+    let alpha = provider("alpha");
+    let body = format!(
+        "**Status**: done\n**Summary**: {}\n**Evidence**: long body\n**Open items**: none\n\nVERDICT: done",
+        "x".repeat(5200)
+    );
+    alpha.queue_turn(text_script(&body));
+    let rig = Rig::new(vec![alpha]).await;
+    let response = rig
+        .submit(
+            "spawn-long-summary",
+            Command::AgentTeamWorkerSpawn(spawn_params(
+                &rig.thread_id,
+                vec![target(
+                    None,
+                    Some("alpha"),
+                    "long report",
+                    Some(AgentTeamPermissionPolicy::ReadOnly),
+                )],
+            )),
+        )
+        .await;
+    assert_eq!(response.status, CommandStatus::Accepted);
+    let worker = spawn_workers(&response).workers.remove(0);
+    let finished = wait_worker(&rig, &worker.worker_id).await;
+    assert_eq!(finished.status, AgentTeamWorkerStatus::Completed);
+    let stored = finished.result_summary.as_deref().expect("result summary");
+    assert!(stored.len() > 5000, "summary must not be truncated");
+    assert_eq!(stored, body.trim());
+    assert_eq!(finished.reported_verdict, Some(AgentTeamVerdict::Done));
+    assert_eq!(finished.verdict, Some(AgentTeamVerdict::Done));
+    rig.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn accepted_exit_code_passes_verification_and_keeps_done() {
+    let alpha = provider("alpha");
+    let report = "**Status**: done\n**Summary**: ok\n**Open items**: none\n\nVERDICT: done";
+    alpha.queue_turn(text_script(report));
+    let rig = Rig::new(vec![alpha]).await;
+    let mut worker_target = target(
+        None,
+        Some("alpha"),
+        "accepted exit code",
+        Some(AgentTeamPermissionPolicy::ReadOnly),
+    );
+    worker_target.task_packet.verify_commands = vec!["exit 100".to_owned()];
+    worker_target.task_packet.verify_exit_codes = Some(std::collections::BTreeMap::from([(
+        "exit 100".to_owned(),
+        vec![100],
+    )]));
+    let response = rig
+        .submit(
+            "spawn-accepted-exit",
+            Command::AgentTeamWorkerSpawn(spawn_params(&rig.thread_id, vec![worker_target])),
+        )
+        .await;
+    assert_eq!(response.status, CommandStatus::Accepted);
+    let worker = spawn_workers(&response).workers.remove(0);
+    let finished = wait_worker(&rig, &worker.worker_id).await;
+    assert_eq!(finished.status, AgentTeamWorkerStatus::Completed);
+    assert_eq!(finished.verification_results.len(), 1);
+    assert!(finished.verification_results[0].passed);
+    assert_eq!(finished.verification_results[0].exit_code, Some(100));
+    assert_eq!(finished.reported_verdict, Some(AgentTeamVerdict::Done));
+    assert_eq!(finished.verdict, Some(AgentTeamVerdict::Done));
+    rig.handle.shutdown().await;
+}

@@ -481,6 +481,8 @@ export function AgentTeamWorkerRow({
   const active = agentWorkerActive(worker);
   const usage = workerTotalUsage(worker);
   const title = agentWorkerTitle(worker);
+  const workerTitle = worker.title.trim();
+  const workerGoal = worker.task_packet?.goal?.trim() ?? "";
   const agentId = worker.agent_id?.trim() ?? "";
   const agentLabel = agentWorkerAgentLabel(worker);
   const shortId = workerShortId(worker);
@@ -496,7 +498,7 @@ export function AgentTeamWorkerRow({
   const pendingApproval = workerApprovals.some(
     (approval) => approval.status === "pending",
   );
-  const [expanded, setExpanded] = useState(true);
+  const [expanded, setExpanded] = useState(false);
   useEffect(() => {
     if (pendingApproval) {
       setExpanded(true);
@@ -699,6 +701,15 @@ export function AgentTeamWorkerRow({
           >
             {agentLabel}
           </span>
+          {workerTitle ? (
+            <span
+              data-agent-team-worker-title
+              title={workerTitle}
+              className="min-w-0 max-w-[16rem] truncate text-xs font-medium text-foreground/90"
+            >
+              {workerTitle}
+            </span>
+          ) : null}
           <Badge
             tone="neutral"
             data-agent-team-worker-short-id={shortId}
@@ -772,6 +783,16 @@ export function AgentTeamWorkerRow({
           ) : null}
         </div>
       </div>
+
+      {workerGoal ? (
+        <div
+          data-agent-team-worker-goal
+          title={workerGoal}
+          className="truncate border-b border-border/70 px-3 py-1.5 text-[11px] text-muted-foreground"
+        >
+          {workerGoal}
+        </div>
+      ) : null}
 
       {expanded ? (
         <div className="flex select-text flex-col gap-2 px-3 py-2.5 text-xs">

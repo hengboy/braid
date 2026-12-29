@@ -1125,11 +1125,16 @@ impl ProviderAdapter for ClaudeCliAdapter {
             agent_team_max_child_depth: ctx.agent_team_max_child_depth,
         };
         browser_mcp::apply_env_restrictions(&mut binding, &ctx.env);
-        let browser_access = browser_mcp::resolve_access(&binding).await;
-        let restricted = binding.restricted_browser_only
-            || browser_access
-                .as_ref()
-                .is_some_and(|access| access.restricted_browser_only);
+        let browser_access = if ctx.lightweight {
+            None
+        } else {
+            browser_mcp::resolve_access(&binding).await
+        };
+        let restricted = !ctx.lightweight
+            && (binding.restricted_browser_only
+                || browser_access
+                    .as_ref()
+                    .is_some_and(|access| access.restricted_browser_only));
         if restricted && browser_access.is_none() {
             return Err(AdapterError::Spawn(
                 "restricted browser subagent requires a valid single-session browser token"

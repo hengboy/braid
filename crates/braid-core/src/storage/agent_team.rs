@@ -59,7 +59,7 @@ pub(crate) fn resolved_worker_short_id(worker: &AgentTeamWorkerSummary) -> Strin
 pub(crate) const AGENT_TEAM_WORKER_COLUMNS: &str = "worker_id, short_id, parent_thread_id, \
      parent_turn_id, trigger_source, agent_id, title, provider, provider_session_id, model, \
      reasoning_effort, permission_policy, isolation_mode, workspace_id, worktree_branch, \
-     worktree_merge_state, merge_conflict_json, task_packet_json, status, verdict, result_summary, \
+     worktree_merge_state, merge_conflict_json, task_packet_json, status, verdict, reported_verdict, result_summary, \
      error_code, error_message, usage_json, total_usage_json, changed_files_json, \
      verification_results_json, routing_note, review_round, summarized_to_lead, consumed_by_wait, \
      item_count, turn_count, last_sequence, created_at, started_at, finished_at, \
@@ -132,6 +132,7 @@ pub struct AgentTeamWorkerPatch {
     pub merge_conflict: Option<Option<MergeConflict>>,
     pub status: Option<AgentTeamWorkerStatus>,
     pub verdict: Option<Option<AgentTeamVerdict>>,
+    pub reported_verdict: Option<Option<AgentTeamVerdict>>,
     pub result_summary: Option<Option<String>>,
     pub error_code: Option<Option<String>>,
     pub error_message: Option<Option<String>>,
@@ -490,7 +491,8 @@ impl Storage {
              agent_id = ?, title = ?, provider = ?, provider_session_id = ?, model = ?, \
              reasoning_effort = ?, permission_policy = ?, isolation_mode = ?, workspace_id = ?, \
              worktree_branch = ?, worktree_merge_state = ?, merge_conflict_json = ?, status = ?, \
-             verdict = ?, result_summary = ?, error_code = ?, error_message = ?, usage_json = ?, \
+             verdict = ?, reported_verdict = ?, result_summary = ?, error_code = ?, error_message = ?, \
+             usage_json = ?, \
              total_usage_json = ?, changed_files_json = ?, verification_results_json = ?, \
              routing_note = ?, review_round = ?, summarized_to_lead = ?, consumed_by_wait = ?, \
              started_at = ?, finished_at = ?, playbook_run_id = ? \
@@ -510,6 +512,7 @@ impl Storage {
         .bind(merge_conflict_json.as_deref())
         .bind(worker.status.as_str())
         .bind(worker.verdict.map(|verdict| verdict.as_str()))
+        .bind(worker.reported_verdict.map(|verdict| verdict.as_str()))
         .bind(worker.result_summary.as_deref())
         .bind(worker.error_code.as_deref())
         .bind(worker.error_message.as_deref())
@@ -872,6 +875,10 @@ pub(crate) fn agent_team_worker_from_row(
         Some(raw) if !raw.trim().is_empty() => Some(decode_wire_enum::<AgentTeamVerdict>(&raw)?),
         _ => None,
     };
+    let reported_verdict = match row.try_get::<Option<String>, _>("reported_verdict")? {
+        Some(raw) if !raw.trim().is_empty() => Some(decode_wire_enum::<AgentTeamVerdict>(&raw)?),
+        _ => None,
+    };
     let usage = parse_optional_json::<TurnUsage>(row.try_get("usage_json")?)?;
     let total_usage = parse_optional_json::<TurnUsage>(row.try_get("total_usage_json")?)?;
     let changed_files = parse_json_vec::<ToolFileChange>(row.try_get("changed_files_json")?)?;
@@ -911,6 +918,7 @@ pub(crate) fn agent_team_worker_from_row(
         task_packet,
         status: decode_wire_enum::<AgentTeamWorkerStatus>(&row.try_get::<String, _>("status")?)?,
         verdict,
+        reported_verdict,
         result_summary: row.try_get("result_summary")?,
         error_code: row.try_get("error_code")?,
         error_message: row.try_get("error_message")?,
@@ -1097,6 +1105,9 @@ fn apply_agent_team_worker_patch(
     if let Some(verdict) = patch.verdict {
         worker.verdict = verdict;
     }
+    if let Some(reported_verdict) = patch.reported_verdict {
+        worker.reported_verdict = reported_verdict;
+    }
     if let Some(result_summary) = &patch.result_summary {
         worker.result_summary = result_summary.clone();
     }
@@ -1168,12 +1179,12 @@ pub(crate) async fn insert_agent_team_worker_on(
          (worker_id, short_id, parent_thread_id, parent_turn_id, trigger_source, agent_id, title, \
           provider, provider_session_id, model, reasoning_effort, permission_policy, \
           isolation_mode, workspace_id, worktree_branch, worktree_merge_state, \
-          merge_conflict_json, task_packet_json, status, verdict, result_summary, error_code, \
+          merge_conflict_json, task_packet_json, status, verdict, reported_verdict, result_summary, error_code, \
           error_message, usage_json, total_usage_json, changed_files_json, \
           verification_results_json, routing_note, review_round, summarized_to_lead, \
           consumed_by_wait, item_count, turn_count, last_sequence, created_at, started_at, \
           finished_at, parent_worker_id, depth, auto_feedback, playbook_run_id) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&worker.worker_id)
     .bind(&short_id)
@@ -1195,6 +1206,7 @@ pub(crate) async fn insert_agent_team_worker_on(
     .bind(&task_packet_json)
     .bind(worker.status.as_str())
     .bind(worker.verdict.map(|verdict| verdict.as_str()))
+    .bind(worker.reported_verdict.map(|verdict| verdict.as_str()))
     .bind(worker.result_summary.as_deref())
     .bind(worker.error_code.as_deref())
     .bind(worker.error_message.as_deref())
