@@ -469,6 +469,10 @@ export type ReviewDrawer = {
   drawerProjectId: string | null;
   /** True only when not on a host tool page and at least one tab is open. */
   drawerTargetVisible: boolean;
+  /** Scope key backing the selected thread or draft; null when no scope can host tabs. */
+  scopeKey: string | null;
+  /** Persisted tab stacks keyed by owning scope. */
+  tabsByScope: Record<string, ScopedTabState>;
   canOpenFiles: boolean;
   canOpenDiff: boolean;
   diffActive: boolean;
@@ -561,7 +565,11 @@ export function useReviewDrawer(input: {
   /** Converts a percentage of the region right of the sidebar to a group size. */
   drawerSizeForRegion: (regionPercent: number) => string | null;
   drawerPanelRef: {
-    current?: { resize: (size: string) => void } | null;
+    current?: {
+      resize: (size: string) => void;
+      collapse?: () => void;
+      expand?: () => void;
+    } | null;
   };
 }): ReviewDrawer {
   const {
@@ -657,21 +665,31 @@ export function useReviewDrawer(input: {
   const drawerTargetVisible = toolPage === null && drawerOpen;
 
   // Every false→true transition of drawer visibility opens the drawer wide.
-  // The Panel unmounts whenever the drawer is hidden — with the last tab, or
-  // while a host tool page covers the workspace — so the transition also
-  // restores the toggle's expanded state. Its percentage default is normalized
-  // against the other panels when it mounts, so a group-relative resize after
-  // the layout settles is what actually puts it at the region's 60%; the ref
-  // keeps the latest converter without re-running this on sidebar changes.
+  // The Panel collapses while the drawer is hidden (it may stay mounted to
+  // keep agent-owned browser surfaces alive), so the transition also restores
+  // the toggle's expanded state. Its percentage default is normalized against
+  // the other panels, so a group-relative resize after the layout settles is
+  // what actually puts it at the region's 60%; the ref keeps the latest
+  // converter without re-running this on sidebar changes.
   const drawerSizeRef = useRef(drawerSizeForRegion);
   useEffect(() => {
     drawerSizeRef.current = drawerSizeForRegion;
   }, [drawerSizeForRegion]);
   useEffect(() => {
     if (!drawerTargetVisible) {
+      try {
+        drawerPanelRef.current?.collapse?.();
+      } catch {
+        // The panel may not be mounted in narrow or collapsed layouts.
+      }
       return;
     }
     setDrawerExpanded(true);
+    try {
+      drawerPanelRef.current?.expand?.();
+    } catch {
+      // A host without a settled group layout keeps the panel's default.
+    }
     if (typeof window.requestAnimationFrame !== "function") {
       return;
     }
@@ -1367,6 +1385,8 @@ export function useReviewDrawer(input: {
     drawerExpanded,
     drawerProjectId,
     drawerTargetVisible,
+    scopeKey,
+    tabsByScope,
     canOpenFiles,
     canOpenDiff,
     diffActive,
