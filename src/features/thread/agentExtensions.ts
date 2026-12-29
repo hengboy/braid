@@ -92,6 +92,9 @@ export type ExtensionTrigger = { start: number; query: string };
 /** Matches an `@` token that ends at the caret. */
 const EXTENSION_TRIGGER = /(^|\s)@(\S*)$/;
 
+/** Matches a `/` token that ends at the caret. */
+const SLASH_TRIGGER = /(^|\s)\/(\S*)$/;
+
 export function matchExtensionTrigger(
   text: string,
   caret: number,
@@ -103,6 +106,43 @@ export function matchExtensionTrigger(
   }
   const query = match[2] ?? "";
   return { start: before.length - query.length - 1, query };
+}
+
+/**
+ * The `/query` token currently being typed at the caret, or null when the
+ * text looks like a path or ordinary slash text.
+ *
+ * A `/` starts a token at the beginning of a line or after whitespace. A
+ * query that itself contains `/` only opens the menu when it is still a prefix
+ * of a known extension name, so nested command names such as `/team/review`
+ * keep working while `/Users/me/notes.md` and `see /private/tmp/x` stay plain
+ * text.
+ */
+export function matchSlashTrigger(
+  text: string,
+  caret: number,
+  extensionNames: readonly string[] = [],
+): ExtensionTrigger | null {
+  const before = text.slice(0, Math.max(0, Math.min(caret, text.length)));
+  const match = SLASH_TRIGGER.exec(before);
+  if (!match) {
+    return null;
+  }
+  const query = match[2] ?? "";
+  if (
+    query.includes("/") &&
+    !extensionNames.some((name) => name.startsWith(query))
+  ) {
+    return null;
+  }
+  return { start: before.length - query.length - 1, query };
+}
+
+/** Whether only leading indentation precedes `offset` on its line. */
+export function isLineStart(text: string, offset: number): boolean {
+  const clamped = Math.max(0, Math.min(offset, text.length));
+  const lineStart = clamped === 0 ? 0 : text.lastIndexOf("\n", clamped - 1) + 1;
+  return /^\s*$/.test(text.slice(lineStart, clamped));
 }
 
 /** Case-insensitive filter over the type and name of every row. */
@@ -138,7 +178,17 @@ export function insertExtensionToken(
   };
 }
 
-/** Display token shown in the menu, e.g. `@skill:bro` or `@command:review`. */
+/** Whether a pill kind is a provider skill/command extension. */
+export function isExtensionKind(kind: string): boolean {
+  return kind === "skill" || kind === "command" || kind === "unknown";
+}
+
+/** Whether an extension may only be invoked at the start of a line. */
+export function requiresLineStart(kind: string): boolean {
+  return isExtensionKind(kind) && kind !== "skill";
+}
+
+/** Display token shown in the menu, e.g. `/bro` or `@scout`. */
 export function extensionToken(entry: {
   kind: string;
   name: string;
@@ -146,6 +196,9 @@ export function extensionToken(entry: {
 }): string {
   if (entry.token && entry.token.length > 0) {
     return entry.token;
+  }
+  if (isExtensionKind(entry.kind)) {
+    return `/${entry.name}`;
   }
   return `@${entry.kind}:${entry.name}`;
 }
@@ -177,12 +230,15 @@ export function splitExtensionSegments(
   let runStart = 0;
   let index = 0;
   while (index < text.length) {
-    const match = candidates.find(({ token }) => {
+    const match = candidates.find(({ entry, token }) => {
       if (!text.startsWith(token, index)) {
         return false;
       }
       const before = index === 0 ? "" : text.charAt(index - 1);
       const after = text.charAt(index + token.length);
+      if (requiresLineStart(entry.kind) && !isLineStart(text, index)) {
+        return false;
+      }
       return (
         (before === "" || !TOKEN_CHARACTER.test(before)) &&
         (after === "" || !TOKEN_CHARACTER.test(after))
@@ -203,43 +259,6 @@ export function splitExtensionSegments(
     segments.push({ kind: "text", text: text.slice(runStart) });
   }
   return segments;
-}
-
-/**
- * Replaces every delimited occurrence of `token` with `replacement`.
- *
- * A boundary is the start or end of the text, or a character outside the token
- * character class, so a shorter name never expands the prefix of a longer one.
- */
-function replaceToken(
-  text: string,
-  token: string,
-  replacement: string,
-): string {
-  let result = "";
-  let index = 0;
-  while (index <= text.length) {
-    const at = text.indexOf(token, index);
-    if (at === -1) {
-      return result + text.slice(index);
-    }
-    const before = at === 0 ? "" : text.charAt(at - 1);
-    const end = at + token.length;
-    const after = end >= text.length ? "" : text.charAt(end);
-    if (
-      (before === "" || !TOKEN_CHARACTER.test(before)) &&
-      (after === "" || !TOKEN_CHARACTER.test(after))
-    ) {
-      result += text.slice(index, at) + replacement;
-      index = end;
-    } else {
-      // This is only a piece of a longer token; copy one character and keep
-      // scanning so a later standalone occurrence still matches.
-      result += text.slice(index, at + 1);
-      index = at + 1;
-    }
-  }
-  return result;
 }
 
 /**
@@ -312,14 +331,76 @@ export function removeExtensionTokens(
 export function composeExtensionMessage(
   text: string,
   selected: readonly ComposerPill[],
+  available: readonly ComposerPill[] = [],
 ): string {
-  let result = text;
-  for (const entry of selected) {
+  const expansions = new Map<
+    string,
+    { invocation: string; lineStartOnly: boolean }
+  >();
+  const record = (entry: ComposerPill, override: boolean): void => {
     const invocation = entry.invocation?.trim() ?? "";
     if (invocation.length === 0) {
-      continue;
+      return;
     }
-    result = replaceToken(result, extensionToken(entry), invocation);
+    const token = extensionToken(entry);
+    if (token.length === 0) {
+      return;
+    }
+    if (override || !expansions.has(token)) {
+      expansions.set(token, {
+        invocation,
+        lineStartOnly: requiresLineStart(entry.kind),
+      });
+    }
+  };
+  // Unselected catalog entries prefer the skill when names collide; selected
+  // entries then override the catalog for their own token.
+  const skillFirst = [...available].sort(
+    (left, right) =>
+      Number(right.kind === "skill") - Number(left.kind === "skill"),
+  );
+  for (const entry of skillFirst) {
+    record(entry, false);
+  }
+  for (const entry of selected) {
+    record(entry, true);
+  }
+  if (expansions.size === 0) {
+    return text.trim();
+  }
+  const tokens = [...expansions.keys()].sort(
+    (left, right) => right.length - left.length,
+  );
+  let result = "";
+  let index = 0;
+  while (index < text.length) {
+    let matched: string | null = null;
+    for (const token of tokens) {
+      if (!text.startsWith(token, index)) {
+        continue;
+      }
+      const expansion = expansions.get(token);
+      if (expansion?.lineStartOnly && !isLineStart(text, index)) {
+        continue;
+      }
+      const before = index === 0 ? "" : text.charAt(index - 1);
+      const end = index + token.length;
+      const after = end >= text.length ? "" : text.charAt(end);
+      if (
+        (before === "" || !TOKEN_CHARACTER.test(before)) &&
+        (after === "" || !TOKEN_CHARACTER.test(after))
+      ) {
+        matched = token;
+        break;
+      }
+    }
+    if (matched === null) {
+      result += text.charAt(index);
+      index += 1;
+    } else {
+      result += expansions.get(matched)?.invocation ?? matched;
+      index += matched.length;
+    }
   }
   return result.trim();
 }

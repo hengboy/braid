@@ -66,7 +66,7 @@ describe("live hot delta isolation", () => {
     renderApp(client);
     await openThread("Live thread");
     await screen.findByPlaceholderText(
-      "Ask anything, @ for skills and commands",
+      "Ask anything, @ to mention, / for skills and commands",
     );
     await settle();
     expect(renderCounts.composer).toBeGreaterThan(0);
@@ -134,7 +134,7 @@ describe("live hot delta isolation", () => {
     renderApp(client);
     await openThread("Live thread");
     await screen.findByPlaceholderText(
-      "Ask anything, @ for skills and commands",
+      "Ask anything, @ to mention, / for skills and commands",
     );
     await settle();
 

@@ -750,7 +750,7 @@ describe("host-grouped sidebar integration", () => {
 
     await clickProjectNewThread(user, "Alpha Project");
     const draft = await screen.findByPlaceholderText(
-      "Ask anything, @ for skills and commands",
+      "Ask anything, @ to mention, / for skills and commands",
     );
     await user.type(draft, "start in a worktree");
     await user.click(await screen.findByLabelText("Branch"));

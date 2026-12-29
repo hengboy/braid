@@ -10,7 +10,7 @@
 //! host's observation-only `hooks.toml`; permission requests stay on the ACP adapter path.
 
 use braid_core::sync::MutexRecovery;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -18,9 +18,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::provider_message::sanitize_provider_message;
 use agent_client_protocol::v1::schema::{
-    CancelNotification, CloseSessionRequest, CompactionStatus, ForkSessionRequest,
-    LoadSessionRequest, NewSessionRequest, PermissionOption, PromptRequest, ResumeSessionRequest,
-    SessionConfigOptionCategory, SessionUpdate, SetSessionModeRequest,
+    AvailableCommand, CancelNotification, CloseSessionRequest, CompactionStatus,
+    ForkSessionRequest, LoadSessionRequest, NewSessionRequest, PermissionOption, PromptRequest,
+    ResumeSessionRequest, SessionConfigOptionCategory, SessionUpdate, SetSessionModeRequest,
     ToolCallStatus as AcpToolCallStatus, ToolKind,
 };
 use braid_core::ports::{
@@ -34,6 +34,7 @@ use braid_protocol::domain::{
     PermissionMode, ToolCallCategory, ToolCallMetadata, ToolCallStatus, ToolTodoItem,
     ToolTodoStatus, TurnWaitKind,
 };
+use braid_protocol::http::{AgentExtensionEntry, AgentExtensionKind, AgentExtensionSource};
 use serde_json::{Value, json};
 use tokio::io::BufReader;
 use tokio::process::{ChildStdin, ChildStdout};
@@ -206,6 +207,8 @@ struct TurnRuntime {
     session_cost_usd: Mutex<Option<f64>>,
     /// Absolute deadline budget of one background wait.
     wait_timeout: Duration,
+    /// Latest protocol-discovered command list shared with the engine cache.
+    extensions: Arc<Mutex<Vec<AgentExtensionEntry>>>,
     /// Monotonic counter naming each wait this turn starts.
     wait_serial: AtomicU64,
     /// Active wait published for this turn, if the provider is waiting on background work.
@@ -409,6 +412,7 @@ pub(crate) struct AcpClientEngine {
     background_wait_timeout: Duration,
     turns: Arc<TurnTable>,
     capabilities: Mutex<Option<protocol::AgentCapabilities>>,
+    extensions: Arc<Mutex<Vec<AgentExtensionEntry>>>,
 }
 
 impl AcpClientEngine {
@@ -418,6 +422,7 @@ impl AcpClientEngine {
             background_wait_timeout: DEFAULT_BACKGROUND_WAIT_TIMEOUT,
             turns: Arc::new(TurnTable::default()),
             capabilities: Mutex::new(None),
+            extensions: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -435,6 +440,11 @@ impl AcpClientEngine {
     /// Capabilities learned from the most recent successful `initialize` handshake.
     pub(crate) fn cached_capabilities(&self) -> Option<protocol::AgentCapabilities> {
         *self.capabilities.lock_or_recover()
+    }
+
+    /// Commands learned from the most recent `available_commands_update` notification.
+    pub(crate) fn cached_agent_extensions(&self) -> Vec<AgentExtensionEntry> {
+        self.extensions.lock_or_recover().clone()
     }
 
     fn cache_capabilities(&self, capabilities: protocol::AgentCapabilities) {
@@ -463,7 +473,7 @@ impl AcpClientEngine {
                 &protocol::request_frame(INITIALIZE_ID, &init_req)?,
             )
             .await?;
-            expect_response(&mut stdin, &mut stdout, INITIALIZE_ID, None).await
+            expect_response(&mut stdin, &mut stdout, INITIALIZE_ID, None, None).await
         })
         .await;
         process.terminate().await;
@@ -547,7 +557,14 @@ impl AcpClientEngine {
             let init_id = next_id;
             next_id += 1;
             process::write_frame(&mut stdin, &protocol::request_frame(init_id, &init_req)?).await?;
-            expect_response(&mut stdin, &mut stdout, init_id, Some(&mut handshake_usage)).await
+            expect_response(
+                &mut stdin,
+                &mut stdout,
+                init_id,
+                Some(&mut handshake_usage),
+                Some(self.extensions.as_ref()),
+            )
+            .await
         })
         .await
         {
@@ -605,6 +622,7 @@ impl AcpClientEngine {
                 supports_load,
                 &mcp_servers,
                 &mut handshake_usage,
+                Some(self.extensions.as_ref()),
             ),
         )
         .await
@@ -640,6 +658,7 @@ impl AcpClientEngine {
                         ctx: &ctx,
                     },
                     &mut handshake_usage,
+                    Some(self.extensions.as_ref()),
                 ),
             )
             .await
@@ -713,6 +732,7 @@ impl AcpClientEngine {
             background: Mutex::new(BackgroundWaitState::default()),
             session_cost_usd: Mutex::new(None),
             wait_timeout: self.background_wait_timeout,
+            extensions: Arc::clone(&self.extensions),
             wait_serial: AtomicU64::new(0),
             wait: Mutex::new(None),
             active_prompt_id: AtomicU64::new(prompt_id),
@@ -954,7 +974,8 @@ impl AcpClientEngine {
                 &protocol::request_frame(INITIALIZE_ID, &init_req)?,
             )
             .await?;
-            let init_res = expect_response(&mut stdin, &mut stdout, INITIALIZE_ID, None).await?;
+            let init_res =
+                expect_response(&mut stdin, &mut stdout, INITIALIZE_ID, None, None).await?;
             let capabilities = protocol::parse_initialize_capabilities(&init_res)?;
             if !capabilities.fork {
                 return Err(AdapterError::Unsupported(format!(
@@ -971,7 +992,7 @@ impl AcpClientEngine {
                 .mcp_servers(mcp_servers);
             let fork_id = INITIALIZE_ID + 1;
             process::write_frame(&mut stdin, &protocol::request_frame(fork_id, &fork_req)?).await?;
-            let fork_res = expect_response(&mut stdin, &mut stdout, fork_id, None).await?;
+            let fork_res = expect_response(&mut stdin, &mut stdout, fork_id, None, None).await?;
             protocol::extract_session_id(&fork_res).ok_or_else(|| {
                 AdapterError::Protocol("session/fork response carried no sessionId".to_owned())
             })
@@ -1026,6 +1047,7 @@ async fn establish_session(
     supports_load: bool,
     mcp_servers: &[agent_client_protocol::v1::schema::McpServer],
     handshake_usage: &mut Option<(u64, u64)>,
+    extensions: Option<&Mutex<Vec<AgentExtensionEntry>>>,
 ) -> Result<(String, Option<Value>), AdapterError> {
     match existing_session {
         Some(existing) if supports_resume => {
@@ -1034,7 +1056,14 @@ async fn establish_session(
             let req = ResumeSessionRequest::new(existing.to_owned(), cwd.to_path_buf())
                 .mcp_servers(mcp_servers.to_vec());
             process::write_frame(stdin, &protocol::request_frame(id, &req)?).await?;
-            let result = expect_response(stdin, stdout, id, Some(&mut *handshake_usage)).await?;
+            let result = expect_response(
+                stdin,
+                stdout,
+                id,
+                Some(&mut *handshake_usage),
+                extensions,
+            )
+            .await?;
             Ok((existing.to_owned(), Some(result)))
         }
         Some(existing) if supports_load => {
@@ -1043,7 +1072,14 @@ async fn establish_session(
             let req = LoadSessionRequest::new(existing.to_owned(), cwd.to_path_buf())
                 .mcp_servers(mcp_servers.to_vec());
             process::write_frame(stdin, &protocol::request_frame(id, &req)?).await?;
-            let result = expect_response(stdin, stdout, id, Some(&mut *handshake_usage)).await?;
+            let result = expect_response(
+                stdin,
+                stdout,
+                id,
+                Some(&mut *handshake_usage),
+                extensions,
+            )
+            .await?;
             Ok((existing.to_owned(), Some(result)))
         }
         Some(_) => Err(AdapterError::Unsupported(
@@ -1055,7 +1091,14 @@ async fn establish_session(
             *next_id += 1;
             let req = NewSessionRequest::new(cwd.to_path_buf()).mcp_servers(mcp_servers.to_vec());
             process::write_frame(stdin, &protocol::request_frame(id, &req)?).await?;
-            let result = expect_response(stdin, stdout, id, Some(&mut *handshake_usage)).await?;
+            let result = expect_response(
+                stdin,
+                stdout,
+                id,
+                Some(&mut *handshake_usage),
+                extensions,
+            )
+            .await?;
             let session_id = protocol::extract_session_id(&result).ok_or_else(|| {
                 AdapterError::Protocol("session/new response carried no sessionId".to_owned())
             })?;
@@ -1077,6 +1120,7 @@ async fn apply_session_configuration(
     session_result: &Value,
     context: &SessionConfigContext<'_>,
     handshake_usage: &mut Option<(u64, u64)>,
+    extensions: Option<&Mutex<Vec<AgentExtensionEntry>>>,
 ) -> Result<(), AdapterError> {
     let SessionConfigContext { launch, ctx } = context;
     let modes = protocol::parse_modes(session_result);
@@ -1087,7 +1131,7 @@ async fn apply_session_configuration(
         *next_id += 1;
         let req = SetSessionModeRequest::new(session_id.to_owned(), target_mode.clone());
         process::write_frame(stdin, &protocol::request_frame(id, &req)?).await?;
-        match expect_response(stdin, stdout, id, Some(&mut *handshake_usage)).await {
+        match expect_response(stdin, stdout, id, Some(&mut *handshake_usage), extensions).await {
             Ok(_) => {}
             Err(error @ AdapterError::AuthRequired(_)) => return Err(error),
             Err(error) => {
@@ -1128,17 +1172,19 @@ async fn apply_session_configuration(
             let frame =
                 protocol::set_config_option_frame(id, session_id, &model_opt.id, desired_model);
             process::write_frame(stdin, &frame).await?;
-            let result = match expect_response(stdin, stdout, id, Some(&mut *handshake_usage)).await
-            {
-                Ok(result) => result,
-                Err(error @ AdapterError::AuthRequired(_)) => return Err(error),
-                Err(error) => {
-                    return Err(AdapterError::Protocol(format!(
-                        "{} could not apply model `{desired_model}`: {error}",
-                        launch.provider_id
-                    )));
-                }
-            };
+            let result =
+                match expect_response(stdin, stdout, id, Some(&mut *handshake_usage), extensions)
+                    .await
+                {
+                    Ok(result) => result,
+                    Err(error @ AdapterError::AuthRequired(_)) => return Err(error),
+                    Err(error) => {
+                        return Err(AdapterError::Protocol(format!(
+                            "{} could not apply model `{desired_model}`: {error}",
+                            launch.provider_id
+                        )));
+                    }
+                };
             if let Some(updated) = protocol::parse_config_options(&result) {
                 config_options = updated;
             }
@@ -1173,7 +1219,8 @@ async fn apply_session_configuration(
             let frame =
                 protocol::set_config_option_frame(id, session_id, &effort_opt.id, desired_effort);
             process::write_frame(stdin, &frame).await?;
-            match expect_response(stdin, stdout, id, Some(&mut *handshake_usage)).await {
+            match expect_response(stdin, stdout, id, Some(&mut *handshake_usage), extensions).await
+            {
                 Ok(_) => {}
                 Err(error @ AdapterError::AuthRequired(_)) => return Err(error),
                 Err(error) => {
@@ -1204,17 +1251,61 @@ fn handshake_usage_update(frame: &Value) -> Option<(u64, u64)> {
     }
 }
 
+/// Maps an ACP `available_commands_update` payload into provider-neutral command entries.
+///
+/// The list follows protocol order, strips a leading `/` from command names, skips empty names and
+/// keeps the first occurrence of a duplicated name.
+fn available_command_entries(commands: &[AvailableCommand]) -> Vec<AgentExtensionEntry> {
+    let mut seen = HashSet::new();
+    let mut entries = Vec::new();
+    for command in commands {
+        let name = command.name.strip_prefix('/').unwrap_or(&command.name);
+        if name.is_empty() || !seen.insert(name.to_owned()) {
+            continue;
+        }
+        entries.push(AgentExtensionEntry {
+            kind: AgentExtensionKind::Command,
+            name: name.to_owned(),
+            description: command.description.clone(),
+            source: AgentExtensionSource::Unknown,
+            invocation: format!("/{name}"),
+        });
+    }
+    entries
+}
+
+/// Replaces the cached command list; an empty update clears it.
+fn replace_available_commands(
+    cache: &Mutex<Vec<AgentExtensionEntry>>,
+    commands: &[AvailableCommand],
+) {
+    *cache.lock_or_recover() = available_command_entries(commands);
+}
+
+/// Records a handshake-period `available_commands_update` notification into the shared cache.
+fn capture_handshake_commands(frame: &Value, cache: &Mutex<Vec<AgentExtensionEntry>>) {
+    if frame.get("method").and_then(Value::as_str) != Some(SESSION_UPDATE) {
+        return;
+    }
+    let Some((_, SessionUpdate::AvailableCommandsUpdate(update))) = protocol::session_update(frame)
+    else {
+        return;
+    };
+    replace_available_commands(cache, &update.available_commands);
+}
+
 /// Reads frames until the response answering `id` arrives and returns its `result`.
 ///
 /// Reverse requests that arrive during the handshake are answered immediately so a conforming
 /// agent never waits forever on a client that has not started its streaming reader yet. A
-/// `session/update` notification carrying `usage_update` is recorded into `usage` instead of being
-/// dropped, because no streaming reader is running while the handshake is in flight.
+/// `session/update` notification carrying `usage_update` is recorded into `usage` and one carrying
+/// `available_commands_update` into `commands`, because neither streaming reader exists yet.
 async fn expect_response(
     stdin: &mut ChildStdin,
     stdout: &mut BufReader<ChildStdout>,
     id: u64,
     mut usage: Option<&mut Option<(u64, u64)>>,
+    commands: Option<&Mutex<Vec<AgentExtensionEntry>>>,
 ) -> Result<Value, AdapterError> {
     loop {
         let Some(line) = process::read_line(stdout)
@@ -1236,6 +1327,9 @@ async fn expect_response(
                 && let Some(slot) = usage.as_deref_mut()
             {
                 *slot = Some(update);
+            }
+            if let Some(cache) = commands {
+                capture_handshake_commands(&frame, cache);
             }
             if let Some(raw_id) = frame.get("id").cloned() {
                 let method = frame.get("method").and_then(Value::as_str).unwrap_or("");
@@ -1885,9 +1979,10 @@ async fn apply_update(
                 }
             }
         }
-        SessionUpdate::AvailableCommandsUpdate(_)
-        | SessionUpdate::CurrentModeUpdate(_)
-        | SessionUpdate::ConfigOptionUpdate(_) => {
+        SessionUpdate::AvailableCommandsUpdate(update) => {
+            replace_available_commands(&runtime.extensions, &update.available_commands);
+        }
+        SessionUpdate::CurrentModeUpdate(_) | SessionUpdate::ConfigOptionUpdate(_) => {
             // Valid ACP session-state notifications with no dedicated normalized event yet.
         }
         _ => {}

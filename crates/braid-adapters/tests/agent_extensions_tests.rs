@@ -78,6 +78,63 @@ fn claude_lists_user_and_project_skills_and_commands() {
 }
 
 #[test]
+fn claude_sdk_lists_the_same_skills_commands_and_invocation_as_claude() {
+    let home = TempDir::new().expect("home");
+    let project = TempDir::new().expect("project");
+    write(
+        home.path(),
+        ".claude/skills/bro/SKILL.md",
+        &skill("bro", "Restate the last message."),
+    );
+    write(
+        home.path(),
+        ".claude/commands/review.md",
+        &command("Review the diff."),
+    );
+    write(
+        project.path(),
+        ".claude/skills/overlap/SKILL.md",
+        &skill("overlap", "Project skill."),
+    );
+    write(
+        home.path(),
+        ".claude/commands/overlap.md",
+        &command("User command."),
+    );
+    write(
+        project.path(),
+        ".claude/commands/team/deploy.md",
+        &command("Deploy the app."),
+    );
+
+    let claude = list_agent_extensions("claude", Some(project.path()), Some(home.path()));
+    let sdk = list_agent_extensions("claude_sdk", Some(project.path()), Some(home.path()));
+
+    assert!(sdk.supported);
+    assert_eq!(sdk, claude);
+    let names: Vec<&str> = sdk
+        .extensions
+        .iter()
+        .map(|entry| entry.name.as_str())
+        .collect();
+    assert_eq!(names, vec!["bro", "overlap", "review", "team:deploy"]);
+    let overlap = sdk
+        .extensions
+        .iter()
+        .find(|entry| entry.name == "overlap")
+        .expect("overlap entry");
+    assert_eq!(overlap.kind, AgentExtensionKind::Skill);
+    assert_eq!(overlap.invocation, "/overlap");
+    let deploy = sdk
+        .extensions
+        .iter()
+        .find(|entry| entry.name == "team:deploy")
+        .expect("nested command");
+    assert_eq!(deploy.kind, AgentExtensionKind::Command);
+    assert_eq!(deploy.invocation, "/team:deploy");
+}
+
+#[test]
 fn claude_does_not_read_the_shared_agents_directory() {
     let home = TempDir::new().expect("home");
     let project = TempDir::new().expect("project");
@@ -116,7 +173,7 @@ fn claude_prefers_a_user_skill_over_the_project_copy() {
 }
 
 #[test]
-fn codex_uses_agents_skills_and_custom_prompts() {
+fn codex_uses_agents_skills_and_ignores_legacy_prompts() {
     let home = TempDir::new().expect("home");
     let project = TempDir::new().expect("project");
     write(
@@ -148,14 +205,12 @@ fn codex_uses_agents_skills_and_custom_prompts() {
         .iter()
         .map(|entry| entry.name.as_str())
         .collect();
-    assert_eq!(names, vec!["bro", "repo", "draftpr"]);
+    assert_eq!(names, vec!["bro", "repo"]);
     assert_eq!(list.extensions[0].invocation, "$bro");
     assert_eq!(list.extensions[1].invocation, "$repo");
-    assert_eq!(list.extensions[2].invocation, "/prompts:draftpr");
-    assert_eq!(list.extensions[2].source, AgentExtensionSource::User);
     assert!(
-        !list.extensions.iter().any(|entry| entry.name == "ignored"),
-        "Codex scans only top-level prompt files"
+        !list.extensions.iter().any(|entry| entry.name == "draftpr"),
+        "legacy .codex/prompts commands must not be discovered"
     );
 }
 

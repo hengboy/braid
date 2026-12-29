@@ -22,7 +22,9 @@ use braid_protocol::error::ErrorCode;
 use braid_protocol::host::{
     ModelDescriptor, ProviderCapabilities, ProviderHealth, ProviderSummary,
 };
-use braid_protocol::http::{IssueSummary, PullRequestRecord, PullRequestSummary};
+use braid_protocol::http::{
+    AgentExtensionEntry, IssueSummary, PullRequestRecord, PullRequestSummary,
+};
 use braid_protocol::rpc::{ProviderUpdateCheck, ProviderUpdateStart, UpdateJob};
 use serde::{Deserialize, Serialize};
 
@@ -475,6 +477,15 @@ pub trait ProviderAdapter: Send + Sync {
 
     /// Capability bits negotiated with clients for this provider.
     fn capabilities(&self) -> ProviderCapabilities;
+
+    /// Skill and command extensions the adapter learned through its provider protocol.
+    ///
+    /// Static on-disk discovery answers the host HTTP route; adapters that receive dynamic
+    /// extension lists at runtime (such as ACP `available_commands_update`) return them here so
+    /// the route can merge both sources. Adapters with no protocol channel keep the empty default.
+    fn agent_extensions(&self) -> Vec<AgentExtensionEntry> {
+        Vec::new()
+    }
 
     /// Probe installation and authentication without starting a turn.
     async fn probe_health(&self) -> ProviderHealth;

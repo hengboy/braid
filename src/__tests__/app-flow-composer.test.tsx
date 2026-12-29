@@ -439,7 +439,7 @@ describe("composer model cascade", () => {
     expect(storedThread()).toEqual(before);
 
     const composer = screen.getByPlaceholderText(
-      "Ask anything, @ for skills and commands",
+      "Ask anything, @ to mention, / for skills and commands",
     );
     await user.type(composer, "use this model");
     fireEvent.keyDown(composer, { key: "Enter" });
@@ -796,7 +796,7 @@ describe("composer model cascade", () => {
   it("ac009_a_ready_descriptor_dispatches_no_mount_refresh", async () => {
     const client = renderCascade();
     await screen.findByPlaceholderText(
-      "Ask anything, @ for skills and commands",
+      "Ask anything, @ to mention, / for skills and commands",
     );
     await act(async () => {
       await Promise.resolve();
@@ -1076,7 +1076,7 @@ describe("composer model cascade", () => {
     await user.click(within(efforts).getByRole("option", { name: "High" }));
     expect(modelTrigger()).toHaveTextContent("High");
     const composer = screen.getByPlaceholderText(
-      "Ask anything, @ for skills and commands",
+      "Ask anything, @ to mention, / for skills and commands",
     );
     await user.type(composer, "first");
     await user.click(screen.getByRole("button", { name: "Send" }));
@@ -1102,7 +1102,7 @@ describe("composer model cascade", () => {
     await user.click(within(efforts2).getByRole("option", { name: "Medium" }));
     expect(modelTrigger()).toHaveTextContent("Medium");
     const secondComposer = await screen.findByPlaceholderText(
-      "Ask anything, @ for skills and commands",
+      "Ask anything, @ to mention, / for skills and commands",
     );
     await user.type(secondComposer, "second");
     await user.click(screen.getByRole("button", { name: "Send" }));
@@ -1862,7 +1862,7 @@ describe("Step 3 draft landing and composer context", () => {
       ).toHaveTextContent("No Project"),
     );
     const composer = within(workspace).getByPlaceholderText(
-      "Ask anything, @ for skills and commands",
+      "Ask anything, @ to mention, / for skills and commands",
     );
     await user.type(composer, "hello from draft");
     fireEvent.keyDown(composer, { key: "Enter" });
@@ -1892,7 +1892,9 @@ describe("Step 3 draft landing and composer context", () => {
       name: createdThread?.title ?? "Auth refactor",
     });
     const detailComposer = within(detailWorkspace)
-      .getByPlaceholderText("Ask anything, @ for skills and commands")
+      .getByPlaceholderText(
+        "Ask anything, @ to mention, / for skills and commands",
+      )
       .closest("form") as HTMLElement;
     // The fake host does not persist a turn for the first message, so the
     // created detail is still a fresh thread: its context bar stays visible,
@@ -1930,7 +1932,7 @@ describe("Step 3 draft landing and composer context", () => {
       ).toHaveTextContent("No Project"),
     );
     const composer = within(workspace).getByPlaceholderText(
-      "Ask anything, @ for skills and commands",
+      "Ask anything, @ to mention, / for skills and commands",
     );
     await user.type(composer, "keep this text");
     fireEvent.keyDown(composer, { key: "Enter" });
@@ -2008,7 +2010,7 @@ describe("Step 3 draft landing and composer context", () => {
       ).toHaveTextContent("No Project"),
     );
     const composer = within(workspace).getByPlaceholderText(
-      "Ask anything, @ for skills and commands",
+      "Ask anything, @ to mention, / for skills and commands",
     );
     await user.type(composer, "keep me");
     fireEvent.keyDown(composer, { key: "Enter" });
@@ -2441,7 +2443,7 @@ describe("composer defaults restore and persistence", () => {
     );
     await user.click(await screen.findByRole("option", { name: "braid" }));
     const input = screen.getByPlaceholderText(
-      "Ask anything, @ for skills and commands",
+      "Ask anything, @ to mention, / for skills and commands",
     );
     await user.type(input, "persist my posture");
     fireEvent.keyDown(input, { key: "Enter" });
@@ -2653,8 +2655,9 @@ describe("project New Thread draft reuse", () => {
     expect(dispatched(client, "thread_create")).toHaveLength(0);
     await waitFor(() =>
       expect(
-        screen.getByPlaceholderText("Ask anything, @ for skills and commands")
-          .textContent,
+        screen.getByPlaceholderText(
+          "Ask anything, @ to mention, / for skills and commands",
+        ).textContent,
       ).toBe("newer draft"),
     );
   });
@@ -2680,7 +2683,7 @@ describe("project New Thread draft reuse", () => {
 
     await clickProjectNewThread(user, "braid");
     const composer = await screen.findByPlaceholderText(
-      "Ask anything, @ for skills and commands",
+      "Ask anything, @ to mention, / for skills and commands",
     );
     await user.type(composer, "keep this draft");
     await chooseClaudeSonnetHigh(user);
@@ -2690,7 +2693,7 @@ describe("project New Thread draft reuse", () => {
     await clickProjectNewThread(user, "braid");
 
     const restored = await screen.findByPlaceholderText(
-      "Ask anything, @ for skills and commands",
+      "Ask anything, @ to mention, / for skills and commands",
     );
     expect(restored.textContent).toBe("keep this draft");
     const model = screen.getByRole("button", { name: "Models" });
@@ -2737,26 +2740,26 @@ describe("per-conversation composer retention", () => {
 
     await openThread("Alpha");
     const alpha = await screen.findByPlaceholderText(
-      "Ask anything, @ for skills and commands",
+      "Ask anything, @ to mention, / for skills and commands",
     );
     await user.type(alpha, "unsent alpha");
 
     await user.click(screen.getByRole("button", { name: "Beta" }));
     const beta = await screen.findByPlaceholderText(
-      "Ask anything, @ for skills and commands",
+      "Ask anything, @ to mention, / for skills and commands",
     );
     expect(beta.textContent).toBe("");
     await user.type(beta, "unsent beta");
 
     await user.click(screen.getByRole("button", { name: "Alpha" }));
     const restoredAlpha = await screen.findByPlaceholderText(
-      "Ask anything, @ for skills and commands",
+      "Ask anything, @ to mention, / for skills and commands",
     );
     expect(restoredAlpha.textContent).toBe("unsent alpha");
 
     await user.click(screen.getByRole("button", { name: "Beta" }));
     const restoredBeta = await screen.findByPlaceholderText(
-      "Ask anything, @ for skills and commands",
+      "Ask anything, @ to mention, / for skills and commands",
     );
     expect(restoredBeta.textContent).toBe("unsent beta");
   });
@@ -2778,7 +2781,7 @@ describe("per-conversation composer retention", () => {
     renderApp(client);
 
     const draft = await screen.findByPlaceholderText(
-      "Ask anything, @ for skills and commands",
+      "Ask anything, @ to mention, / for skills and commands",
     );
     await user.type(draft, "unsent home draft");
 
@@ -2786,7 +2789,7 @@ describe("per-conversation composer retention", () => {
     await startNoProjectDraft(user);
 
     const restored = await screen.findByPlaceholderText(
-      "Ask anything, @ for skills and commands",
+      "Ask anything, @ to mention, / for skills and commands",
     );
     expect(restored.textContent).toBe("unsent home draft");
   });
@@ -2864,7 +2867,7 @@ describe("per-conversation composer retention", () => {
     await screen.findByLabelText("Project");
     await chooseLabelledOption(user, /^project$/i, /braid/i);
     const draft = await screen.findByPlaceholderText(
-      "Ask anything, @ for skills and commands",
+      "Ask anything, @ to mention, / for skills and commands",
     );
     await user.type(draft, "unsent branch draft");
 
@@ -2959,7 +2962,7 @@ describe("per-conversation composer retention", () => {
 
     await openThread("Empty draft");
     const composer = await screen.findByPlaceholderText(
-      "Ask anything, @ for skills and commands",
+      "Ask anything, @ to mention, / for skills and commands",
     );
     await user.type(composer, "unsent empty thread");
 
@@ -2978,7 +2981,7 @@ describe("per-conversation composer retention", () => {
     );
     await screen.findByRole("heading", { name: "Auth refactor" });
     const moved = await screen.findByPlaceholderText(
-      "Ask anything, @ for skills and commands",
+      "Ask anything, @ to mention, / for skills and commands",
     );
     await waitFor(() => expect(moved.textContent).toBe("unsent empty thread"));
 
@@ -2986,7 +2989,7 @@ describe("per-conversation composer retention", () => {
       await screen.findByRole("button", { name: "Empty draft" }),
     );
     const emptied = await screen.findByPlaceholderText(
-      "Ask anything, @ for skills and commands",
+      "Ask anything, @ to mention, / for skills and commands",
     );
     await waitFor(() => expect(emptied.textContent).toBe(""));
   });
@@ -3011,7 +3014,7 @@ describe("per-conversation composer retention", () => {
     const mounted = renderApp(first);
     await openThread("Alpha");
     const composer = await screen.findByPlaceholderText(
-      "Ask anything, @ for skills and commands",
+      "Ask anything, @ to mention, / for skills and commands",
     );
     await user.type(composer, "unsent draft");
 
@@ -3030,7 +3033,7 @@ describe("per-conversation composer retention", () => {
     renderApp(second);
     await openThread("Alpha");
     const restored = await screen.findByPlaceholderText(
-      "Ask anything, @ for skills and commands",
+      "Ask anything, @ to mention, / for skills and commands",
     );
     expect(restored.textContent).toBe("unsent draft");
     expect(

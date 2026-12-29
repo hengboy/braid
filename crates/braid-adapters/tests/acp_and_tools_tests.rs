@@ -18,6 +18,7 @@ use braid_core::ports::{
 use braid_protocol::domain::{
     ApprovalDecision, ApprovalKind, InteractionMode, PermissionMode, ToolCallStatus, UserMessage,
 };
+use braid_protocol::http::{AgentExtensionKind, AgentExtensionSource};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
@@ -113,6 +114,52 @@ fn title_fixture(dir: &Path) -> PathBuf {
     );
     let path = dir.join("fake_acp_title.mjs");
     std::fs::write(&path, patched).expect("write title fixture");
+    path
+}
+
+/// Writes a temporary copy of the fake agent that reports an `available_commands_update` before
+/// the `session/new` response resolves, and optionally clears it during the prompt.
+fn available_commands_fixture(dir: &Path, clear_during_prompt: bool) -> PathBuf {
+    let source = std::fs::read_to_string(fixture()).expect("read fake acp agent");
+    let anchor = r#"    activeSession = SESSION;
+    reply(msg.id, { sessionId: activeSession });"#;
+    assert!(
+        source.contains(anchor),
+        "fixture session/new anchor changed"
+    );
+    let mut patched = source.replace(
+        anchor,
+        &format!(
+            "    activeSession = SESSION;\n    update({{\n      sessionUpdate: \
+             \"available_commands_update\",\n      availableCommands: [\n        {{ name: \
+             \"create_plan\", description: \"Create a plan.\" }},\n        {{ name: \
+             \"/research_codebase\", description: \"Research the codebase.\" }},\n        {{ \
+             name: \"create_plan\", description: \"Duplicate ignored.\" }},\n        {{ name: \
+             \"\", description: \"Empty ignored.\" }},\n      ],\n    }});\n{anchor}"
+        ),
+    );
+    if clear_during_prompt {
+        let prompt_anchor = r#"    promptId = msg.id;
+    log({ prompt_blocks: msg.params?.prompt ?? [] });"#;
+        assert!(
+            patched.contains(prompt_anchor),
+            "fixture session/prompt anchor changed"
+        );
+        patched = patched.replace(
+            prompt_anchor,
+            &format!(
+                "{prompt_anchor}\n    update({{ sessionUpdate: \"available_commands_update\", \
+                 availableCommands: [] }});"
+            ),
+        );
+    }
+    let name = if clear_during_prompt {
+        "fake_acp_commands_clear.mjs"
+    } else {
+        "fake_acp_commands.mjs"
+    };
+    let path = dir.join(name);
+    std::fs::write(&path, patched).expect("write commands fixture");
     path
 }
 
@@ -384,6 +431,76 @@ async fn acp_advertises_only_supervised_and_full_access_permission_modes() {
     assert_eq!(
         capabilities.permission_modes,
         vec![PermissionMode::Supervised, PermissionMode::FullAccess]
+    );
+    assert!(capabilities.supports_agent_extensions);
+}
+
+#[tokio::test]
+async fn acp_captures_available_commands_during_handshake() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let log = dir.path().join("commands.log");
+    let script = available_commands_fixture(dir.path(), false);
+    let acp = AcpAdapter::new(
+        "acp-fake",
+        AcpAgentConfig {
+            agent_id: "fake-acp".to_owned(),
+            command: "node".to_owned(),
+            args: vec![script.to_string_lossy().into_owned()],
+        },
+    );
+    let mut turn_ctx = ctx(dir.path(), &log);
+    turn_ctx
+        .env
+        .push(("FAKE_ACP_SKIP_TOOL".to_owned(), "1".to_owned()));
+    let (_handle, events) = turn_with(&acp, turn_ctx, None).await;
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, NormalizedAgentEvent::TurnCompleted { .. })),
+        "turn must complete: {events:?}"
+    );
+
+    let entries = acp.agent_extensions();
+    assert_eq!(entries.len(), 2, "{entries:?}");
+    assert_eq!(entries[0].kind, AgentExtensionKind::Command);
+    assert_eq!(entries[0].name, "create_plan");
+    assert_eq!(entries[0].description, "Create a plan.");
+    assert_eq!(entries[0].source, AgentExtensionSource::Unknown);
+    assert_eq!(entries[0].invocation, "/create_plan");
+    assert_eq!(entries[1].kind, AgentExtensionKind::Command);
+    assert_eq!(entries[1].name, "research_codebase");
+    assert_eq!(entries[1].description, "Research the codebase.");
+    assert_eq!(entries[1].source, AgentExtensionSource::Unknown);
+    assert_eq!(entries[1].invocation, "/research_codebase");
+}
+
+#[tokio::test]
+async fn acp_empty_available_commands_update_clears_the_cache() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let log = dir.path().join("commands-clear.log");
+    let script = available_commands_fixture(dir.path(), true);
+    let acp = AcpAdapter::new(
+        "acp-fake",
+        AcpAgentConfig {
+            agent_id: "fake-acp".to_owned(),
+            command: "node".to_owned(),
+            args: vec![script.to_string_lossy().into_owned()],
+        },
+    );
+    let mut turn_ctx = ctx(dir.path(), &log);
+    turn_ctx
+        .env
+        .push(("FAKE_ACP_SKIP_TOOL".to_owned(), "1".to_owned()));
+    let (_handle, events) = turn_with(&acp, turn_ctx, None).await;
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, NormalizedAgentEvent::TurnCompleted { .. })),
+        "turn must complete: {events:?}"
+    );
+    assert!(
+        acp.agent_extensions().is_empty(),
+        "empty available_commands_update must clear commands"
     );
 }
 

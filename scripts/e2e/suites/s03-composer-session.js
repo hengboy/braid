@@ -1,7 +1,7 @@
 // S03 — Composer and session.
 //
 // The composer cascade, the local branch picker, draft input behaviour (newline
-// continuation, reload recovery, @ pills, attachments) and the Local
+// continuation, reload recovery, slash pills, attachments) and the Local
 // Permissions popover. The cascade and branch assertions are ported from the
 // proven pure-browser profile; the permission popover is driven through its
 // current dialog contract (`button[aria-pressed]` rows) because the shared
@@ -36,7 +36,7 @@ import { defineCase, defineSuite } from "../suite-context.js";
 
 const LONG_MODEL =
   "GPT-6 Codex Max Preview (2026-11-15, long-context agentic reasoning build)";
-const SKILL_TOKEN = "@skill:e2e-skill";
+const SKILL_TOKEN = "/e2e-skill";
 const PNG_PIXEL = Buffer.from(
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
   "base64",
@@ -72,7 +72,7 @@ async function composerText(locator) {
   });
 }
 
-/** Writes a project-scoped Codex skill the @ menu can list. */
+/** Writes a project-scoped Codex skill the / menu can list. */
 function writeSkillProject(projectsRoot) {
   const root = path.join(projectsRoot, "skill-project");
   const skillDir = path.join(root, ".agents", "skills", "e2e-skill");
@@ -82,7 +82,7 @@ function writeSkillProject(projectsRoot) {
     [
       "---",
       "name: e2e-skill",
-      "description: Deterministic @-menu skill for the browser E2E suites",
+      "description: Deterministic /-menu skill for the browser E2E suites",
       "---",
       "",
       "Skill body used by the S03 composer case.",
@@ -90,6 +90,23 @@ function writeSkillProject(projectsRoot) {
     ].join("\n"),
   );
   return root;
+}
+
+/** Writes a legacy Codex prompt command that must never be discovered. */
+function writeLegacyCodexPrompt(home) {
+  const promptsDir = path.join(home, ".codex", "prompts");
+  mkdirSync(promptsDir, { recursive: true });
+  writeFileSync(
+    path.join(promptsDir, "e2e-skill.md"),
+    [
+      "---",
+      "description: Legacy Codex prompt command that must not be listed",
+      "---",
+      "",
+      "Legacy prompt body used by the S03 composer case.",
+      "",
+    ].join("\n"),
+  );
 }
 
 /** Reads the locator of the composer permission trigger. */
@@ -470,11 +487,12 @@ export default defineSuite({
     defineCase({
       id: "S03-C03",
       title:
-        "Composer newline continuation, draft recovery, @ pills and attachments",
+        "Composer newline continuation, draft recovery, slash pills and attachments",
       tags: ["composer", "attachments"],
       async run(ctx) {
         const page = await ensureBaseline(ctx);
         const skillRoot = writeSkillProject(ctx.sandbox.projectsRoot);
+        writeLegacyCodexPrompt(ctx.sandbox.home);
         await createProjectThroughUi(page, "skill-project", skillRoot);
         await newDraftThread(page);
         const textbox = page.getByRole("textbox", { name: "Message" });
@@ -565,7 +583,7 @@ export default defineSuite({
 
         await ctx.step(
           "S03-C03-S03",
-          "An @ shortcut becomes one atomic composer pill",
+          "A / shortcut becomes one atomic composer pill",
           async ({ check }) => {
             await selectCodexModel(page);
             await page.keyboard.press("Escape");
@@ -575,28 +593,34 @@ export default defineSuite({
               .catch(() => undefined);
             await textbox.fill("");
             await textbox.click();
-            await page.keyboard.type("@");
+            await page.keyboard.type("/");
             const menu = page.getByRole("listbox", {
               name: "Skills and commands",
             });
             await menu.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
-            const option = menu
-              .getByRole("option")
-              .filter({ hasText: SKILL_TOKEN });
+            const option = menu.getByRole("option", {
+              name: /\/e2e-skill · Skill/,
+            });
             await option.waitFor({
               state: "visible",
               timeout: DEFAULT_TIMEOUT,
             });
+            check(
+              (await menu
+                .getByRole("option", { name: /\/e2e-skill · Command/ })
+                .count()) === 0,
+              "Legacy Codex prompt commands must not appear in the slash menu.",
+            );
             await option.click();
             const pill = page.locator(`[data-token="${SKILL_TOKEN}"]`);
             await pill.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
             check(
               (await pill.getAttribute("data-extension-kind")) === "skill",
-              "The @ pill lost its extension kind.",
+              "The / pill lost its extension kind.",
             );
             check(
               (await pill.getAttribute("data-token")) === SKILL_TOKEN,
-              "The @ pill does not serialize the skill token.",
+              "The / pill does not serialize the skill token.",
             );
           },
         );
@@ -683,6 +707,134 @@ export default defineSuite({
               (await readDownload(file)).includes("plain preview body"),
               "The downloaded attachment body was empty.",
             );
+          },
+        );
+
+        await ctx.step(
+          "S03-C03-S05",
+          "Slash rules separate paths, inline skills, hidden legacy Codex prompts and the @ menu",
+          async ({ check }) => {
+            await textbox.fill("");
+            await textbox.click();
+            await page.keyboard.type("/Users/me/notes.md");
+            await page.waitForFunction(
+              () =>
+                document.querySelector(
+                  '[role="listbox"][aria-label="Skills and commands"]',
+                ) === null,
+              undefined,
+              { timeout: DEFAULT_TIMEOUT },
+            );
+            check(
+              (await page
+                .getByRole("listbox", { name: "Skills and commands" })
+                .count()) === 0,
+              "A path-like slash token must not open the slash menu.",
+            );
+
+            await textbox.fill("");
+            await textbox.click();
+            await page.keyboard.type("please /");
+            const inlineMenu = page.getByRole("listbox", {
+              name: "Skills and commands",
+            });
+            await inlineMenu.waitFor({
+              state: "visible",
+              timeout: DEFAULT_TIMEOUT,
+            });
+            check(
+              (await inlineMenu
+                .getByRole("option", { name: /\/e2e-skill · Skill/ })
+                .count()) === 1,
+              "An inline slash menu must offer the skill.",
+            );
+            check(
+              (await inlineMenu
+                .getByRole("option", { name: /\/e2e-skill · Command/ })
+                .count()) === 0,
+              "Legacy Codex prompt commands must not appear in the slash menu.",
+            );
+            await page.keyboard.press("Escape");
+
+            await textbox.fill("");
+            await textbox.click();
+            await page.keyboard.type("@");
+            const mentionMenu = page.getByRole("listbox", {
+              name: "Skills and commands",
+            });
+            await mentionMenu.waitFor({
+              state: "visible",
+              timeout: DEFAULT_TIMEOUT,
+            });
+            check(
+              (await mentionMenu
+                .getByRole("option")
+                .filter({ hasText: SKILL_TOKEN })
+                .count()) === 0,
+              "The @ menu must not list slash skills or commands.",
+            );
+            await page.keyboard.press("Escape");
+            await textbox.fill("");
+          },
+        );
+
+        await ctx.step(
+          "S03-C03-S06",
+          "Slash skill selection and manual default send the provider-native invocation",
+          async ({ check }) => {
+            await textbox.fill("");
+            await textbox.click();
+            await page.keyboard.type("/");
+            const slashMenu = page.getByRole("listbox", {
+              name: "Skills and commands",
+            });
+            await slashMenu.waitFor({
+              state: "visible",
+              timeout: DEFAULT_TIMEOUT,
+            });
+            check(
+              (await slashMenu
+                .getByRole("option", { name: /\/e2e-skill · Skill/ })
+                .count()) === 1 &&
+                (await slashMenu
+                  .getByRole("option", { name: /\/e2e-skill · Command/ })
+                  .count()) === 0,
+              "A line-start slash menu must list the Codex skill and hide legacy prompt commands.",
+            );
+
+            const beforeSkill = await helloCount(page);
+            await slashMenu
+              .getByRole("option", { name: /\/e2e-skill · Skill/ })
+              .click();
+            const skillPill = page.locator(
+              '[data-token="/e2e-skill"][data-extension-kind="skill"]',
+            );
+            await skillPill.waitFor({
+              state: "visible",
+              timeout: DEFAULT_TIMEOUT,
+            });
+            await textbox.press("Enter");
+            await waitHello(page, beforeSkill + 1);
+            await waitForThreadIdle(page);
+
+            await textbox.fill("");
+            await textbox.click();
+            await page.keyboard.type("/e2e-skill");
+            await page
+              .getByRole("listbox", { name: "Skills and commands" })
+              .waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+            await page.keyboard.press("Escape");
+            const manualPill = page.locator(
+              '[data-token="/e2e-skill"][data-extension-kind="skill"]',
+            );
+            await manualPill.waitFor({
+              state: "visible",
+              timeout: DEFAULT_TIMEOUT,
+            });
+            const beforeManual = await helloCount(page);
+            await textbox.press("Enter");
+            await waitHello(page, beforeManual + 1);
+            await waitForThreadIdle(page);
           },
         );
       },

@@ -942,6 +942,7 @@ impl ProviderAdapter for ClaudeSdkBridgeAdapter {
             supports_active_approval: true,
             supports_queued_messages: true,
             supports_subagent_events: true,
+            supports_agent_extensions: true,
             permission_modes: vec![PermissionMode::Supervised, PermissionMode::FullAccess],
             ..ProviderCapabilities::default()
         }

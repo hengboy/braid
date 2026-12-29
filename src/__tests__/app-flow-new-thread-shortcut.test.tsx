@@ -102,7 +102,9 @@ describe("App new thread shortcut", () => {
     );
 
     await user.type(
-      screen.getByPlaceholderText("Ask anything, @ for skills and commands"),
+      screen.getByPlaceholderText(
+        "Ask anything, @ to mention, / for skills and commands",
+      ),
       "shortcut draft",
     );
     await user.click(screen.getByRole("button", { name: "Send" }));

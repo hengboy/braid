@@ -221,8 +221,10 @@ role/run 线协议与数据库命名以及旧的 role 提及语法全部移除�
 `0042_agent_team_v5.sql` 重命名 profile/worker 表，并新增 `proj_agent_team_worker_turns`、
 `proj_agent_team_playbook_runs` 以及通用宿主的 `proj_thread_artifacts` 表。
 
-- **撰写器提及与快速派发。** `@` 菜单按固定顺序列出 Team Agents、Playbooks、Agent Workers、
-  Artifacts & Files 与用分隔带隔离的 Skills & Commands。行首 `@<agent>` 携带编辑后的 Task Packet
+- **撰写器提及与快速派发。** `@` 菜单列出 Team Agents、Playbooks、Agent Workers、
+  Artifacts & Files 与 Plugin Mentions；技能与命令改由 `/` 斜杠菜单以裸 `/name` 令牌调用（命令仅
+  在行首、技能可行内调用、路径样斜杠文本不触发，按所选类型执行且手动输入 `/name` 默认技能，发送
+  时展开为各 provider 原生调用，并包含动态 ACP 协议命令）。行首 `@<agent>` 携带编辑后的 Task Packet
   （上下文复选、引擎覆盖、隔离模式、读写范围、验证命令）快速派发 Agent Worker，保留草稿附件并在
   Main Session 记录轻量委派轮次；行首 `@<playbook>` 启动 playbook；行首 `@worker:<short_id>` 对
   运行中 Worker steer 或对终态 Worker 发送 follow-up；行内提及仍作为普通 Main Session 消息处理，

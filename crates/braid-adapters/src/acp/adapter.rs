@@ -22,6 +22,7 @@ use braid_protocol::domain::{ApprovalDecision, PermissionMode};
 use braid_protocol::host::{
     ModelDescriptor, ProviderCapabilities, ProviderHealth, ProviderHealthStatus,
 };
+use braid_protocol::http::AgentExtensionEntry;
 use tokio::sync::mpsc;
 
 use crate::acp::browser_mcp::{self, BrowserMcpBinding};
@@ -104,9 +105,14 @@ impl ProviderAdapter for AcpAdapter {
             supports_plan_mode: false,
             supports_session_resume: discovered.is_some_and(|caps| caps.can_resume()),
             supports_session_fork: discovered.is_some_and(|caps| caps.fork),
+            supports_agent_extensions: true,
             permission_modes: vec![PermissionMode::Supervised, PermissionMode::FullAccess],
             ..ProviderCapabilities::default()
         }
+    }
+
+    fn agent_extensions(&self) -> Vec<AgentExtensionEntry> {
+        self.engine.cached_agent_extensions()
     }
 
     async fn probe_health(&self) -> ProviderHealth {

@@ -2291,7 +2291,7 @@ describe("review workbench, queue and attachments", () => {
       fireEvent.scroll(timeline);
 
       const composer = screen.getByPlaceholderText(
-        "Ask anything, @ for skills and commands",
+        "Ask anything, @ to mention, / for skills and commands",
       );
       await user.type(composer, "follow up{Enter}");
       await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1));
@@ -2473,11 +2473,12 @@ describe("review workbench, queue and attachments", () => {
 
     const first = renderWorkspace();
     const composer = screen.getByLabelText("Message");
-    await user.type(composer, "keep this @rev");
+    await user.type(composer, "/rev");
     const list = await screen.findByRole("listbox", {
       name: "Skills and commands",
     });
-    await user.click(within(list).getByRole("option", { name: /review/i }));
+    await user.click(within(list).getByRole("option", { name: /\/review/ }));
+    await user.type(composer, "keep this");
     await user.upload(
       screen.getByLabelText("Attach file to message"),
       new File(["body"], "notes.txt", { type: "text/plain" }),
@@ -2505,9 +2506,7 @@ describe("review workbench, queue and attachments", () => {
     const restored = screen.getByLabelText("Message");
     await waitFor(() => expect(restored.textContent).toContain("keep this"));
     expect(screen.getByTitle("notes.txt")).toBeInTheDocument();
-    expect(
-      document.querySelector('[data-token="@command:review"]'),
-    ).not.toBeNull();
+    expect(document.querySelector('[data-token="/review"]')).not.toBeNull();
     expect(
       screen.getByRole("button", { name: "Local Permissions" }),
     ).toHaveTextContent("Full Access");
@@ -2523,7 +2522,7 @@ describe("review workbench, queue and attachments", () => {
       invocation: "$bro",
     };
     writeThreadInput("thread-1", {
-      text: "seeded draft @skill:bro",
+      text: "seeded draft /bro",
       attachments: [attachment],
       selectedExtensions: [extension],
       providerId: "codex",
@@ -2594,7 +2593,7 @@ describe("review workbench, queue and attachments", () => {
     const restored = screen.getByLabelText("Message");
     await waitFor(() => expect(restored.textContent).toContain("seeded draft"));
     expect(screen.getByTitle("notes.txt")).toBeInTheDocument();
-    expect(document.querySelector('[data-token="@skill:bro"]')).not.toBeNull();
+    expect(document.querySelector('[data-token="/bro"]')).not.toBeNull();
     await waitFor(() =>
       expect(screen.getByRole("button", { name: "Models" })).toHaveTextContent(
         "High",
@@ -4189,7 +4188,7 @@ describe("review workbench, queue and attachments", () => {
       />,
     );
     const composer = screen.getByPlaceholderText(
-      "Ask anything, @ for skills and commands",
+      "Ask anything, @ to mention, / for skills and commands",
     );
     await user.type(composer, "first line{Shift>}{Enter}{/Shift}second line");
     expect(composer.textContent).toBe("first line\nsecond line");
@@ -4214,7 +4213,7 @@ describe("review workbench, queue and attachments", () => {
     );
     expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
     const composer = screen.getByPlaceholderText(
-      "Ask anything, @ for skills and commands",
+      "Ask anything, @ to mention, / for skills and commands",
     );
     fireEvent.keyDown(composer, { key: "Enter" });
     expect(onSubmit).not.toHaveBeenCalled();
@@ -4233,7 +4232,7 @@ describe("review workbench, queue and attachments", () => {
     );
     expect(screen.getByRole("button", { name: "Send" })).toBeEnabled();
     const composer = screen.getByPlaceholderText(
-      "Ask anything, @ for skills and commands",
+      "Ask anything, @ to mention, / for skills and commands",
     );
     await user.type(composer, "continue after finish{Enter}");
     expect(onSubmit).toHaveBeenCalledTimes(1);
@@ -5733,7 +5732,8 @@ describe("Step 8 composer references and partial batch results", () => {
     localStorage.clear();
   });
 
-  const composerPlaceholder = "Ask anything, @ for skills and commands";
+  const composerPlaceholder =
+    "Ask anything, @ to mention, / for skills and commands";
 
   function arrangementRow(
     threadId: string,

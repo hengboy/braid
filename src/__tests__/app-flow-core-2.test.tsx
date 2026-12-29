@@ -143,7 +143,9 @@ describe("Braid workbench app flow — part 2", () => {
     expect(screen.queryByText("Local Permissions")).not.toBeInTheDocument();
     expect(screen.queryByText(/Plan mode|· Plan/)).not.toBeInTheDocument();
     await user.type(
-      screen.getByPlaceholderText("Ask anything, @ for skills and commands"),
+      screen.getByPlaceholderText(
+        "Ask anything, @ to mention, / for skills and commands",
+      ),
       "explain the change",
     );
     await user.click(screen.getByRole("button", { name: "Send" }));
@@ -653,7 +655,9 @@ describe("Braid workbench app flow — part 2", () => {
       expect(within(workspace).getByText("Existing work")).toBeInTheDocument(),
     );
     const composer = screen
-      .getByPlaceholderText("Ask anything, @ for skills and commands")
+      .getByPlaceholderText(
+        "Ask anything, @ to mention, / for skills and commands",
+      )
       .closest("form") as HTMLElement;
     expect(within(composer).queryByLabelText("Host")).not.toBeInTheDocument();
     expect(within(composer).queryByText("Local Host")).not.toBeInTheDocument();
@@ -671,7 +675,9 @@ describe("Braid workbench app flow — part 2", () => {
       ).toBeInTheDocument(),
     );
     const freshComposer = screen
-      .getByPlaceholderText("Ask anything, @ for skills and commands")
+      .getByPlaceholderText(
+        "Ask anything, @ to mention, / for skills and commands",
+      )
       .closest("form") as HTMLElement;
     expect(
       within(freshComposer).queryByLabelText("Host"),
@@ -751,7 +757,7 @@ describe("Braid workbench app flow — part 2", () => {
       }),
     );
     const draft = await screen.findByPlaceholderText(
-      "Ask anything, @ for skills and commands",
+      "Ask anything, @ to mention, / for skills and commands",
     );
     await user.type(draft, "start in a worktree");
     await user.click(
@@ -800,7 +806,7 @@ describe("Braid workbench app flow — part 2", () => {
       }),
     );
     const draft = await screen.findByPlaceholderText(
-      "Ask anything, @ for skills and commands",
+      "Ask anything, @ to mention, / for skills and commands",
     );
     await user.type(draft, "start from a feature branch");
     await user.click(
@@ -886,7 +892,7 @@ describe("Braid workbench app flow — part 2", () => {
       }),
     );
     const draft = await screen.findByPlaceholderText(
-      "Ask anything, @ for skills and commands",
+      "Ask anything, @ to mention, / for skills and commands",
     );
     await user.type(draft, "still drafting");
     await user.click(
@@ -1040,7 +1046,7 @@ describe("Braid workbench app flow — part 2", () => {
     // The send control is the stop control while the turn runs.
     expect(await screen.findByRole("button", { name: "Stop" })).toBeVisible();
     const composer = screen.getByPlaceholderText(
-      "Ask anything, @ for skills and commands",
+      "Ask anything, @ to mention, / for skills and commands",
     );
     await user.type(composer, "first follow up");
     fireEvent.keyDown(composer, { key: "Enter" });

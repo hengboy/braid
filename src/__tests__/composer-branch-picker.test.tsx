@@ -137,7 +137,7 @@ describe("draft branch picker", () => {
 
     await startWorktree(user, "feature/new");
     const composer = screen.getByPlaceholderText(
-      "Ask anything, @ for skills and commands",
+      "Ask anything, @ to mention, / for skills and commands",
     );
     await user.type(composer, "start from the feature branch");
     await user.click(
@@ -198,7 +198,7 @@ describe("draft branch picker", () => {
       }),
     );
     const composer = screen.getByPlaceholderText(
-      "Ask anything, @ for skills and commands",
+      "Ask anything, @ to mention, / for skills and commands",
     );
     await user.type(composer, "use the develop branch");
     await user.click(
@@ -309,7 +309,7 @@ describe("draft branch picker", () => {
       }),
     );
     const composer = screen.getByPlaceholderText(
-      "Ask anything, @ for skills and commands",
+      "Ask anything, @ to mention, / for skills and commands",
     );
     await user.type(composer, "switch project branch");
     await user.click(
@@ -343,7 +343,7 @@ describe("draft branch picker", () => {
     expect(screen.getByRole("button", { name: "Send" })).toBeInTheDocument();
 
     const composer = screen.getByPlaceholderText(
-      "Ask anything, @ for skills and commands",
+      "Ask anything, @ to mention, / for skills and commands",
     );
     await user.type(composer, "plain draft");
     fireEvent.keyDown(composer, { key: "Enter" });
@@ -377,7 +377,7 @@ describe("draft branch picker", () => {
     ).toBeInTheDocument();
 
     const composer = screen.getByPlaceholderText(
-      "Ask anything, @ for skills and commands",
+      "Ask anything, @ to mention, / for skills and commands",
     );
     await user.type(composer, "start in the project worktree");
     await user.click(
@@ -412,7 +412,7 @@ describe("draft branch picker", () => {
     expect(screen.getByRole("button", { name: "Send" })).toBeInTheDocument();
 
     const composer = screen.getByPlaceholderText(
-      "Ask anything, @ for skills and commands",
+      "Ask anything, @ to mention, / for skills and commands",
     );
     await user.type(composer, "keep this one in main");
     await user.click(screen.getByRole("button", { name: "Send" }));
