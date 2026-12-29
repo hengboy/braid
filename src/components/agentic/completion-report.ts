@@ -71,9 +71,68 @@ export function normalizeMergedMarkdown(raw: string): string {
           /([^\n])(\*\*(?:Status|Summary|Evidence|Open items)[：:]\*\*)/g,
           "$1\n\n$2",
         )
+        .replace(
+          /([^\n])(`(?:Status|Summary|Evidence|Open items)`\s*[：:])/g,
+          "$1\n\n$2",
+        )
+        .replace(
+          /([^\n])(\*\*`?(?:Status|Summary|Evidence|Open items)`?\*\*\s*[：:])/g,
+          "$1\n\n$2",
+        )
         .replace(/([。！？?!）)])(##\s+)/g, "$1\n\n$2");
     })
     .join("");
+}
+
+/**
+ * Report label token in the heading, bold and colon-separated forms produced by
+ * Bun/Codex/Claude replies, including inline-code labels such as `` `Status`：``.
+ */
+function parseReportLabelLine(
+  line: string,
+): { name: string; inlineRest: string } | null {
+  const heading =
+    /^\s{0,3}#{1,6}\s+(Status|Summary|Evidence|Open items)(?:[ \t]*[：:][ \t]*(.*)|[ \t]+(.*)|[ \t]*)$/.exec(
+      line,
+    );
+  if (heading) {
+    const label = heading[1] ?? "";
+    return {
+      name: label,
+      inlineRest: (heading[2] ?? heading[3] ?? "").trim(),
+    };
+  }
+  const bold =
+    /^\s*\*\*\s*`?(Status|Summary|Evidence|Open items)`?\s*[：:]?\s*\*\*\s*[：:]?\s*(.*)$/.exec(
+      line,
+    );
+  if (bold) {
+    return {
+      name: bold[1] ?? "",
+      inlineRest: (bold[2] ?? "").trim(),
+    };
+  }
+  const inlineCodeColon =
+    /^\s*(?:\*\*)?`(Status|Summary|Evidence|Open items)\s*[：:]\s*`(?:\*\*)?\s*(.*)$/.exec(
+      line,
+    );
+  if (inlineCodeColon) {
+    return {
+      name: inlineCodeColon[1] ?? "",
+      inlineRest: (inlineCodeColon[2] ?? "").trim(),
+    };
+  }
+  const plain =
+    /^\s*(?:\*\*)?`?(Status|Summary|Evidence|Open items)`?(?:\*\*)?\s*[：:]\s*(.*)$/.exec(
+      line,
+    );
+  if (plain) {
+    return {
+      name: plain[1] ?? "",
+      inlineRest: (plain[2] ?? "").trim(),
+    };
+  }
+  return null;
 }
 
 /**
@@ -85,37 +144,31 @@ export function splitCompletionReport(raw: string): {
   report: CompletionReport | null;
 } {
   const normalized = normalizeMergedMarkdown(raw);
-  const startRegex =
-    /(?:^|\n)(?:##\s+Status\b|\*\*Status\*\*\s*[：:]|Status\s*[：:])/m;
-  const startMatch = startRegex.exec(normalized);
-  if (!startMatch) {
+  const lines = normalized.split("\n");
+  const startLine = lines.findIndex(
+    (line) => parseReportLabelLine(line)?.name === "Status",
+  );
+  if (startLine === -1) {
     return { leadMarkdown: normalized, report: null };
   }
 
-  const splitIdx =
-    startMatch.index + (normalized[startMatch.index] === "\n" ? 1 : 0);
-  const leadMarkdown = normalized.slice(0, splitIdx).trim();
-  const reportRaw = normalized.slice(splitIdx).trim();
-
-  const headerRegex =
-    /^(?:##\s+(Status|Summary|Evidence|Open items)\b|\*\*(Status|Summary|Evidence|Open items)\*\*\s*[：:]?(.*)|(Status|Summary|Evidence|Open items)\s*[：:](.*))$/gm;
+  const leadMarkdown = lines.slice(0, startLine).join("\n").trim();
+  const reportLines = lines.slice(startLine);
   const headers: Array<{
     name: string;
-    start: number;
-    end: number;
+    line: number;
     inlineRest: string;
   }> = [];
-
-  let match = headerRegex.exec(reportRaw);
-  while (match) {
-    headers.push({
-      name: match[1] || match[2] || match[4],
-      start: match.index,
-      end: headerRegex.lastIndex,
-      inlineRest: (match[3] || match[5] || "").trim(),
-    });
-    match = headerRegex.exec(reportRaw);
-  }
+  reportLines.forEach((line, index) => {
+    const parsed = parseReportLabelLine(line);
+    if (parsed) {
+      headers.push({
+        name: parsed.name,
+        line: index,
+        inlineRest: parsed.inlineRest,
+      });
+    }
+  });
 
   if (headers.length === 0) {
     return { leadMarkdown: normalized, report: null };
@@ -123,9 +176,12 @@ export function splitCompletionReport(raw: string): {
 
   const byName = new Map<string, string>();
   headers.forEach((header, index) => {
-    const nextStart =
-      index + 1 < headers.length ? headers[index + 1].start : reportRaw.length;
-    const tail = reportRaw.slice(header.end, nextStart).trim();
+    const nextLine =
+      index + 1 < headers.length ? headers[index + 1].line : reportLines.length;
+    const tail = reportLines
+      .slice(header.line + 1, nextLine)
+      .join("\n")
+      .trim();
     const body = [header.inlineRest, tail].filter(Boolean).join("\n");
     byName.set(header.name, body);
   });

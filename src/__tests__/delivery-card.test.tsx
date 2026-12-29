@@ -7,7 +7,10 @@ import type {
 import { render, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
-import { isNonBlockingOpenItems } from "@/components/agentic/completion-report";
+import {
+  isNonBlockingOpenItems,
+  splitCompletionReport,
+} from "@/components/agentic/completion-report";
 import { VirtualTimeline } from "@/features/thread/VirtualTimeline";
 
 const WORKSPACE: Workspace = {
@@ -291,6 +294,70 @@ describe("unified delivery card", () => {
     );
     expect(inlineReport).not.toBeNull();
     expect(inlineReport?.textContent).toContain("已提交并清理 worktree。");
+  });
+
+  it("renders the delivery card for backtick-wrapped report labels", () => {
+    const backtickReport = [
+      "前置说明：两项后台任务仍在进行，完成后继续汇总。",
+      "",
+      "`Status`：完成，相关测试与验证均已通过。",
+      "",
+      "`Summary`：",
+      "- **隔离探针的 cwd**：新增 `probe_working_directory()`。",
+      "- **本地稳定签名**：新增本地签名脚本并验证通过。",
+      "",
+      "`Evidence`：",
+      "- `cargo test -p braid-adapters --lib`：150 passed，0 failed。",
+      "- `pnpm typecheck`：通过。",
+      "",
+      "`Open items`：",
+      "- 当前运行中的 app 仍是旧签名包，下次重建时更新。",
+      "",
+      "VERDICT: VERIFIED",
+    ].join("\n");
+    const { container } = render(
+      <VirtualTimeline
+        turns={[
+          makeTurn({
+            assistant_message: backtickReport,
+            tool_calls: [editTool("src/main.ts")],
+          }),
+        ]}
+        workspace={WORKSPACE}
+      />,
+    );
+
+    const report = container.querySelector("[data-completion-report]");
+    expect(report).not.toBeNull();
+    expect(container.textContent).toContain(
+      "前置说明：两项后台任务仍在进行，完成后继续汇总。",
+    );
+    expect(report?.textContent).toContain("完成，相关测试与验证均已通过。");
+    expect(report?.textContent).toContain("隔离探针的 cwd");
+    expect(report?.textContent).toContain("本地稳定签名");
+    expect(report?.textContent).toContain("Open items");
+    expect(
+      within(report as HTMLElement).getByRole("button", {
+        name: /Verification details \(2 items\)/i,
+      }),
+    ).toBeInTheDocument();
+  });
+
+  it("recognizes backtick and bold label wrappers with Chinese or ASCII colons", () => {
+    const variants = [
+      ["`Status`：完成", "`Summary`：已完成。", "完成", "已完成。"],
+      ["**Status:** 完成", "**Summary:** 已完成。", "完成", "已完成。"],
+      ["**Status**: 完成", "**Summary**: 已完成。", "完成", "已完成。"],
+      ["**`Status`**：完成", "**`Summary`**：已完成。", "完成", "已完成。"],
+      ["`Status:` 完成", "`Summary:` 已完成。", "完成", "已完成。"],
+    ];
+    for (const [statusLine, summaryLine, status, summary] of variants) {
+      const parsed = splitCompletionReport(
+        [`${statusLine}`, "", `${summaryLine}`].join("\n"),
+      ).report;
+      expect(parsed?.statusText).toBe(status);
+      expect(parsed?.summary).toBe(summary);
+    }
   });
 
   it("keeps the scope switch on the latest implementation turn and leaves a trailing Q&A turn plain", () => {
