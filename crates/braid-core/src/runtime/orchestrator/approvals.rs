@@ -173,7 +173,7 @@ impl Actor {
                     outcome.events.push((
                         "agent_team_worker_updated",
                         ServerEvent::AgentTeamWorkerUpdated {
-                            worker: worker.clone(),
+                            worker: Box::new(worker.clone()),
                         },
                     ));
                 }

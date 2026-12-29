@@ -103,7 +103,7 @@ pub fn effective_agent_team_verdict(
                 .is_some_and(status_indicates_gap_or_blocked);
             let open_items_unresolved = extract_report_field(report_text, "open items")
                 .as_deref()
-                .is_some_and(|value| open_items_are_unresolved(value));
+                .is_some_and(open_items_are_unresolved);
             let has_substantive_evidence = report_has_substantive_evidence(report_text);
             if status_unresolved
                 || open_items_unresolved

@@ -1,5 +1,8 @@
 import type {
+  AgentTeamWorkerDecision,
+  AgentTeamWorkerEvent,
   AgentTeamWorkerHotSnapshot,
+  AgentTeamWorkerReplyDecisionParams,
   AgentTeamWorkerSummary,
   AgentTeamWorkerTurn,
   Approval,
@@ -216,23 +219,64 @@ function approval(overrides: Partial<Approval> = {}): Approval {
   };
 }
 
-function renderPanel(
-  options: {
-    worker?: AgentTeamWorkerSummary;
-    turns?: AgentTeamWorkerTurn[];
-    hot?: AgentTeamWorkerHotSnapshot | null;
-    approvals?: Approval[];
-    onCommand?: (command: Record<string, unknown>) => unknown;
-    onLoadTurns?: (threadId: string, workerId: string) => Promise<unknown>;
-    onOpenFile?: (path: string, line?: number | null) => void;
-    onOpenDiff?: (path?: string | null) => void;
-    onOpenToolCall?: (tool: ToolCallProgress, title?: string) => void;
-  } = {},
+function workerEvent(
+  overrides: Partial<AgentTeamWorkerEvent> = {},
+): AgentTeamWorkerEvent {
+  return {
+    event_id: "ev-1",
+    worker_id: WORKER_ID,
+    parent_thread_id: THREAD_ID,
+    kind: "progress",
+    summary: "Reading the worker log",
+    percent: 40,
+    payload: null,
+    created_at: 1_700_000_020_000,
+    ...overrides,
+  };
+}
+
+function workerDecision(
+  overrides: Partial<AgentTeamWorkerDecision> = {},
+): AgentTeamWorkerDecision {
+  return {
+    decision_id: "decision-1",
+    worker_id: WORKER_ID,
+    parent_thread_id: THREAD_ID,
+    turn_ordinal: 2,
+    question: "Which export format should ship?",
+    options: ["CSV", "JSON"],
+    recommended_option: "CSV",
+    impact: null,
+    status: "pending",
+    answer_text: null,
+    answered_by: null,
+    created_at: 1_700_000_030_000,
+    resolved_at: null,
+    ...overrides,
+  };
+}
+
+type PanelRenderOptions = {
+  worker?: AgentTeamWorkerSummary;
+  turns?: AgentTeamWorkerTurn[];
+  hot?: AgentTeamWorkerHotSnapshot | null;
+  approvals?: Approval[];
+  onCommand?: (command: Record<string, unknown>) => unknown;
+  onLoadTurns?: (threadId: string, workerId: string) => Promise<unknown>;
+  onLoadEvents?: (threadId: string, workerId: string) => Promise<unknown>;
+  onReplyDecision?: (
+    params: AgentTeamWorkerReplyDecisionParams,
+  ) => Promise<unknown> | unknown;
+  onOpenFile?: (path: string, line?: number | null) => void;
+  onOpenDiff?: (path?: string | null) => void;
+  onOpenToolCall?: (tool: ToolCallProgress, title?: string) => void;
+};
+
+function panelTree(
+  options: PanelRenderOptions,
+  callbacks: Pick<Required<PanelRenderOptions>, "onCommand" | "onLoadTurns">,
 ) {
-  const onCommand = options.onCommand ?? vi.fn(async () => ({ ok: true }));
-  const onLoadTurns =
-    options.onLoadTurns ?? vi.fn(async () => ({ turns: [], hot: null }));
-  const view = render(
+  return (
     <I18nProvider>
       <AgentTeamWorkerPanel
         threadId={THREAD_ID}
@@ -241,14 +285,23 @@ function renderPanel(
         turns={options.turns ?? [turn()]}
         hot={options.hot ?? null}
         approvals={options.approvals ?? [approval()]}
-        onCommand={onCommand}
-        onLoadTurns={onLoadTurns}
+        onCommand={options.onCommand ?? callbacks.onCommand}
+        onLoadTurns={options.onLoadTurns ?? callbacks.onLoadTurns}
+        onLoadEvents={options.onLoadEvents}
+        onReplyDecision={options.onReplyDecision}
         onOpenFile={options.onOpenFile}
         onOpenDiff={options.onOpenDiff}
         onOpenToolCall={options.onOpenToolCall}
       />
-    </I18nProvider>,
+    </I18nProvider>
   );
+}
+
+function renderPanel(options: PanelRenderOptions = {}) {
+  const onCommand = options.onCommand ?? vi.fn(async () => ({ ok: true }));
+  const onLoadTurns =
+    options.onLoadTurns ?? vi.fn(async () => ({ turns: [], hot: null }));
+  const view = render(panelTree(options, { onCommand, onLoadTurns }));
   return { ...view, onCommand, onLoadTurns };
 }
 
@@ -260,8 +313,7 @@ describe("AgentTeamWorkerPanel route B", () => {
       expect(onLoadTurns).toHaveBeenCalledWith(THREAD_ID, WORKER_ID),
     );
     const header = screen.getByTestId("agent-team-worker-panel");
-    expect(within(header).getByText("@implementer")).toBeVisible();
-    expect(within(header).getByText("#Wimpl-2")).toBeVisible();
+    expect(within(header).getByText("@implementer #impl-2")).toBeVisible();
     expect(
       within(header).getByTestId("agent-worker-panel-verdict"),
     ).toHaveTextContent("changes_requested");
@@ -528,5 +580,144 @@ describe("AgentTeamWorkerPanel route B", () => {
     expect(screen.queryByTestId("worker-readonly-notice")).toBeNull();
     expect(screen.getByText("Implemented the cursor stream.")).toBeVisible();
     expect(screen.getByText("已完成")).toBeVisible();
+  });
+
+  it("reloads worker events and decisions when status or progress advances", async () => {
+    const onLoadEvents = vi
+      .fn()
+      .mockResolvedValueOnce({
+        events: [
+          workerEvent({
+            event_id: "ev-1",
+            summary: "Reading the worker log",
+          }),
+        ],
+        decisions: [],
+      })
+      .mockResolvedValueOnce({
+        events: [
+          workerEvent({
+            event_id: "ev-1",
+            summary: "Reading the worker log",
+          }),
+          workerEvent({
+            event_id: "ev-2",
+            kind: "decision_requested",
+            summary: "Asked which export format to ship",
+            percent: null,
+            created_at: 1_700_000_040_000,
+          }),
+        ],
+        decisions: [workerDecision({ decision_id: "decision-1" })],
+      });
+    const onCommand = vi.fn(async () => ({ ok: true }));
+    const onLoadTurns = vi.fn(async () => ({ turns: [], hot: null }));
+    const { rerender } = renderPanel({
+      worker: worker({
+        status: "running",
+        progress_updated_at: 1_700_000_020_000,
+      }),
+      onCommand,
+      onLoadTurns,
+      onLoadEvents,
+    });
+    await waitFor(() => expect(onLoadEvents).toHaveBeenCalledTimes(1));
+    expect(await screen.findByText("Reading the worker log")).toBeVisible();
+    expect(screen.queryByText("Asked which export format to ship")).toBeNull();
+
+    rerender(
+      panelTree(
+        {
+          worker: worker({
+            status: "waiting_decision",
+            progress_updated_at: 1_700_000_045_000,
+            pending_decision: workerDecision({ decision_id: "decision-1" }),
+          }),
+          onCommand,
+          onLoadTurns,
+          onLoadEvents,
+        },
+        { onCommand, onLoadTurns },
+      ),
+    );
+
+    await waitFor(() => expect(onLoadEvents).toHaveBeenCalledTimes(2));
+    expect(
+      await screen.findByText("Asked which export format to ship"),
+    ).toBeVisible();
+    expect(
+      screen.getAllByText("Which export format should ship?").length,
+    ).toBeGreaterThan(0);
+  });
+
+  it("re-enables decision replies for a second waiting_decision cycle of the same worker", async () => {
+    const user = userEvent.setup();
+    const onCommand = vi.fn(async () => ({ ok: true }));
+    const onLoadTurns = vi.fn(async () => ({ turns: [], hot: null }));
+    const waiting = (decisionId: string, question: string) =>
+      worker({
+        status: "waiting_decision",
+        pending_decision: workerDecision({ decision_id: decisionId, question }),
+      });
+    const { rerender } = renderPanel({
+      worker: waiting("decision-1", "Which export format should ship?"),
+      onCommand,
+      onLoadTurns,
+    });
+    await user.type(screen.getByLabelText("Reply to worker decision"), "CSV");
+    await user.click(
+      screen.getByRole("button", { name: "Send decision reply" }),
+    );
+    await waitFor(() =>
+      expect(onCommand).toHaveBeenCalledWith(
+        expect.objectContaining({
+          method: "agent_team_worker_reply_decision",
+          decision_id: "decision-1",
+          text: "CSV",
+        }),
+      ),
+    );
+    expect(screen.getByLabelText("Reply to worker decision")).toBeDisabled();
+    expect(
+      screen.getByText("Decision sent · the worker resumes automatically"),
+    ).toBeVisible();
+
+    rerender(
+      panelTree(
+        {
+          worker: worker({ status: "running", finished_at: null }),
+          onCommand,
+          onLoadTurns,
+        },
+        { onCommand, onLoadTurns },
+      ),
+    );
+    rerender(
+      panelTree(
+        {
+          worker: waiting("decision-2", "Which branch should merge first?"),
+          onCommand,
+          onLoadTurns,
+        },
+        { onCommand, onLoadTurns },
+      ),
+    );
+
+    const secondInput = screen.getByLabelText("Reply to worker decision");
+    expect(secondInput).toBeEnabled();
+    expect(secondInput).toHaveValue("");
+    await user.type(secondInput, "JSON");
+    await user.click(
+      screen.getByRole("button", { name: "Send decision reply" }),
+    );
+    await waitFor(() =>
+      expect(onCommand).toHaveBeenCalledWith(
+        expect.objectContaining({
+          method: "agent_team_worker_reply_decision",
+          decision_id: "decision-2",
+          text: "JSON",
+        }),
+      ),
+    );
   });
 });

@@ -1,7 +1,11 @@
 use serde_json::{Value, json};
 
-use braid_protocol::agent_team::{AgentTeamAgentProfile, AgentTeamPolicy, AgentTeamWorkerSummary};
-use braid_protocol::domain::ServerEvent;
+use braid_protocol::agent_team::{
+    AgentTeamAgentProfile, AgentTeamPlaybookStageState, AgentTeamPolicy, AgentTeamWorkerDecision,
+    AgentTeamWorkerDecisionStatus, AgentTeamWorkerEvent, AgentTeamWorkerEventKind,
+    AgentTeamWorkerSummary,
+};
+use braid_protocol::domain::{DirectedWakeSource, ServerEvent, ThreadTeamMode};
 use braid_protocol::host::HostCapabilities;
 use braid_protocol::plugin::{
     PluginCapability, PluginCatalog, PluginCatalogEntry, PluginCatalogRelease, PluginContributions,
@@ -865,7 +869,7 @@ fn agent_team_policy_defaults_and_ignores_removed_review_rounds_used() {
         AgentTeamPolicy::default(),
         AgentTeamPolicy {
             max_concurrency: 4,
-            auto_merge_if_clean: false,
+            auto_merge_if_clean: true,
             review_rounds_limit: 2,
             auto_feedback_to_lead: true,
         }
@@ -1202,5 +1206,213 @@ fn generated_plugin_bindings_match_wire_names() {
     assert!(
         bindings.contains("export type PluginCatalogSourceKind = \"git\" | \"unknown\";"),
         "catalog source kind TS union must contain git"
+    );
+}
+
+#[test]
+fn legacy_agent_team_worker_defaults_orchestrator_progress_and_decision_fields() {
+    let worker: AgentTeamWorkerSummary = serde_json::from_value(json!({
+        "worker_id": "worker-orchestrator-legacy",
+        "parent_thread_id": "thread-1"
+    }))
+    .expect("legacy worker must decode");
+
+    assert_eq!(worker.direction, None);
+    assert_eq!(worker.stage_id, None);
+    assert_eq!(worker.latest_progress, None);
+    assert_eq!(worker.progress_updated_at, None);
+    assert_eq!(worker.pending_decision, None);
+}
+
+#[test]
+fn agent_team_worker_decision_round_trips_and_defaults() {
+    let decision = AgentTeamWorkerDecision {
+        decision_id: "decision-1".into(),
+        worker_id: "worker-1".into(),
+        parent_thread_id: "thread-1".into(),
+        turn_ordinal: 2,
+        question: "Use PostgreSQL or SQLite?".into(),
+        options: vec!["postgres".into(), "sqlite".into()],
+        recommended_option: Some("postgres".into()),
+        impact: Some("Schema choices become fixed.".into()),
+        status: AgentTeamWorkerDecisionStatus::Pending,
+        answer_text: None,
+        answered_by: None,
+        created_at: 1000,
+        resolved_at: None,
+    };
+    let value = serde_json::to_value(&decision).expect("decision must serialize");
+    assert_eq!(value["status"], json!("pending"));
+    assert_eq!(value["options"], json!(["postgres", "sqlite"]));
+    assert_eq!(value["recommended_option"], json!("postgres"));
+    let back: AgentTeamWorkerDecision =
+        serde_json::from_value(value).expect("decision must decode");
+    assert_eq!(back, decision);
+
+    let answered: AgentTeamWorkerDecision = serde_json::from_value(json!({
+        "decision_id": "decision-2",
+        "status": "answered_by_user",
+        "answer_text": "sqlite",
+        "answered_by": "user",
+        "resolved_at": 2000
+    }))
+    .expect("answered decision must decode");
+    assert_eq!(
+        answered.status,
+        AgentTeamWorkerDecisionStatus::AnsweredByUser
+    );
+    assert_eq!(answered.answer_text.as_deref(), Some("sqlite"));
+    assert_eq!(answered.answered_by.as_deref(), Some("user"));
+    assert_eq!(answered.resolved_at, Some(2000));
+    assert!(answered.options.is_empty());
+    assert_eq!(answered.recommended_option, None);
+    assert_eq!(answered.impact, None);
+
+    for (wire, expected) in [
+        ("pending", AgentTeamWorkerDecisionStatus::Pending),
+        (
+            "answered_by_leader",
+            AgentTeamWorkerDecisionStatus::AnsweredByLeader,
+        ),
+        (
+            "answered_by_user",
+            AgentTeamWorkerDecisionStatus::AnsweredByUser,
+        ),
+        ("cancelled", AgentTeamWorkerDecisionStatus::Cancelled),
+    ] {
+        let decoded: AgentTeamWorkerDecisionStatus =
+            serde_json::from_value(json!(wire)).expect("known decision status must decode");
+        assert_eq!(decoded, expected);
+        assert_eq!(serde_json::to_value(expected).unwrap(), json!(wire));
+    }
+
+    let unknown: AgentTeamWorkerDecisionStatus =
+        serde_json::from_value(json!("escalated")).expect("unknown status degrades");
+    assert_eq!(unknown, AgentTeamWorkerDecisionStatus::Unknown);
+    assert_eq!(serde_json::to_value(unknown).unwrap(), json!("unknown"));
+}
+
+#[test]
+fn agent_team_worker_event_round_trips_and_defaults() {
+    let event = AgentTeamWorkerEvent {
+        event_id: "event-1".into(),
+        worker_id: "worker-1".into(),
+        parent_thread_id: "thread-1".into(),
+        kind: AgentTeamWorkerEventKind::DecisionRequested,
+        summary: "Worker asked a question".into(),
+        percent: Some(40),
+        payload: Some(json!({ "decision_id": "decision-1" })),
+        created_at: 1500,
+    };
+    let value = serde_json::to_value(&event).expect("event must serialize");
+    assert_eq!(value["kind"], json!("decision_requested"));
+    assert_eq!(value["percent"], json!(40));
+    assert_eq!(value["payload"]["decision_id"], json!("decision-1"));
+    let back: AgentTeamWorkerEvent = serde_json::from_value(value).expect("event must decode");
+    assert_eq!(back, event);
+
+    let minimal: AgentTeamWorkerEvent = serde_json::from_value(json!({
+        "event_id": "event-2",
+        "summary": "Working"
+    }))
+    .expect("minimal event must decode");
+    assert_eq!(minimal.kind, AgentTeamWorkerEventKind::Unknown);
+    assert_eq!(minimal.percent, None);
+    assert_eq!(minimal.payload, None);
+
+    for (wire, expected) in [
+        ("progress", AgentTeamWorkerEventKind::Progress),
+        (
+            "decision_requested",
+            AgentTeamWorkerEventKind::DecisionRequested,
+        ),
+        (
+            "decision_answered",
+            AgentTeamWorkerEventKind::DecisionAnswered,
+        ),
+        ("leader_reply", AgentTeamWorkerEventKind::LeaderReply),
+    ] {
+        let decoded: AgentTeamWorkerEventKind =
+            serde_json::from_value(json!(wire)).expect("known event kind must decode");
+        assert_eq!(decoded, expected);
+        assert_eq!(serde_json::to_value(expected).unwrap(), json!(wire));
+    }
+
+    let unknown: AgentTeamWorkerEventKind =
+        serde_json::from_value(json!("heartbeat")).expect("unknown event kind degrades");
+    assert_eq!(unknown, AgentTeamWorkerEventKind::Unknown);
+    assert_eq!(serde_json::to_value(unknown).unwrap(), json!("unknown"));
+}
+
+#[test]
+fn agent_team_playbook_stage_state_defaults_orchestrator_fields() {
+    let stage: AgentTeamPlaybookStageState = serde_json::from_value(json!({
+        "stage_id": "scout",
+        "status": "pending"
+    }))
+    .expect("legacy stage state must decode");
+    assert_eq!(stage.worker_id, None);
+    assert!(stage.worker_ids.is_empty());
+    assert_eq!(stage.plan_artifact_id, None);
+    assert_eq!(stage.rework_count, 0);
+
+    let stage: AgentTeamPlaybookStageState = serde_json::from_value(json!({
+        "stage_id": "implement",
+        "status": "active",
+        "worker_id": "worker-2",
+        "worker_ids": ["worker-1", "worker-2"],
+        "plan_artifact_id": "artifact-plan",
+        "rework_count": 1
+    }))
+    .expect("stage state with orchestrator fields must decode");
+    assert_eq!(stage.worker_ids, vec!["worker-1", "worker-2"]);
+    assert_eq!(stage.plan_artifact_id.as_deref(), Some("artifact-plan"));
+    assert_eq!(stage.rework_count, 1);
+    let value = serde_json::to_value(&stage).expect("stage state must serialize");
+    assert_eq!(value["worker_ids"], json!(["worker-1", "worker-2"]));
+    assert_eq!(value["plan_artifact_id"], json!("artifact-plan"));
+    assert_eq!(value["rework_count"], json!(1));
+}
+
+#[test]
+fn thread_team_mode_round_trips_known_values_and_unknown_wire_string() {
+    for (wire, expected) in [
+        ("standard", ThreadTeamMode::Standard),
+        ("orchestrator", ThreadTeamMode::Orchestrator),
+    ] {
+        let decoded: ThreadTeamMode =
+            serde_json::from_value(json!(wire)).expect("known team mode must decode");
+        assert_eq!(decoded, expected);
+        assert_eq!(serde_json::to_value(expected).unwrap(), json!(wire));
+    }
+    let unknown: ThreadTeamMode =
+        serde_json::from_value(json!("swarm")).expect("unknown team mode degrades");
+    assert_eq!(unknown, ThreadTeamMode::Unknown);
+    assert_eq!(serde_json::to_value(unknown).unwrap(), json!("unknown"));
+
+    let thread: braid_protocol::Thread = serde_json::from_value(json!({
+        "thread_id": "thread-1",
+        "team_mode": "orchestrator"
+    }))
+    .expect("thread with team mode must decode");
+    assert_eq!(thread.team_mode, ThreadTeamMode::Orchestrator);
+    let value = serde_json::to_value(&thread).expect("thread must serialize");
+    assert_eq!(value["team_mode"], json!("orchestrator"));
+
+    let legacy: braid_protocol::Thread = serde_json::from_value(json!({
+        "thread_id": "thread-2"
+    }))
+    .expect("legacy thread without team mode must decode");
+    assert_eq!(legacy.thread_id, "thread-2");
+}
+
+#[test]
+fn directed_wake_source_includes_agent_team_decision() {
+    let source: DirectedWakeSource =
+        serde_json::from_value(json!("agent_team_decision")).expect("wake source must decode");
+    assert_eq!(source, DirectedWakeSource::AgentTeamDecision);
+    assert_eq!(
+        serde_json::to_value(source).unwrap(),
+        json!("agent_team_decision")
     );
 }

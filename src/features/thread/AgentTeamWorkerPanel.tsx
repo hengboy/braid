@@ -1,5 +1,8 @@
 import type {
+  AgentTeamWorkerDecision,
+  AgentTeamWorkerEvent,
   AgentTeamWorkerHotSnapshot,
+  AgentTeamWorkerReplyDecisionParams,
   AgentTeamWorkerSummary,
   AgentTeamWorkerTurn,
   Approval,
@@ -18,7 +21,10 @@ import {
   FilePreviewProvider,
   type WorkspaceFileFetcher,
 } from "@/components/agentic/file-preview";
-import { MessageBubble } from "@/components/agentic/message-bubble";
+import {
+  formatMessageTime,
+  MessageBubble,
+} from "@/components/agentic/message-bubble";
 import type { OpenFileHandler } from "@/components/agentic/open-file";
 import { StatusIcon } from "@/components/agentic/status-icon";
 import { ThoughtRow } from "@/components/agentic/thought-row";
@@ -31,11 +37,10 @@ import { WorkLog } from "@/components/agentic/work-log";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { describeError, failureOf } from "@/lib/errors";
-import { useT } from "@/lib/i18n";
+import { type Translate, useT } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import {
   agentWorkerActive,
-  agentWorkerAgentLabel,
   agentWorkerStatusMeta,
   agentWorkerTerminal,
   agentWorkerTitle,
@@ -45,11 +50,12 @@ import {
   formatUsd,
   shortWorkerModel,
   usageTokens,
+  workerAtHandle,
   workerDurationLabel,
   workerTotalUsage,
+  workerWaitingDecision,
   workerWorktreeMergeLabel,
 } from "./AgentTeamWorkerRow";
-import { workerShortId } from "./agent-team-runs";
 import { TimelineScrollButtons } from "./TimelineScrollButtons";
 import { useApprovalResponder } from "./use-approval-responder";
 
@@ -67,6 +73,16 @@ export type AgentTeamWorkerPanelProps = {
   onCommand: (command: Record<string, unknown>) => unknown;
   /** Reads the structured turns and live snapshot of this worker. */
   onLoadTurns?: (threadId: string, workerId: string) => Promise<unknown>;
+  /** Progress, decision and leader-reply events of this worker. */
+  events?: readonly AgentTeamWorkerEvent[];
+  /** Escalation decisions of this worker. */
+  decisions?: readonly AgentTeamWorkerDecision[];
+  /** Reads this worker's progress and decision events. */
+  onLoadEvents?: (threadId: string, workerId: string) => Promise<unknown>;
+  /** Answers this worker's pending escalation decision and resumes it. */
+  onReplyDecision?: (
+    params: AgentTeamWorkerReplyDecisionParams,
+  ) => Promise<unknown> | unknown;
   /** Opens this worker's isolated worktree diff tab. */
   onOpenWorkerDiff?: (
     threadId: string,
@@ -102,6 +118,39 @@ type WorkerTurnView = {
   streaming: boolean;
   errorMessage: string | null;
 };
+
+function workerEventKindLabel(kind: AgentTeamWorkerEvent["kind"]): string {
+  switch (kind) {
+    case "progress":
+      return "Progress";
+    case "decision_requested":
+      return "Decision requested";
+    case "decision_answered":
+      return "Decision answered";
+    case "leader_reply":
+      return "Leader reply";
+    default:
+      return "Event";
+  }
+}
+
+function workerDecisionStatusLabel(
+  status: AgentTeamWorkerDecision["status"],
+  t: Translate,
+): string {
+  switch (status) {
+    case "pending":
+      return t("Pending");
+    case "answered_by_leader":
+      return t("Answered by Leader");
+    case "answered_by_user":
+      return t("Answered by user");
+    case "cancelled":
+      return t("Cancelled");
+    default:
+      return t("Unknown");
+  }
+}
 
 function mergeTools(
   persisted: readonly ToolCallProgress[],
@@ -502,6 +551,10 @@ export function AgentTeamWorkerPanel({
   onClose,
   onCommand,
   onLoadTurns,
+  events,
+  decisions,
+  onLoadEvents,
+  onReplyDecision,
   onOpenWorkerDiff,
   getBlob,
   workspaceFileFetcher,
@@ -521,7 +574,15 @@ export function AgentTeamWorkerPanel({
   const [busy, setBusy] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const [blobText, setBlobText] = useState<Record<string, string>>({});
+  const loadedEventsRef = useRef<string | null>(null);
+  const [localEvents, setLocalEvents] = useState<AgentTeamWorkerEvent[]>([]);
+  const [localDecisions, setLocalDecisions] = useState<
+    AgentTeamWorkerDecision[]
+  >([]);
+  const [decisionSent, setDecisionSent] = useState(false);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const decisionSignature = `${worker?.status ?? ""}|${worker?.pending_decision?.decision_id ?? ""}`;
+  const eventsRefreshKey = `${workerId}|${decisionSignature}|${worker?.progress_updated_at ?? ""}`;
 
   useEffect(() => {
     setPacketOpen(false);
@@ -529,7 +590,16 @@ export function AgentTeamWorkerPanel({
     setActionError(null);
     setLoadError(null);
     setLoadedWorker(null);
+    loadedEventsRef.current = null;
+    setLocalEvents([]);
+    setLocalDecisions([]);
+    setDecisionSent(false);
   }, [workerId]);
+
+  useEffect(() => {
+    // A new waiting_decision cycle or status change re-enables the reply box.
+    setDecisionSent(false);
+  }, [decisionSignature]);
 
   useEffect(() => {
     if (loadedWorker === workerId || !onLoadTurns) {
@@ -549,13 +619,48 @@ export function AgentTeamWorkerPanel({
     };
   }, [loadedWorker, onLoadTurns, t, threadId, workerId]);
 
+  useEffect(() => {
+    if (loadedEventsRef.current === eventsRefreshKey || !onLoadEvents) {
+      return;
+    }
+    loadedEventsRef.current = eventsRefreshKey;
+    let active = true;
+    void onLoadEvents(threadId, workerId)
+      .then((result) => {
+        if (!active || !result || typeof result !== "object") {
+          return;
+        }
+        const record = result as {
+          events?: unknown;
+          decisions?: unknown;
+        };
+        if (Array.isArray(record.events)) {
+          setLocalEvents(record.events as AgentTeamWorkerEvent[]);
+        }
+        if (Array.isArray(record.decisions)) {
+          setLocalDecisions(record.decisions as AgentTeamWorkerDecision[]);
+        }
+      })
+      .catch(() => {
+        // Events stay optional; the panel falls back to turns without them.
+      });
+    return () => {
+      active = false;
+    };
+  }, [eventsRefreshKey, onLoadEvents, threadId, workerId]);
+
   const views = useMemo(() => buildWorkerTurnViews(turns, hot), [turns, hot]);
   const status = worker ? agentWorkerStatusMeta(worker.status) : null;
   const active = worker ? agentWorkerActive(worker) : false;
   const terminal = worker ? agentWorkerTerminal(worker) : false;
+  const waitingDecision = worker ? workerWaitingDecision(worker) : false;
   const usage = worker ? workerTotalUsage(worker) : null;
   const title = worker ? agentWorkerTitle(worker) : workerId;
-  const agentLabel = worker ? agentWorkerAgentLabel(worker) : workerId;
+  const handle = worker ? workerAtHandle(worker) : workerId;
+  const pendingDecision = worker?.pending_decision ?? null;
+  const displayEvents = events && events.length > 0 ? events : localEvents;
+  const displayDecisions =
+    decisions && decisions.length > 0 ? decisions : localDecisions;
   const modelLabel = worker
     ? [shortWorkerModel(worker.model), worker.reasoning_effort?.trim()]
         .filter(Boolean)
@@ -676,6 +781,48 @@ export function AgentTeamWorkerPanel({
     }
   };
 
+  const sendDecisionReply = async () => {
+    const text = draft.trim();
+    if (!waitingDecision || !text) {
+      return;
+    }
+    const params: AgentTeamWorkerReplyDecisionParams = {
+      thread_id: threadId,
+      worker_id: workerId,
+      decision_id: pendingDecision?.decision_id ?? null,
+      text,
+    };
+    if (busy) {
+      return;
+    }
+    setBusy(true);
+    setActionError(null);
+    try {
+      const result = onReplyDecision
+        ? await onReplyDecision(params)
+        : await onCommand({
+            method: "agent_team_worker_reply_decision",
+            ...params,
+          });
+      const failure = failureOf(result, t);
+      if (failure) {
+        setActionError(failure);
+        return;
+      }
+      setDraft("");
+      setDecisionSent(true);
+      if (textareaRef.current) {
+        textareaRef.current.style.height = "auto";
+      }
+    } catch (cause) {
+      setActionError(
+        describeError(cause, t("The decision reply could not be sent.")),
+      );
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const loadBlobText = (sha256: string) => {
     if (!getBlob || blobText[sha256]) {
       return;
@@ -722,18 +869,10 @@ export function AgentTeamWorkerPanel({
             ) : null}
             <strong
               data-agent-worker-panel-agent
-              className="shrink-0 text-xs font-semibold text-foreground"
+              className="min-w-0 shrink truncate font-mono text-xs font-semibold text-foreground"
             >
-              {agentLabel}
+              {handle}
             </strong>
-            {worker ? (
-              <Badge
-                tone="neutral"
-                className="px-1.5 py-0 text-[10px] font-mono"
-              >
-                {`#W${workerShortId(worker)}`}
-              </Badge>
-            ) : null}
             {status ? (
               <>
                 <StatusIcon
@@ -992,6 +1131,91 @@ export function AgentTeamWorkerPanel({
             className="min-h-0 flex-1 overflow-y-auto overscroll-y-none px-3 py-3 sm:px-4"
           >
             <div className="mx-auto flex w-full max-w-3xl flex-col gap-4">
+              {displayEvents.length > 0 || displayDecisions.length > 0 ? (
+                <section
+                  data-testid="agent-worker-progress-log"
+                  className="flex flex-col gap-1 rounded-card border border-border bg-surface px-3 py-2"
+                >
+                  <div className="flex items-center justify-between text-[11px] font-medium text-muted-foreground">
+                    <span>{t("Progress & decisions")}</span>
+                    <span className="tabular-nums">
+                      {displayEvents.length + displayDecisions.length}
+                    </span>
+                  </div>
+                  {displayEvents.length > 0 ? (
+                    <ul
+                      aria-label={t("Worker events")}
+                      className="flex flex-col gap-1"
+                    >
+                      {[...displayEvents]
+                        .sort(
+                          (left, right) =>
+                            left.created_at - right.created_at ||
+                            left.event_id.localeCompare(right.event_id),
+                        )
+                        .map((event) => (
+                          <li
+                            key={event.event_id}
+                            data-agent-worker-event={event.kind}
+                            className="flex min-w-0 items-center gap-2 text-[11px]"
+                          >
+                            <span className="shrink-0 text-muted-foreground">
+                              {t(workerEventKindLabel(event.kind))}
+                            </span>
+                            <span
+                              title={event.summary}
+                              className="min-w-0 flex-1 truncate text-foreground/90"
+                            >
+                              {event.summary}
+                            </span>
+                            {typeof event.percent === "number" ? (
+                              <span className="shrink-0 font-medium text-accent tabular-nums">
+                                {`${event.percent}%`}
+                              </span>
+                            ) : null}
+                            <span className="shrink-0 font-mono text-[10.5px] text-muted-foreground tabular-nums">
+                              {formatMessageTime(event.created_at)}
+                            </span>
+                          </li>
+                        ))}
+                    </ul>
+                  ) : null}
+                  {displayDecisions.length > 0 ? (
+                    <ul
+                      aria-label={t("Worker decisions")}
+                      className="flex flex-col gap-1"
+                    >
+                      {displayDecisions.map((decision) => (
+                        <li
+                          key={decision.decision_id}
+                          data-agent-worker-decision={decision.status}
+                          className="flex min-w-0 flex-col gap-0.5 text-[11px]"
+                        >
+                          <div className="flex min-w-0 items-center gap-2">
+                            <span className="shrink-0 text-muted-foreground">
+                              {t("Decision")}
+                            </span>
+                            <span
+                              title={decision.question}
+                              className="min-w-0 flex-1 truncate text-foreground/90"
+                            >
+                              {decision.question}
+                            </span>
+                            <span className="shrink-0 text-muted-foreground">
+                              {workerDecisionStatusLabel(decision.status, t)}
+                            </span>
+                          </div>
+                          {decision.answer_text?.trim() ? (
+                            <div className="truncate text-muted-foreground">
+                              {`↳ ${decision.answer_text.trim()}`}
+                            </div>
+                          ) : null}
+                        </li>
+                      ))}
+                    </ul>
+                  ) : null}
+                </section>
+              ) : null}
               {views.length === 0 ? (
                 <div className="flex flex-col gap-2 py-2">
                   {worker?.result_summary?.trim() ? (
@@ -1079,7 +1303,93 @@ export function AgentTeamWorkerPanel({
           </div>
         </div>
 
-        {worker && active ? (
+        {worker && waitingDecision ? (
+          <div className="shrink-0 px-3 pt-2 pb-3 sm:px-4">
+            {pendingDecision ? (
+              <div
+                data-testid="agent-worker-pending-decision"
+                className="mx-auto mb-2 flex w-full max-w-3xl flex-col gap-1 rounded-md border border-warning/35 border-l-2 border-l-warning bg-surface px-3 py-2 text-xs"
+              >
+                <div className="font-medium text-foreground">
+                  {pendingDecision.question}
+                </div>
+                {pendingDecision.options.length > 0 ? (
+                  <ul className="flex flex-col gap-0.5 text-[11px] text-muted-foreground">
+                    {pendingDecision.options.map((option) => (
+                      <li key={option}>
+                        {`· ${option}`}
+                        {option === pendingDecision.recommended_option?.trim()
+                          ? ` · ${t("Recommended")}`
+                          : ""}
+                      </li>
+                    ))}
+                  </ul>
+                ) : null}
+              </div>
+            ) : null}
+            <form
+              data-testid="agent-worker-decision-composer"
+              className="mx-auto flex w-full max-w-3xl flex-col rounded-2xl border border-border/80 bg-surface-raised/95 px-3 py-2 shadow-sm focus-within:border-border-strong"
+              onSubmit={(event) => {
+                event.preventDefault();
+                void sendDecisionReply();
+              }}
+            >
+              <textarea
+                ref={textareaRef}
+                rows={2}
+                aria-label={t("Reply to worker decision")}
+                placeholder={t("Type a decision reply to resume {handle}…", {
+                  handle,
+                })}
+                value={draft}
+                disabled={busy || decisionSent}
+                onChange={(event) => {
+                  setDraft(event.target.value);
+                  event.currentTarget.style.height = "auto";
+                  event.currentTarget.style.height = `${Math.min(
+                    event.currentTarget.scrollHeight,
+                    160,
+                  )}px`;
+                }}
+                onKeyDown={(event) => {
+                  if (
+                    event.key === "Enter" &&
+                    !event.shiftKey &&
+                    !event.nativeEvent.isComposing
+                  ) {
+                    event.preventDefault();
+                    void sendDecisionReply();
+                  }
+                }}
+                className="max-h-40 min-h-7 w-full resize-none bg-transparent py-1 text-sm leading-relaxed text-foreground placeholder:text-muted-foreground/75 focus:outline-none disabled:opacity-60"
+              />
+              <div className="flex items-center justify-between gap-2 pt-1">
+                <span className="truncate text-2xs text-muted-foreground/75">
+                  {decisionSent
+                    ? t("Decision sent · the worker resumes automatically")
+                    : t(
+                        "Replying reuses the original session and starts the next turn",
+                      )}
+                </span>
+                <button
+                  type="submit"
+                  aria-label={t("Send decision reply")}
+                  title={t("Send decision reply")}
+                  disabled={!draft.trim() || busy || decisionSent}
+                  className={cn(
+                    "inline-flex size-7 shrink-0 items-center justify-center rounded-full transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
+                    draft.trim() && !busy && !decisionSent
+                      ? "bg-foreground text-background hover:bg-foreground/90"
+                      : "bg-surface-muted text-muted-foreground/60",
+                  )}
+                >
+                  <ArrowUp aria-hidden="true" className="size-3.5" />
+                </button>
+              </div>
+            </form>
+          </div>
+        ) : worker && active ? (
           <div className="shrink-0 px-3 pt-2 pb-3 sm:px-4">
             <form
               className="mx-auto flex w-full max-w-3xl flex-col rounded-2xl border border-border/80 bg-surface-raised/95 px-3 py-2 shadow-sm focus-within:border-border-strong"

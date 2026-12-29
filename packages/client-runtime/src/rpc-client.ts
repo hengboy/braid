@@ -28,6 +28,10 @@ import type {
   AgentTeamWorkerHandoffParams,
   AgentTeamWorkerHistoryParams,
   AgentTeamWorkerHistoryResult,
+  AgentTeamWorkerListEventsParams,
+  AgentTeamWorkerListEventsResult,
+  AgentTeamWorkerReplyDecisionParams,
+  AgentTeamWorkerReplyDecisionResult,
   AgentTeamWorkerRetryParams,
   AgentTeamWorkerSpawnParams,
   AgentTeamWorkerSpawnResult,
@@ -63,6 +67,10 @@ import type {
   ThreadArtifactSetPinnedResult,
   ThreadArtifactUpsertParams,
   ThreadArtifactUpsertResult,
+  ThreadPromoteToOrchestratorParams,
+  ThreadPromoteToOrchestratorResult,
+  ThreadSetTeamModeParams,
+  ThreadSetTeamModeResult,
   ThreadSubscribeParams,
   ThreadSubscribeResult,
   Turn,
@@ -574,6 +582,30 @@ export class RpcClient {
     });
   }
 
+  /** Answers one pending escalation decision of an Agent Worker. */
+  agentTeamWorkerReplyDecision(
+    params: AgentTeamWorkerReplyDecisionParams,
+  ): Promise<AgentTeamWorkerReplyDecisionResult> {
+    return this.request("agent_team_worker_reply_decision", {
+      thread_id: params.thread_id,
+      worker_id: params.worker_id,
+      decision_id: params.decision_id ?? null,
+      text: params.text,
+    });
+  }
+
+  /** Lists the progress and decision events of one thread's Agent Workers. */
+  agentTeamWorkerListEvents(
+    params: AgentTeamWorkerListEventsParams,
+  ): Promise<AgentTeamWorkerListEventsResult> {
+    return this.request("agent_team_worker_list_events", {
+      thread_id: params.thread_id,
+      worker_id: params.worker_id ?? null,
+      after_created_at: params.after_created_at ?? null,
+      limit: params.limit ?? null,
+    });
+  }
+
   /** Updates the global Agent Team scheduling and review policy. */
   agentTeamPolicyUpdate(
     params: AgentTeamPolicyUpdateParams,
@@ -633,6 +665,30 @@ export class RpcClient {
     return this.request("agent_team_playbook_run_cancel", {
       thread_id: params.thread_id,
       playbook_run_id: params.playbook_run_id,
+    });
+  }
+
+  /** Promotes a standard thread into orchestrator mode. */
+  threadPromoteToOrchestrator(
+    params: ThreadPromoteToOrchestratorParams,
+  ): Promise<ThreadPromoteToOrchestratorResult> {
+    return this.request("thread_promote_to_orchestrator", {
+      thread_id: params.thread_id,
+      provider: params.provider ?? null,
+      model: params.model ?? null,
+      reasoning_effort: params.reasoning_effort ?? null,
+      message: params.message ?? null,
+      start_workflow: params.start_workflow ?? null,
+    });
+  }
+
+  /** Switches one thread between collaboration modes. */
+  threadSetTeamMode(
+    params: ThreadSetTeamModeParams,
+  ): Promise<ThreadSetTeamModeResult> {
+    return this.request("thread_set_team_mode", {
+      thread_id: params.thread_id,
+      mode: params.mode,
     });
   }
 

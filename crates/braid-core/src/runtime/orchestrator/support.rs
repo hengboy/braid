@@ -862,8 +862,9 @@ pub(super) async fn insert_thread(
         "INSERT INTO proj_threads \
          (thread_id, project_id, workspace_id, title, status, provider, provider_session_id, model, \
           reasoning_effort, permission_mode, interaction_mode, queue_held, last_event_seq, \
-          updated_at, forked_from_thread_id, completed_at, context_usage_json) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+          updated_at, forked_from_thread_id, completed_at, context_usage_json, team_mode, \
+          promoted_to_orchestrator_after_turn_id, promoted_discussion_rounds) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&thread.thread_id)
     .bind(&thread.project_id)
@@ -882,6 +883,9 @@ pub(super) async fn insert_thread(
     .bind(&thread.forked_from_thread_id)
     .bind(thread.completed_at)
     .bind(context_usage_json)
+    .bind(thread.team_mode.as_str())
+    .bind(&thread.promoted_to_orchestrator_after_turn_id)
+    .bind(thread.promoted_discussion_rounds.map(i64::from))
     .execute(&mut **transaction)
     .await?;
     Ok(())
@@ -1075,6 +1079,91 @@ pub(super) async fn plan_pending_wake_dispatch(
         thread: thread_after,
         cwd,
     })))
+}
+
+/// Consume a thread's pending orchestrator handoff brief inside the caller's transaction.
+///
+/// The brief is returned once (trimmed, non-empty) and cleared in the same transaction so a
+/// promoted conversation injects it into exactly one main-session turn. An absent or blank brief
+/// yields `None` and leaves the column untouched.
+pub(super) async fn take_orchestrator_handoff_brief_in_tx(
+    transaction: &mut Transaction<'_, Sqlite>,
+    thread_id: &str,
+) -> Result<Option<String>, CoreError> {
+    let row =
+        sqlx::query("SELECT orchestrator_handoff_brief FROM proj_threads WHERE thread_id = ?")
+            .bind(thread_id)
+            .fetch_optional(&mut **transaction)
+            .await?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let brief: Option<String> = row.try_get("orchestrator_handoff_brief")?;
+    let Some(brief) = brief
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+    else {
+        return Ok(None);
+    };
+    sqlx::query("UPDATE proj_threads SET orchestrator_handoff_brief = NULL WHERE thread_id = ?")
+        .bind(thread_id)
+        .execute(&mut **transaction)
+        .await?;
+    Ok(Some(brief))
+}
+
+/// Load every persisted Agent Team agent profile override inside the caller's transaction.
+pub(super) async fn list_agent_profile_records_in_tx(
+    transaction: &mut Transaction<'_, Sqlite>,
+) -> Result<Vec<crate::storage::AgentTeamAgentProfileRecord>, CoreError> {
+    let sql = format!(
+        "SELECT {} FROM agent_team_agent_profiles ORDER BY agent_id",
+        crate::storage::agent_team::AGENT_TEAM_AGENT_PROFILE_COLUMNS
+    );
+    let rows = sqlx::query(AssertSqlSafe(sql))
+        .fetch_all(&mut **transaction)
+        .await?;
+    rows.iter()
+        .map(crate::storage::agent_team::agent_team_agent_profile_from_row)
+        .collect()
+}
+
+/// Load every persisted artifact of a thread inside the caller's transaction, oldest first.
+pub(super) async fn list_thread_artifacts_in_tx(
+    transaction: &mut Transaction<'_, Sqlite>,
+    thread_id: &str,
+) -> Result<Vec<braid_protocol::agent_team::ThreadArtifact>, CoreError> {
+    let sql = format!(
+        "SELECT {} FROM proj_thread_artifacts WHERE thread_id = ? \
+         ORDER BY created_at ASC, artifact_id ASC",
+        crate::storage::artifacts::THREAD_ARTIFACT_COLUMNS
+    );
+    let rows = sqlx::query(AssertSqlSafe(sql))
+        .bind(thread_id)
+        .fetch_all(&mut **transaction)
+        .await?;
+    rows.iter()
+        .map(crate::storage::artifacts::thread_artifact_from_row)
+        .collect()
+}
+
+/// Load every persisted Agent Team playbook run of a thread inside the caller's transaction.
+pub(super) async fn list_playbook_runs_in_tx(
+    transaction: &mut Transaction<'_, Sqlite>,
+    thread_id: &str,
+) -> Result<Vec<braid_protocol::agent_team::AgentTeamPlaybookRun>, CoreError> {
+    let sql = format!(
+        "SELECT {} FROM proj_agent_team_playbook_runs WHERE thread_id = ? \
+         ORDER BY started_at ASC, playbook_run_id ASC",
+        crate::storage::agent_team::AGENT_TEAM_PLAYBOOK_RUN_COLUMNS
+    );
+    let rows = sqlx::query(AssertSqlSafe(sql))
+        .bind(thread_id)
+        .fetch_all(&mut **transaction)
+        .await?;
+    rows.iter()
+        .map(crate::storage::agent_team::agent_team_playbook_run_from_row)
+        .collect()
 }
 
 pub(super) async fn load_thread(

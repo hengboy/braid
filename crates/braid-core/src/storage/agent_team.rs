@@ -8,7 +8,8 @@ use braid_protocol::agent_team::{
     AgentTeamAgentUpsertInput, AgentTeamIsolationMode, AgentTeamPermissionPolicy,
     AgentTeamPlaybookRun, AgentTeamPlaybookRunStatus, AgentTeamPlaybookStageState, AgentTeamPolicy,
     AgentTeamToolExecutionSummary, AgentTeamTriggerSource, AgentTeamVerdict,
-    AgentTeamVerificationResult, AgentTeamWorkerItem, AgentTeamWorkerItemKind,
+    AgentTeamVerificationResult, AgentTeamWorkerDecision, AgentTeamWorkerDecisionStatus,
+    AgentTeamWorkerEvent, AgentTeamWorkerEventKind, AgentTeamWorkerItem, AgentTeamWorkerItemKind,
     AgentTeamWorkerStatus, AgentTeamWorkerSummary, AgentTeamWorkerTurn,
     AgentTeamWorktreeMergeState,
 };
@@ -47,6 +48,14 @@ pub fn short_id_from_worker_id(worker_id: &str) -> String {
         .to_ascii_lowercase()
 }
 
+/// Generate a fresh 128-bit random nonce used to attribute Worker MCP tool calls.
+pub fn generate_agent_team_worker_nonce() -> String {
+    use rand::RngCore;
+    let mut bytes = [0u8; 16];
+    rand::rng().fill_bytes(&mut bytes);
+    hex::encode(bytes)
+}
+
 pub(crate) fn resolved_worker_short_id(worker: &AgentTeamWorkerSummary) -> String {
     let short_id = worker.short_id.trim();
     if short_id.is_empty() {
@@ -64,7 +73,40 @@ pub(crate) const AGENT_TEAM_WORKER_COLUMNS: &str = "worker_id, short_id, parent_
      error_code, error_message, usage_json, total_usage_json, changed_files_json, \
      verification_results_json, routing_note, review_round, summarized_to_lead, consumed_by_wait, \
      item_count, turn_count, last_sequence, created_at, started_at, finished_at, \
-     parent_worker_id, depth, auto_feedback, playbook_run_id, tool_execution_json";
+     parent_worker_id, depth, auto_feedback, playbook_run_id, tool_execution_json, \
+     direction, stage_id, latest_progress, latest_progress_percent, progress_updated_at, \
+     (SELECT d.decision_id FROM proj_agent_team_worker_decisions d \
+      WHERE d.worker_id = proj_agent_team_workers.worker_id AND d.status = 'pending' \
+      ORDER BY d.created_at DESC, d.decision_id DESC LIMIT 1) AS pending_decision_id, \
+     (SELECT d.question FROM proj_agent_team_worker_decisions d \
+      WHERE d.worker_id = proj_agent_team_workers.worker_id AND d.status = 'pending' \
+      ORDER BY d.created_at DESC, d.decision_id DESC LIMIT 1) AS pending_decision_question, \
+     (SELECT d.options_json FROM proj_agent_team_worker_decisions d \
+      WHERE d.worker_id = proj_agent_team_workers.worker_id AND d.status = 'pending' \
+      ORDER BY d.created_at DESC, d.decision_id DESC LIMIT 1) AS pending_decision_options_json, \
+     (SELECT d.recommended_option FROM proj_agent_team_worker_decisions d \
+      WHERE d.worker_id = proj_agent_team_workers.worker_id AND d.status = 'pending' \
+      ORDER BY d.created_at DESC, d.decision_id DESC LIMIT 1) AS pending_decision_recommended_option, \
+     (SELECT d.impact FROM proj_agent_team_worker_decisions d \
+      WHERE d.worker_id = proj_agent_team_workers.worker_id AND d.status = 'pending' \
+      ORDER BY d.created_at DESC, d.decision_id DESC LIMIT 1) AS pending_decision_impact, \
+     (SELECT d.turn_ordinal FROM proj_agent_team_worker_decisions d \
+      WHERE d.worker_id = proj_agent_team_workers.worker_id AND d.status = 'pending' \
+      ORDER BY d.created_at DESC, d.decision_id DESC LIMIT 1) AS pending_decision_turn_ordinal, \
+     (SELECT d.created_at FROM proj_agent_team_worker_decisions d \
+      WHERE d.worker_id = proj_agent_team_workers.worker_id AND d.status = 'pending' \
+      ORDER BY d.created_at DESC, d.decision_id DESC LIMIT 1) AS pending_decision_created_at";
+
+/// Selected columns of `proj_agent_team_worker_decisions`, matching
+/// [`agent_team_worker_decision_from_row`].
+pub(crate) const AGENT_TEAM_WORKER_DECISION_COLUMNS: &str = "decision_id, worker_id, parent_thread_id, \
+     turn_ordinal, question, options_json, recommended_option, impact, status, answer_text, \
+     answered_by, created_at, resolved_at";
+
+/// Selected columns of `proj_agent_team_worker_events`, matching
+/// [`agent_team_worker_event_from_row`].
+pub(crate) const AGENT_TEAM_WORKER_EVENT_COLUMNS: &str = "event_id, worker_id, parent_thread_id, kind, \
+     summary, percent, payload_json, created_at";
 
 /// Selected columns of `proj_agent_team_items`, matching [`agent_team_worker_item_from_row`].
 const AGENT_TEAM_WORKER_ITEM_COLUMNS: &str =
@@ -149,6 +191,11 @@ pub struct AgentTeamWorkerPatch {
     pub started_at: Option<Option<i64>>,
     pub finished_at: Option<Option<i64>>,
     pub playbook_run_id: Option<Option<String>>,
+    pub direction: Option<Option<String>>,
+    pub stage_id: Option<Option<String>>,
+    pub latest_progress: Option<Option<String>>,
+    pub latest_progress_percent: Option<Option<u8>>,
+    pub progress_updated_at: Option<Option<i64>>,
 }
 
 impl Storage {
@@ -510,7 +557,9 @@ impl Storage {
              usage_json = ?, \
              total_usage_json = ?, changed_files_json = ?, verification_results_json = ?, \
              tool_execution_json = ?, routing_note = ?, review_round = ?, summarized_to_lead = ?, \
-             consumed_by_wait = ?, started_at = ?, finished_at = ?, playbook_run_id = ? \
+             consumed_by_wait = ?, started_at = ?, finished_at = ?, playbook_run_id = ?, \
+             direction = ?, stage_id = ?, latest_progress = ?, latest_progress_percent = ?, \
+             progress_updated_at = ? \
              WHERE worker_id = ?",
         )
         .bind(worker.agent_id.as_deref())
@@ -543,6 +592,11 @@ impl Storage {
         .bind(worker.started_at)
         .bind(worker.finished_at)
         .bind(worker.playbook_run_id.as_deref())
+        .bind(worker.direction.as_deref())
+        .bind(worker.stage_id.as_deref())
+        .bind(worker.latest_progress.as_deref())
+        .bind(worker.latest_progress_percent.map(i64::from))
+        .bind(worker.progress_updated_at)
         .bind(worker_id)
         .execute(&mut *transaction)
         .await?;
@@ -843,6 +897,337 @@ impl Storage {
         }
         Ok(())
     }
+
+    /// Read the secret nonce stamped onto one Agent Team worker, if any.
+    pub async fn get_agent_team_worker_nonce(
+        &self,
+        worker_id: &str,
+    ) -> Result<Option<String>, CoreError> {
+        let rows = self
+            .fetch_all_read(
+                sqlx::query("SELECT worker_nonce FROM proj_agent_team_workers WHERE worker_id = ?")
+                    .bind(worker_id),
+            )
+            .await?;
+        let row = rows.first().ok_or(CoreError::NotFound)?;
+        Ok(row.try_get("worker_nonce")?)
+    }
+
+    /// Persist or clear the secret nonce of one Agent Team worker.
+    pub async fn set_agent_team_worker_nonce(
+        &self,
+        worker_id: &str,
+        nonce: Option<&str>,
+    ) -> Result<(), CoreError> {
+        crate::metrics::global().record_persist_tx();
+        let affected =
+            sqlx::query("UPDATE proj_agent_team_workers SET worker_nonce = ? WHERE worker_id = ?")
+                .bind(nonce)
+                .bind(worker_id)
+                .execute(&self.write_pool)
+                .await?
+                .rows_affected();
+        if affected == 0 {
+            return Err(CoreError::NotFound);
+        }
+        Ok(())
+    }
+
+    /// Return the worker's existing nonce, generating and persisting one when it is missing.
+    pub async fn ensure_agent_team_worker_nonce(
+        &self,
+        worker_id: &str,
+    ) -> Result<String, CoreError> {
+        if let Some(existing) = self.get_agent_team_worker_nonce(worker_id).await?
+            && !existing.trim().is_empty()
+        {
+            return Ok(existing);
+        }
+        let nonce = generate_agent_team_worker_nonce();
+        self.set_agent_team_worker_nonce(worker_id, Some(&nonce))
+            .await?;
+        Ok(nonce)
+    }
+
+    /// Look up one Agent Team worker by its secret communication nonce.
+    pub async fn find_agent_team_worker_by_nonce(
+        &self,
+        worker_nonce: &str,
+    ) -> Result<Option<AgentTeamWorkerSummary>, CoreError> {
+        let worker_nonce = worker_nonce.trim();
+        if worker_nonce.is_empty() {
+            return Ok(None);
+        }
+        let sql = format!(
+            "SELECT {AGENT_TEAM_WORKER_COLUMNS} FROM proj_agent_team_workers \
+             WHERE worker_nonce = ? LIMIT 1"
+        );
+        let rows = self
+            .fetch_all_read(sqlx::query(AssertSqlSafe(sql)).bind(worker_nonce))
+            .await?;
+        rows.first().map(agent_team_worker_from_row).transpose()
+    }
+
+    /// Persist a new escalation decision requested by one Agent Team worker.
+    pub async fn insert_agent_team_worker_decision(
+        &self,
+        decision: &AgentTeamWorkerDecision,
+    ) -> Result<AgentTeamWorkerDecision, CoreError> {
+        let mut transaction = self.begin_write().await?;
+        let worker_exists: Option<i64> =
+            sqlx::query_scalar("SELECT 1 FROM proj_agent_team_workers WHERE worker_id = ?")
+                .bind(&decision.worker_id)
+                .fetch_optional(&mut *transaction)
+                .await?;
+        if worker_exists.is_none() {
+            return Err(CoreError::NotFound);
+        }
+        let existing: Option<String> = sqlx::query_scalar(
+            "SELECT decision_id FROM proj_agent_team_worker_decisions WHERE decision_id = ?",
+        )
+        .bind(&decision.decision_id)
+        .fetch_optional(&mut *transaction)
+        .await?;
+        if existing.is_some() {
+            return Err(CoreError::InvalidState(format!(
+                "worker decision `{}` already exists",
+                decision.decision_id
+            )));
+        }
+        let options_json = serde_json::to_string(&decision.options)?;
+        sqlx::query(
+            "INSERT INTO proj_agent_team_worker_decisions \
+             (decision_id, worker_id, parent_thread_id, turn_ordinal, question, options_json, \
+              recommended_option, impact, status, answer_text, answered_by, created_at, resolved_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&decision.decision_id)
+        .bind(&decision.worker_id)
+        .bind(&decision.parent_thread_id)
+        .bind(decision.turn_ordinal)
+        .bind(&decision.question)
+        .bind(&options_json)
+        .bind(decision.recommended_option.as_deref())
+        .bind(decision.impact.as_deref())
+        .bind(decision.status.as_str())
+        .bind(decision.answer_text.as_deref())
+        .bind(decision.answered_by.as_deref())
+        .bind(decision.created_at)
+        .bind(decision.resolved_at)
+        .execute(&mut *transaction)
+        .await?;
+        let sql = format!(
+            "SELECT {AGENT_TEAM_WORKER_DECISION_COLUMNS} FROM proj_agent_team_worker_decisions \
+             WHERE decision_id = ?"
+        );
+        let row = sqlx::query(AssertSqlSafe(sql))
+            .bind(&decision.decision_id)
+            .fetch_one(&mut *transaction)
+            .await?;
+        let persisted = agent_team_worker_decision_from_row(&row)?;
+        transaction.commit().await?;
+        Ok(persisted)
+    }
+
+    /// Look up one Agent Team worker decision by identifier.
+    pub async fn get_agent_team_worker_decision(
+        &self,
+        decision_id: &str,
+    ) -> Result<Option<AgentTeamWorkerDecision>, CoreError> {
+        let sql = format!(
+            "SELECT {AGENT_TEAM_WORKER_DECISION_COLUMNS} FROM proj_agent_team_worker_decisions \
+             WHERE decision_id = ?"
+        );
+        let rows = self
+            .fetch_all_read(sqlx::query(AssertSqlSafe(sql)).bind(decision_id))
+            .await?;
+        rows.first()
+            .map(agent_team_worker_decision_from_row)
+            .transpose()
+    }
+
+    /// List every decision of one Agent Team worker, oldest first.
+    pub async fn list_agent_team_worker_decisions(
+        &self,
+        worker_id: &str,
+    ) -> Result<Vec<AgentTeamWorkerDecision>, CoreError> {
+        let sql = format!(
+            "SELECT {AGENT_TEAM_WORKER_DECISION_COLUMNS} FROM proj_agent_team_worker_decisions \
+             WHERE worker_id = ? ORDER BY created_at ASC, decision_id ASC"
+        );
+        let rows = self
+            .fetch_all_read(sqlx::query(AssertSqlSafe(sql)).bind(worker_id))
+            .await?;
+        rows.iter()
+            .map(agent_team_worker_decision_from_row)
+            .collect()
+    }
+
+    /// List every decision requested by any Agent Team worker of one parent thread, oldest first.
+    pub async fn list_agent_team_thread_worker_decisions(
+        &self,
+        parent_thread_id: &str,
+    ) -> Result<Vec<AgentTeamWorkerDecision>, CoreError> {
+        let sql = format!(
+            "SELECT {AGENT_TEAM_WORKER_DECISION_COLUMNS} FROM proj_agent_team_worker_decisions \
+             WHERE parent_thread_id = ? ORDER BY created_at ASC, decision_id ASC"
+        );
+        let rows = self
+            .fetch_all_read(sqlx::query(AssertSqlSafe(sql)).bind(parent_thread_id))
+            .await?;
+        rows.iter()
+            .map(agent_team_worker_decision_from_row)
+            .collect()
+    }
+
+    /// List only still-pending decisions of one Agent Team worker, oldest first.
+    pub async fn list_agent_team_pending_worker_decisions(
+        &self,
+        worker_id: &str,
+    ) -> Result<Vec<AgentTeamWorkerDecision>, CoreError> {
+        let sql = format!(
+            "SELECT {AGENT_TEAM_WORKER_DECISION_COLUMNS} FROM proj_agent_team_worker_decisions \
+             WHERE worker_id = ? AND status = 'pending' \
+             ORDER BY created_at ASC, decision_id ASC"
+        );
+        let rows = self
+            .fetch_all_read(sqlx::query(AssertSqlSafe(sql)).bind(worker_id))
+            .await?;
+        rows.iter()
+            .map(agent_team_worker_decision_from_row)
+            .collect()
+    }
+
+    /// Resolve one Agent Team worker decision, returning `None` when the decision is missing.
+    pub async fn resolve_agent_team_worker_decision(
+        &self,
+        decision_id: &str,
+        status: AgentTeamWorkerDecisionStatus,
+        answer_text: Option<&str>,
+        answered_by: Option<&str>,
+        resolved_at: i64,
+    ) -> Result<Option<AgentTeamWorkerDecision>, CoreError> {
+        let mut transaction = self.begin_write().await?;
+        let affected = sqlx::query(
+            "UPDATE proj_agent_team_worker_decisions \
+             SET status = ?, answer_text = ?, answered_by = ?, resolved_at = ? \
+             WHERE decision_id = ?",
+        )
+        .bind(status.as_str())
+        .bind(answer_text)
+        .bind(answered_by)
+        .bind(resolved_at)
+        .bind(decision_id)
+        .execute(&mut *transaction)
+        .await?
+        .rows_affected();
+        if affected == 0 {
+            transaction.commit().await?;
+            return Ok(None);
+        }
+        let sql = format!(
+            "SELECT {AGENT_TEAM_WORKER_DECISION_COLUMNS} FROM proj_agent_team_worker_decisions \
+             WHERE decision_id = ?"
+        );
+        let row = sqlx::query(AssertSqlSafe(sql))
+            .bind(decision_id)
+            .fetch_optional(&mut *transaction)
+            .await?;
+        let resolved = row
+            .as_ref()
+            .map(agent_team_worker_decision_from_row)
+            .transpose()?;
+        transaction.commit().await?;
+        Ok(resolved)
+    }
+
+    /// Persist a new progress, decision or leader-reply event for one Agent Team worker.
+    pub async fn insert_agent_team_worker_event(
+        &self,
+        event: &AgentTeamWorkerEvent,
+    ) -> Result<AgentTeamWorkerEvent, CoreError> {
+        let mut transaction = self.begin_write().await?;
+        let worker_exists: Option<i64> =
+            sqlx::query_scalar("SELECT 1 FROM proj_agent_team_workers WHERE worker_id = ?")
+                .bind(&event.worker_id)
+                .fetch_optional(&mut *transaction)
+                .await?;
+        if worker_exists.is_none() {
+            return Err(CoreError::NotFound);
+        }
+        let existing: Option<String> = sqlx::query_scalar(
+            "SELECT event_id FROM proj_agent_team_worker_events WHERE event_id = ?",
+        )
+        .bind(&event.event_id)
+        .fetch_optional(&mut *transaction)
+        .await?;
+        if existing.is_some() {
+            return Err(CoreError::InvalidState(format!(
+                "worker event `{}` already exists",
+                event.event_id
+            )));
+        }
+        let payload_json = match &event.payload {
+            Some(payload) => serde_json::to_string(payload)?,
+            None => "{}".to_owned(),
+        };
+        sqlx::query(
+            "INSERT INTO proj_agent_team_worker_events \
+             (event_id, worker_id, parent_thread_id, kind, summary, percent, payload_json, created_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&event.event_id)
+        .bind(&event.worker_id)
+        .bind(&event.parent_thread_id)
+        .bind(event.kind.as_str())
+        .bind(&event.summary)
+        .bind(event.percent.map(i64::from))
+        .bind(&payload_json)
+        .bind(event.created_at)
+        .execute(&mut *transaction)
+        .await?;
+        let sql = format!(
+            "SELECT {AGENT_TEAM_WORKER_EVENT_COLUMNS} FROM proj_agent_team_worker_events \
+             WHERE event_id = ?"
+        );
+        let row = sqlx::query(AssertSqlSafe(sql))
+            .bind(&event.event_id)
+            .fetch_one(&mut *transaction)
+            .await?;
+        let persisted = agent_team_worker_event_from_row(&row)?;
+        transaction.commit().await?;
+        Ok(persisted)
+    }
+
+    /// List every event of one Agent Team worker, oldest first.
+    pub async fn list_agent_team_worker_events(
+        &self,
+        worker_id: &str,
+    ) -> Result<Vec<AgentTeamWorkerEvent>, CoreError> {
+        let sql = format!(
+            "SELECT {AGENT_TEAM_WORKER_EVENT_COLUMNS} FROM proj_agent_team_worker_events \
+             WHERE worker_id = ? ORDER BY created_at ASC, event_id ASC"
+        );
+        let rows = self
+            .fetch_all_read(sqlx::query(AssertSqlSafe(sql)).bind(worker_id))
+            .await?;
+        rows.iter().map(agent_team_worker_event_from_row).collect()
+    }
+
+    /// List every event emitted by any Agent Team worker of one parent thread, oldest first.
+    pub async fn list_agent_team_thread_worker_events(
+        &self,
+        parent_thread_id: &str,
+    ) -> Result<Vec<AgentTeamWorkerEvent>, CoreError> {
+        let sql = format!(
+            "SELECT {AGENT_TEAM_WORKER_EVENT_COLUMNS} FROM proj_agent_team_worker_events \
+             WHERE parent_thread_id = ? ORDER BY created_at ASC, event_id ASC"
+        );
+        let rows = self
+            .fetch_all_read(sqlx::query(AssertSqlSafe(sql)).bind(parent_thread_id))
+            .await?;
+        rows.iter().map(agent_team_worker_event_from_row).collect()
+    }
 }
 
 /// Decode one row of `agent_team_policy` selected with [`AGENT_TEAM_POLICY_COLUMNS`].
@@ -907,6 +1292,42 @@ pub(crate) fn agent_team_worker_from_row(
         .map_err(|_| CoreError::Internal("stored review_round must not be negative".to_owned()))?;
     let depth = u32::try_from(row.try_get::<i64, _>("depth")?)
         .map_err(|_| CoreError::Internal("stored depth must not be negative".to_owned()))?;
+    let latest_progress_percent = match row.try_get::<Option<i64>, _>("latest_progress_percent")? {
+        Some(value) => {
+            let percent = u8::try_from(value).ok();
+            if !matches!(percent, Some(0..=100)) {
+                return Err(CoreError::Internal(
+                    "stored latest_progress_percent must be between 0 and 100".to_owned(),
+                ));
+            }
+            percent
+        }
+        None => None,
+    };
+    let pending_decision = match row.try_get::<Option<String>, _>("pending_decision_id")? {
+        Some(decision_id) => Some(AgentTeamWorkerDecision {
+            decision_id,
+            worker_id: row.try_get("worker_id")?,
+            parent_thread_id: row.try_get("parent_thread_id")?,
+            turn_ordinal: row
+                .try_get::<Option<i64>, _>("pending_decision_turn_ordinal")?
+                .unwrap_or(0),
+            question: row
+                .try_get::<Option<String>, _>("pending_decision_question")?
+                .unwrap_or_default(),
+            options: parse_json_vec::<String>(row.try_get("pending_decision_options_json")?)?,
+            recommended_option: row.try_get("pending_decision_recommended_option")?,
+            impact: row.try_get("pending_decision_impact")?,
+            status: AgentTeamWorkerDecisionStatus::Pending,
+            answer_text: None,
+            answered_by: None,
+            created_at: row
+                .try_get::<Option<i64>, _>("pending_decision_created_at")?
+                .unwrap_or(0),
+            resolved_at: None,
+        }),
+        None => None,
+    };
 
     Ok(AgentTeamWorkerSummary {
         worker_id: row.try_get("worker_id")?,
@@ -960,6 +1381,65 @@ pub(crate) fn agent_team_worker_from_row(
         depth,
         auto_feedback: row.try_get::<i64, _>("auto_feedback")? != 0,
         playbook_run_id: row.try_get("playbook_run_id")?,
+        direction: row.try_get("direction")?,
+        stage_id: row.try_get("stage_id")?,
+        latest_progress: row.try_get("latest_progress")?,
+        latest_progress_percent,
+        progress_updated_at: row.try_get("progress_updated_at")?,
+        pending_decision,
+    })
+}
+
+/// Decode one row of `proj_agent_team_worker_decisions` selected with
+/// [`AGENT_TEAM_WORKER_DECISION_COLUMNS`].
+pub(crate) fn agent_team_worker_decision_from_row(
+    row: &SqliteRow,
+) -> Result<AgentTeamWorkerDecision, CoreError> {
+    Ok(AgentTeamWorkerDecision {
+        decision_id: row.try_get("decision_id")?,
+        worker_id: row.try_get("worker_id")?,
+        parent_thread_id: row.try_get("parent_thread_id")?,
+        turn_ordinal: row.try_get("turn_ordinal")?,
+        question: row.try_get("question")?,
+        options: parse_json_vec::<String>(row.try_get("options_json")?)?,
+        recommended_option: row.try_get("recommended_option")?,
+        impact: row.try_get("impact")?,
+        status: decode_wire_enum::<AgentTeamWorkerDecisionStatus>(
+            &row.try_get::<String, _>("status")?,
+        )?,
+        answer_text: row.try_get("answer_text")?,
+        answered_by: row.try_get("answered_by")?,
+        created_at: row.try_get("created_at")?,
+        resolved_at: row.try_get("resolved_at")?,
+    })
+}
+
+/// Decode one row of `proj_agent_team_worker_events` selected with
+/// [`AGENT_TEAM_WORKER_EVENT_COLUMNS`].
+pub(crate) fn agent_team_worker_event_from_row(
+    row: &SqliteRow,
+) -> Result<AgentTeamWorkerEvent, CoreError> {
+    let percent = row
+        .try_get::<Option<i64>, _>("percent")?
+        .map(|value| {
+            u32::try_from(value).map_err(|_| {
+                CoreError::Internal("stored worker event percent must not be negative".to_owned())
+            })
+        })
+        .transpose()?;
+    let payload = match row.try_get::<Option<String>, _>("payload_json")? {
+        Some(raw) if !raw.trim().is_empty() => Some(serde_json::from_str(&raw)?),
+        _ => None,
+    };
+    Ok(AgentTeamWorkerEvent {
+        event_id: row.try_get("event_id")?,
+        worker_id: row.try_get("worker_id")?,
+        parent_thread_id: row.try_get("parent_thread_id")?,
+        kind: decode_wire_enum::<AgentTeamWorkerEventKind>(&row.try_get::<String, _>("kind")?)?,
+        summary: row.try_get("summary")?,
+        percent,
+        payload,
+        created_at: row.try_get("created_at")?,
     })
 }
 
@@ -1173,6 +1653,21 @@ fn apply_agent_team_worker_patch(
     if let Some(playbook_run_id) = &patch.playbook_run_id {
         worker.playbook_run_id = playbook_run_id.clone();
     }
+    if let Some(direction) = &patch.direction {
+        worker.direction = direction.clone();
+    }
+    if let Some(stage_id) = &patch.stage_id {
+        worker.stage_id = stage_id.clone();
+    }
+    if let Some(latest_progress) = &patch.latest_progress {
+        worker.latest_progress = latest_progress.clone();
+    }
+    if let Some(latest_progress_percent) = patch.latest_progress_percent {
+        worker.latest_progress_percent = latest_progress_percent;
+    }
+    if let Some(progress_updated_at) = patch.progress_updated_at {
+        worker.progress_updated_at = progress_updated_at;
+    }
 }
 
 /// Persist a new Agent Team worker on a caller-provided connection.
@@ -1207,8 +1702,9 @@ pub(crate) async fn insert_agent_team_worker_on(
           error_message, usage_json, total_usage_json, changed_files_json, \
           verification_results_json, tool_execution_json, routing_note, review_round, summarized_to_lead, \
           consumed_by_wait, item_count, turn_count, last_sequence, created_at, started_at, \
-          finished_at, parent_worker_id, depth, auto_feedback, playbook_run_id) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+          finished_at, parent_worker_id, depth, auto_feedback, playbook_run_id, \
+          direction, stage_id, latest_progress, latest_progress_percent, progress_updated_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&worker.worker_id)
     .bind(&short_id)
@@ -1253,6 +1749,11 @@ pub(crate) async fn insert_agent_team_worker_on(
     .bind(i64::from(worker.depth))
     .bind(i64::from(worker.auto_feedback))
     .bind(worker.playbook_run_id.as_deref())
+    .bind(worker.direction.as_deref())
+    .bind(worker.stage_id.as_deref())
+    .bind(worker.latest_progress.as_deref())
+    .bind(worker.latest_progress_percent.map(i64::from))
+    .bind(worker.progress_updated_at)
     .execute(&mut *connection)
     .await?;
     Ok(())

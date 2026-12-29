@@ -19,7 +19,8 @@ use braid_protocol::agent_team::{
 use braid_protocol::domain::{
     Approval, ApprovalDecision, ApprovalKind, ApprovalOutcome, ApprovalRequest, ApprovalStatus,
     BackgroundTaskStatus, BackgroundTaskSummary, BackgroundTaskWakePolicy, InteractionMode,
-    PermissionMode, ServerEvent, SubagentStatus, Thread, Turn, TurnOrigin, TurnStatus, UserMessage,
+    PermissionMode, ServerEvent, SubagentStatus, Thread, ThreadTeamMode, Turn, TurnOrigin,
+    TurnStatus, UserMessage,
 };
 use braid_protocol::rpc::EventEnvelope;
 use serde_json::Value;
@@ -30,8 +31,9 @@ use tokio::task::{JoinHandle, JoinSet};
 use crate::blob_store::BlobStore;
 use crate::error::CoreError;
 use crate::ports::{
-    AdapterError, NormalizedAgentEvent, ProviderAdapter, ProviderRegistry, SteerAck, SteerInput,
-    TURN_INSTRUCTIONS, TurnContext, TurnHandle, UserInputAnswers,
+    AdapterError, NormalizedAgentEvent, ORCHESTRATOR_LEADER_INSTRUCTIONS, ProviderAdapter,
+    ProviderRegistry, SteerAck, SteerInput, TURN_INSTRUCTIONS, TurnContext, TurnHandle,
+    UserInputAnswers,
 };
 use crate::runtime::approval_router::ApprovalRouter;
 use crate::runtime::event_bus::{EventBus, thread_stream_id};
@@ -1304,7 +1306,13 @@ impl ActiveRunSupervisor {
 
         // Every turn carries the instruction; each adapter decides whether its native channel needs
         // it on a fresh session (persisted channels) or on every turn (per-process system prompts).
-        let session_instructions = Some(TURN_INSTRUCTIONS.to_owned());
+        // Orchestrator-mode main sessions append the Team Leader contract to the standard one.
+        let session_instructions = Some(match thread.team_mode {
+            ThreadTeamMode::Orchestrator => {
+                format!("{TURN_INSTRUCTIONS}\n\n{ORCHESTRATOR_LEADER_INSTRUCTIONS}")
+            }
+            ThreadTeamMode::Standard | ThreadTeamMode::Unknown => TURN_INSTRUCTIONS.to_owned(),
+        });
         let synthetic_handle = TurnHandle {
             thread_id: thread.thread_id.clone(),
             turn_id: turn_id.clone(),
@@ -2302,7 +2310,7 @@ impl ActiveRunSupervisor {
             run.status = AgentTeamWorkerStatus::Interrupted;
             run.finished_at = Some(now);
             let event = ServerEvent::AgentTeamWorkerUpdated {
-                worker: run.clone(),
+                worker: Box::new(run.clone()),
             };
             let seq = insert_event(
                 &mut transaction,

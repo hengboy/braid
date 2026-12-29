@@ -2550,7 +2550,7 @@ describe("workbench tab localization", () => {
     expect(screen.getByRole("tab", { name: "Files" })).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: "Switch language" }));
-    expect(screen.getByRole("tab", { name: "审查" })).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: "评审" })).toBeInTheDocument();
     expect(screen.getByRole("tab", { name: "文件" })).toBeInTheDocument();
   });
 

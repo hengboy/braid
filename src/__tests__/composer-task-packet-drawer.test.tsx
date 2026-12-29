@@ -332,6 +332,24 @@ describe("ComposerTaskPacketDrawer", () => {
       isolationMode: "shared_read",
       workspaceFromWorkerId: "worker-2",
     });
+    expect(
+      defaultComposerTaskPacketValue({
+        target: {
+          kind: "agent",
+          id: "orchestrator",
+          token: "@orchestrator",
+          agent: agents[3],
+        },
+        permissionMode: "supervised",
+        pinnedArtifactIds: [],
+        draftAttachmentIds: [],
+        inlineWorkerIds: [],
+        workers: [worker()],
+      }),
+    ).toMatchObject({
+      isolationMode: "isolated_worktree",
+      workspaceFromWorkerId: null,
+    });
   });
 
   it("renders a collapsed capsule and expands the drawer until Escape dismisses it", async () => {

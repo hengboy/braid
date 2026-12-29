@@ -19,24 +19,27 @@ use braid_core::runtime::{Runtime, RuntimeConfig, RuntimeHandle, RuntimePorts};
 use braid_core::storage::{Storage, StorageConfig};
 use braid_core::testing::{MockProvider, MockRegistry, MockTurnScript};
 use braid_protocol::agent_team::{
-    AgentTeamIsolationMode, AgentTeamPermissionPolicy, AgentTeamTaskPacket, AgentTeamTriggerSource,
-    AgentTeamVerdict, AgentTeamWorkerItemKind, AgentTeamWorkerStatus, AgentTeamWorkerSummary,
-    AgentTeamWorktreeMergeState,
+    AgentTeamAgentUpsertInput, AgentTeamIsolationMode, AgentTeamPermissionPolicy,
+    AgentTeamPlaybookRunStatus, AgentTeamTaskPacket, AgentTeamTriggerSource, AgentTeamVerdict,
+    AgentTeamWorkerDecisionStatus, AgentTeamWorkerEventKind, AgentTeamWorkerItemKind,
+    AgentTeamWorkerStatus, AgentTeamWorkerSummary, AgentTeamWorktreeMergeState,
 };
+use braid_protocol::domain::ThreadTeamMode;
 use braid_protocol::domain::{
     ApprovalDecision, ApprovalKind, ApprovalOutcome, ApprovalRequest, ApprovalStatus,
-    DeliveryIntent, DispatchMode, InteractionMode, PermissionMode, ServerEvent, ToolCallStatus,
-    TurnOrigin, TurnStatus, UserMessage,
+    DeliveryIntent, DirectedWakeSource, DispatchMode, InteractionMode, PermissionMode, ServerEvent,
+    ThreadStatus, ToolCallStatus, TurnOrigin, TurnStatus, UserMessage,
 };
 use braid_protocol::error::ErrorCode;
 use braid_protocol::host::ProviderCapabilities;
 use braid_protocol::rpc::{
-    AgentTeamAgentListParams, AgentTeamPolicyUpdateParams, AgentTeamWorkerCancelParams,
-    AgentTeamWorkerFollowupParams, AgentTeamWorkerHandoffParams, AgentTeamWorkerHistoryParams,
-    AgentTeamWorkerHistoryResult, AgentTeamWorkerRetryParams, AgentTeamWorkerSpawnParams,
-    AgentTeamWorkerSpawnResult, AgentTeamWorkerSpawnTarget, AgentTeamWorkerSteerParams,
-    AgentTeamWorktreeDiscardParams, AgentTeamWorktreeMergeParams, Command, CommandEnvelope,
-    CommandStatus, MessageSubmitParams, ThreadCreateParams,
+    AgentTeamAgentListParams, AgentTeamAgentUpsertParams, AgentTeamPolicyUpdateParams,
+    AgentTeamWorkerCancelParams, AgentTeamWorkerFollowupParams, AgentTeamWorkerHandoffParams,
+    AgentTeamWorkerHistoryParams, AgentTeamWorkerHistoryResult, AgentTeamWorkerRetryParams,
+    AgentTeamWorkerSpawnParams, AgentTeamWorkerSpawnResult, AgentTeamWorkerSpawnTarget,
+    AgentTeamWorkerSteerParams, AgentTeamWorktreeDiscardParams, AgentTeamWorktreeMergeParams,
+    Command, CommandEnvelope, CommandStatus, MessageSubmitParams, ThreadCreateParams,
+    ThreadPromoteToOrchestratorParams, ThreadPromoteToOrchestratorResult, ThreadSetTeamModeParams,
 };
 use serde_json::json;
 use tempfile::TempDir;
@@ -327,6 +330,8 @@ fn target(
         isolation_mode: None,
         title: None,
         auto_feedback: None,
+        direction: None,
+        stage_id: None,
         task_packet: AgentTeamTaskPacket {
             goal: goal.to_owned(),
             read_scope: vec!["crates/braid-core".to_owned()],
@@ -1360,6 +1365,12 @@ fn seeded_run(
         depth: 0,
         auto_feedback: false,
         playbook_run_id: None,
+        direction: None,
+        stage_id: None,
+        latest_progress: None,
+        latest_progress_percent: None,
+        progress_updated_at: None,
+        pending_decision: None,
     }
 }
 
@@ -3297,11 +3308,19 @@ async fn orchestrator_delegates_one_layer_and_clamps_child_permissions() {
     assert_eq!(child.depth, 1);
     assert!(!child.auto_feedback, "child runs never auto-feedback");
     assert_eq!(
-        child.permission_policy,
+        root.permission_policy,
         AgentTeamPermissionPolicy::ReadOnly,
-        "read-only orchestrator clamps an implementer child to read-only"
+        "the orchestrator itself remains read-only under a Supervised session"
     );
-    assert_eq!(child.isolation_mode, AgentTeamIsolationMode::SharedRead);
+    assert_eq!(
+        child.permission_policy,
+        AgentTeamPermissionPolicy::IsolatedWrite,
+        "an orchestrator child implementer inherits the Supervised session IsolatedWrite policy"
+    );
+    assert_eq!(
+        child.isolation_mode,
+        AgentTeamIsolationMode::IsolatedWorktree
+    );
 
     let wait_contexts = wait_until(|| async { alpha.contexts().len() >= 2 }).await;
     assert!(
@@ -4182,4 +4201,1450 @@ fn delegation_prompts_require_user_confirmation_before_follow_up_workers() {
             && instructions.contains("verify_exit_codes"),
         "TURN_INSTRUCTIONS must document spawn preflight options"
     );
+}
+
+#[tokio::test]
+async fn worker_nonce_is_persisted_and_only_injected_into_the_first_turn_prompt() {
+    let alpha = provider();
+    let rig = Rig::new(tempfile::tempdir().expect("tempdir"), vec![alpha.clone()]).await;
+    alpha.queue_turn(MockTurnScript::default());
+    let response = rig
+        .submit(
+            "spawn-nonce",
+            spawn_command(
+                &rig.thread_id,
+                vec![target(
+                    Some("scout"),
+                    Some("alpha"),
+                    Some("m"),
+                    None,
+                    "inspect worker nonce",
+                )],
+            ),
+        )
+        .await;
+    assert_eq!(response.status, CommandStatus::Accepted, "{response:?}");
+    let run = spawn_result(&response).workers.remove(0);
+    let nonce = rig
+        .storage
+        .get_agent_team_worker_nonce(&run.worker_id)
+        .await
+        .expect("nonce lookup")
+        .expect("spawn persists a worker nonce");
+    assert_eq!(nonce.len(), 32, "nonce is 128-bit lowercase hex");
+    assert!(
+        wait_until(|| {
+            let alpha = alpha.clone();
+            async move { !alpha.contexts().is_empty() }
+        })
+        .await,
+        "first worker context recorded"
+    );
+    let contexts = alpha.contexts();
+    let first = contexts
+        .iter()
+        .find(|context| context.turn_id == run.worker_id)
+        .expect("first worker context");
+    let instructions = first.session_instructions.clone().unwrap_or_default();
+    assert!(
+        instructions.contains(&format!("worker_nonce={nonce}")),
+        "first-turn guardrails must carry the worker nonce: {instructions}"
+    );
+    assert!(
+        instructions.contains("Leaf communication"),
+        "guardrails must describe the leaf communication restriction"
+    );
+    assert!(
+        !first.user_message.text.contains(&nonce),
+        "the nonce must never leak into the user message"
+    );
+    assert!(
+        first.env.iter().all(|(_, value)| !value.contains(&nonce)),
+        "the nonce must never leak into the worker environment"
+    );
+
+    let finished = rig
+        .handle
+        .wait_agent_team_workers(
+            &rig.thread_id,
+            std::slice::from_ref(&run.worker_id),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("worker completes");
+    assert_eq!(finished[0].status, AgentTeamWorkerStatus::Completed);
+
+    alpha.queue_turn(MockTurnScript::default());
+    let followup = rig
+        .submit(
+            "followup-nonce",
+            Command::AgentTeamWorkerFollowup(AgentTeamWorkerFollowupParams {
+                thread_id: rig.thread_id.clone(),
+                worker_id: run.worker_id.clone(),
+                text: "please continue".to_owned(),
+            }),
+        )
+        .await;
+    assert_eq!(followup.status, CommandStatus::Accepted, "{followup:?}");
+    assert!(
+        wait_until(|| {
+            let alpha = alpha.clone();
+            async move { alpha.contexts().len() >= 2 }
+        })
+        .await,
+        "follow-up worker context recorded"
+    );
+    let contexts = alpha.contexts();
+    let second = contexts
+        .iter()
+        .find(|context| {
+            context.turn_id == run.worker_id && context.user_message.text == "please continue"
+        })
+        .expect("second worker context");
+    assert!(
+        second.provider_session_id.is_some(),
+        "the follow-up reuses the provider session"
+    );
+    let second_instructions = second.session_instructions.clone().unwrap_or_default();
+    assert!(
+        second_instructions.contains("Leaf communication"),
+        "guardrails are still present on the resumed session"
+    );
+    assert!(
+        !second_instructions.contains(&nonce) && !second_instructions.contains("worker_nonce="),
+        "the nonce must not be reinjected into a resumed session: {second_instructions}"
+    );
+    assert!(
+        !second.user_message.text.contains(&nonce),
+        "the follow-up user message must not carry the nonce"
+    );
+    rig.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn waiting_decision_lifecycle_notifies_leader_and_resumes_same_provider_session() {
+    let alpha = provider();
+    let rig = Rig::new(tempfile::tempdir().expect("tempdir"), vec![alpha.clone()]).await;
+    rig.set_max_concurrency(1).await;
+    alpha.queue_turn(MockTurnScript {
+        start_delay: Some(Duration::from_millis(500)),
+        ..Default::default()
+    });
+    let response = rig
+        .submit(
+            "spawn-decision-worker",
+            spawn_command(
+                &rig.thread_id,
+                vec![target(
+                    Some("implementer"),
+                    Some("alpha"),
+                    Some("m"),
+                    Some(AgentTeamPermissionPolicy::ReadOnly),
+                    "request a decision",
+                )],
+            ),
+        )
+        .await;
+    assert_eq!(response.status, CommandStatus::Accepted, "{response:?}");
+    let worker = spawn_result(&response).workers.remove(0);
+    assert!(
+        wait_until(|| {
+            let alpha = alpha.clone();
+            async move { !alpha.contexts().is_empty() }
+        })
+        .await,
+        "first worker context recorded"
+    );
+    let (decision_worker, decision) = rig
+        .handle
+        .request_agent_team_worker_decision(
+            &worker.worker_id,
+            "Choose an API shape",
+            vec!["A".to_owned(), "B".to_owned()],
+            Some("A".to_owned()),
+            Some("affects the public API".to_owned()),
+        )
+        .await
+        .expect("decision request should succeed");
+    assert_eq!(decision.status, AgentTeamWorkerDecisionStatus::Pending);
+    assert_eq!(decision.question, "Choose an API shape");
+    assert_eq!(decision.options, vec!["A".to_owned(), "B".to_owned()]);
+    assert!(decision_worker.pending_decision.is_some());
+
+    let queued_response = rig
+        .submit(
+            "spawn-queued-after-decision",
+            spawn_command(
+                &rig.thread_id,
+                vec![target(
+                    Some("scout"),
+                    Some("alpha"),
+                    Some("m"),
+                    None,
+                    "queued second worker",
+                )],
+            ),
+        )
+        .await;
+    assert_eq!(
+        queued_response.status,
+        CommandStatus::Accepted,
+        "{queued_response:?}"
+    );
+    let queued_worker = spawn_result(&queued_response).workers.remove(0);
+    assert_eq!(queued_worker.status, AgentTeamWorkerStatus::Queued);
+
+    assert!(
+        wait_until(|| {
+            let storage = rig.storage.clone();
+            let worker_id = worker.worker_id.clone();
+            async move {
+                storage
+                    .get_agent_team_worker(&worker_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|worker| worker.status == AgentTeamWorkerStatus::WaitingDecision)
+            }
+        })
+        .await,
+        "worker must enter WaitingDecision when its turn completes with a pending decision"
+    );
+    let stored = rig
+        .storage
+        .get_agent_team_worker(&worker.worker_id)
+        .await
+        .expect("worker lookup")
+        .expect("worker row");
+    assert!(stored.pending_decision.is_some());
+    assert_eq!(
+        stored
+            .pending_decision
+            .as_ref()
+            .map(|pending| pending.decision_id.as_str()),
+        Some(decision.decision_id.as_str())
+    );
+    let original_session = stored
+        .provider_session_id
+        .clone()
+        .expect("first turn provider session");
+    assert!(
+        wait_until(|| {
+            let alpha = alpha.clone();
+            async move { alpha.contexts().len() >= 2 }
+        })
+        .await,
+        "WaitingDecision must free the concurrency slot for the queued worker"
+    );
+
+    let wait_started = std::time::Instant::now();
+    let waited = rig
+        .handle
+        .wait_agent_team_workers(
+            &rig.thread_id,
+            std::slice::from_ref(&worker.worker_id),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("wait returns immediately for WaitingDecision");
+    assert!(
+        wait_started.elapsed() < Duration::from_secs(1),
+        "WaitingDecision wait must not block until timeout: {:?}",
+        wait_started.elapsed()
+    );
+    assert_eq!(waited[0].status, AgentTeamWorkerStatus::WaitingDecision);
+    assert!(waited[0].pending_decision.is_some());
+    let after_wait = rig
+        .storage
+        .get_agent_team_worker(&worker.worker_id)
+        .await
+        .expect("worker lookup")
+        .expect("worker row");
+    assert!(
+        !after_wait.consumed_by_wait && !after_wait.summarized_to_lead,
+        "WaitingDecision must not be consumed by wait"
+    );
+
+    let turns = rig
+        .storage
+        .list_turns(&rig.thread_id)
+        .await
+        .expect("thread turns");
+    let wake = turns
+        .iter()
+        .find(|turn| turn.wake_source == Some(DirectedWakeSource::AgentTeamDecision))
+        .expect("decision DirectedWake turn");
+    assert_eq!(wake.origin, Some(TurnOrigin::DirectedWake));
+    assert_eq!(wake.wake_of_turn_id, worker.parent_turn_id);
+    let wake_key = rig
+        .storage
+        .turn_wake_key(&wake.turn_id)
+        .await
+        .expect("wake key lookup");
+    assert_eq!(
+        wake_key.as_deref(),
+        Some(format!("agent-team-decision:{}", decision.decision_id).as_str())
+    );
+    let wake_text = &wake.user_message.text;
+    assert!(wake_text.contains(&decision.decision_id), "{wake_text}");
+    let direction = worker.direction.as_deref().expect("direction assigned");
+    assert!(
+        wake_text.contains(&format!("@implementer/{direction}")),
+        "decision wake message must carry the reply handle: {wake_text}"
+    );
+
+    alpha.queue_turn(MockTurnScript::default());
+    let reply = rig
+        .handle
+        .reply_agent_team_worker(
+            rig.thread_id.clone(),
+            format!("@implementer/{direction}"),
+            "Use option A".to_owned(),
+            Some(decision.decision_id.clone()),
+            None,
+            true,
+        )
+        .await
+        .expect("leader reply should succeed");
+    assert_eq!(reply["action"], json!("decision"));
+    assert_eq!(reply["decision"]["status"], json!("answered_by_leader"));
+    assert_eq!(reply["decision"]["answered_by"], json!("leader"));
+    assert_eq!(reply["decision"]["answer_text"], json!("Use option A"));
+    assert!(
+        wait_until(|| {
+            let storage = rig.storage.clone();
+            let worker_id = worker.worker_id.clone();
+            async move {
+                storage
+                    .get_agent_team_worker(&worker_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|worker| worker.status == AgentTeamWorkerStatus::Completed)
+            }
+        })
+        .await,
+        "replied worker resumes and completes"
+    );
+    let contexts = alpha.contexts();
+    let resumed_contexts: Vec<_> = contexts
+        .iter()
+        .filter(|context| context.turn_id == worker.worker_id)
+        .collect();
+    assert_eq!(resumed_contexts.len(), 2, "worker ran two turns");
+    assert_eq!(
+        resumed_contexts[1].provider_session_id.as_deref(),
+        Some(original_session.as_str()),
+        "resumed decision turn reuses the original provider session"
+    );
+    assert_eq!(resumed_contexts[1].user_message.text, "Use option A");
+    let worker_turns = rig
+        .storage
+        .list_agent_team_worker_turns(&worker.worker_id)
+        .await
+        .expect("worker turns");
+    assert_eq!(
+        worker_turns.iter().map(|turn| turn.ordinal).max(),
+        Some(2),
+        "decision reply appends turn ordinal 2: {worker_turns:?}"
+    );
+    assert!(
+        worker_turns
+            .iter()
+            .any(|turn| turn.ordinal == 2 && turn.user_message.text == "Use option A")
+    );
+    let events = rig
+        .storage
+        .list_agent_team_worker_events(&worker.worker_id)
+        .await
+        .expect("worker events");
+    assert!(
+        events.iter().any(|event| {
+            event.kind == AgentTeamWorkerEventKind::DecisionAnswered
+                && event.summary == "Use option A"
+                && event
+                    .payload
+                    .as_ref()
+                    .and_then(|payload| payload.get("answered_by"))
+                    == Some(&json!("leader"))
+        }),
+        "leader reply records DecisionAnswered with answered_by=leader: {events:?}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| event.kind == AgentTeamWorkerEventKind::LeaderReply),
+        "leader decision reply must not duplicate a LeaderReply event: {events:?}"
+    );
+    let events_after = rig
+        .storage
+        .list_agent_team_worker_events(&worker.worker_id)
+        .await
+        .expect("worker events");
+    assert!(events_after.iter().any(|event| {
+        event.kind == AgentTeamWorkerEventKind::DecisionRequested
+            && event.summary == "Choose an API shape"
+    }));
+    let decisions = rig
+        .storage
+        .list_agent_team_worker_decisions(&worker.worker_id)
+        .await
+        .expect("worker decisions");
+    assert_eq!(
+        decisions[0].status,
+        AgentTeamWorkerDecisionStatus::AnsweredByLeader
+    );
+    assert_eq!(decisions[0].answered_by.as_deref(), Some("leader"));
+    rig.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn reply_worker_routes_terminal_followup_and_running_steer() {
+    let alpha = provider();
+    let rig = Rig::new(tempfile::tempdir().expect("tempdir"), vec![alpha.clone()]).await;
+    alpha.queue_turn(MockTurnScript::default());
+    let response = rig
+        .submit(
+            "spawn-terminal-reply",
+            spawn_command(
+                &rig.thread_id,
+                vec![target(
+                    Some("scout"),
+                    Some("alpha"),
+                    Some("m"),
+                    None,
+                    "finish then follow up",
+                )],
+            ),
+        )
+        .await;
+    assert_eq!(response.status, CommandStatus::Accepted);
+    let terminal_worker = spawn_result(&response).workers.remove(0);
+    let finished = rig
+        .handle
+        .wait_agent_team_workers(
+            &rig.thread_id,
+            std::slice::from_ref(&terminal_worker.worker_id),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("worker completes");
+    assert_eq!(finished[0].status, AgentTeamWorkerStatus::Completed);
+
+    alpha.queue_turn(MockTurnScript::default());
+    let followup = rig
+        .handle
+        .reply_agent_team_worker(
+            rig.thread_id.clone(),
+            terminal_worker.short_id.clone(),
+            "please continue".to_owned(),
+            None,
+            None,
+            true,
+        )
+        .await
+        .expect("terminal worker reply routes to follow-up");
+    assert_eq!(followup["action"], json!("followup"));
+    assert!(followup["decision"].is_null());
+    assert!(
+        wait_until(|| {
+            let storage = rig.storage.clone();
+            let worker_id = terminal_worker.worker_id.clone();
+            async move {
+                let turns = storage
+                    .list_agent_team_worker_turns(&worker_id)
+                    .await
+                    .unwrap_or_default();
+                turns.iter().any(|turn| turn.ordinal == 2)
+                    && storage
+                        .get_agent_team_worker(&worker_id)
+                        .await
+                        .ok()
+                        .flatten()
+                        .is_some_and(|worker| worker.status == AgentTeamWorkerStatus::Completed)
+            }
+        })
+        .await,
+        "follow-up turn finishes"
+    );
+
+    alpha.queue_turn(MockTurnScript {
+        hold_until_cancel: true,
+        ..Default::default()
+    });
+    let running_response = rig
+        .submit(
+            "spawn-running-reply",
+            spawn_command(
+                &rig.thread_id,
+                vec![target(
+                    Some("scout"),
+                    Some("alpha"),
+                    Some("m"),
+                    None,
+                    "stay running for steer",
+                )],
+            ),
+        )
+        .await;
+    assert_eq!(running_response.status, CommandStatus::Accepted);
+    let running_worker = spawn_result(&running_response).workers.remove(0);
+    assert!(
+        wait_until(|| {
+            let storage = rig.storage.clone();
+            let worker_id = running_worker.worker_id.clone();
+            async move {
+                storage
+                    .get_agent_team_worker(&worker_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|worker| worker.status == AgentTeamWorkerStatus::Running)
+            }
+        })
+        .await,
+        "worker should be running"
+    );
+    let steer = rig
+        .handle
+        .reply_agent_team_worker(
+            rig.thread_id.clone(),
+            running_worker.worker_id.clone(),
+            "keep going".to_owned(),
+            None,
+            None,
+            true,
+        )
+        .await
+        .expect("running worker reply routes to steer");
+    assert_eq!(steer["action"], json!("steer"));
+    assert!(
+        wait_until(|| {
+            let alpha = alpha.clone();
+            async move {
+                alpha
+                    .steer_inputs()
+                    .iter()
+                    .any(|input| input.text == "keep going")
+            }
+        })
+        .await,
+        "steer reaches the provider"
+    );
+    let cancelled = rig
+        .submit(
+            "cancel-steered-worker",
+            Command::AgentTeamWorkerCancel(AgentTeamWorkerCancelParams {
+                thread_id: rig.thread_id.clone(),
+                worker_id: running_worker.worker_id.clone(),
+            }),
+        )
+        .await;
+    assert_eq!(cancelled.status, CommandStatus::Accepted);
+    rig.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn cancelling_waiting_decision_worker_clears_pending_decisions() {
+    let alpha = provider();
+    let rig = Rig::new(tempfile::tempdir().expect("tempdir"), vec![alpha.clone()]).await;
+    alpha.queue_turn(MockTurnScript {
+        start_delay: Some(Duration::from_millis(400)),
+        ..Default::default()
+    });
+    let response = rig
+        .submit(
+            "spawn-cancel-waiting",
+            spawn_command(
+                &rig.thread_id,
+                vec![target(
+                    Some("implementer"),
+                    Some("alpha"),
+                    Some("m"),
+                    Some(AgentTeamPermissionPolicy::ReadOnly),
+                    "cancel a waiting decision",
+                )],
+            ),
+        )
+        .await;
+    assert_eq!(response.status, CommandStatus::Accepted);
+    let worker = spawn_result(&response).workers.remove(0);
+    assert!(
+        wait_until(|| {
+            let alpha = alpha.clone();
+            async move { !alpha.contexts().is_empty() }
+        })
+        .await
+    );
+    rig.handle
+        .request_agent_team_worker_decision(
+            &worker.worker_id,
+            "Cancel me?",
+            vec!["yes".to_owned()],
+            None,
+            None,
+        )
+        .await
+        .expect("decision request");
+    assert!(
+        wait_until(|| {
+            let storage = rig.storage.clone();
+            let worker_id = worker.worker_id.clone();
+            async move {
+                storage
+                    .get_agent_team_worker(&worker_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|worker| worker.status == AgentTeamWorkerStatus::WaitingDecision)
+            }
+        })
+        .await,
+        "worker enters WaitingDecision"
+    );
+    let cancelled = rig
+        .submit(
+            "cancel-waiting-decision",
+            Command::AgentTeamWorkerCancel(AgentTeamWorkerCancelParams {
+                thread_id: rig.thread_id.clone(),
+                worker_id: worker.worker_id.clone(),
+            }),
+        )
+        .await;
+    assert_eq!(cancelled.status, CommandStatus::Accepted, "{cancelled:?}");
+    let stored = rig
+        .storage
+        .get_agent_team_worker(&worker.worker_id)
+        .await
+        .expect("worker lookup")
+        .expect("worker row");
+    assert_eq!(stored.status, AgentTeamWorkerStatus::Cancelled);
+    assert!(stored.pending_decision.is_none());
+    let decisions = rig
+        .storage
+        .list_agent_team_worker_decisions(&worker.worker_id)
+        .await
+        .expect("worker decisions");
+    assert_eq!(
+        decisions[0].status,
+        AgentTeamWorkerDecisionStatus::Cancelled
+    );
+    assert!(decisions[0].resolved_at.is_some());
+    rig.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn directions_are_slugified_deduplicated_and_write_scopes_conflict_validated() {
+    let alpha = provider();
+    let rig = Rig::new(tempfile::tempdir().expect("tempdir"), vec![alpha.clone()]).await;
+
+    let mut first = target(
+        Some("implementer"),
+        Some("alpha"),
+        Some("m"),
+        Some(AgentTeamPermissionPolicy::ReadOnly),
+        "first direction",
+    );
+    first.direction = Some("Auth API".to_owned());
+    let mut second = target(
+        Some("implementer"),
+        Some("alpha"),
+        Some("m"),
+        Some(AgentTeamPermissionPolicy::ReadOnly),
+        "second direction",
+    );
+    second.direction = Some("Auth API".to_owned());
+    let directions = rig
+        .submit(
+            "spawn-direction-dedupe",
+            spawn_command(&rig.thread_id, vec![first, second]),
+        )
+        .await;
+    assert_eq!(directions.status, CommandStatus::Accepted, "{directions:?}");
+    let workers = spawn_result(&directions).workers;
+    assert_eq!(workers[0].direction.as_deref(), Some("auth-api"));
+    assert_eq!(workers[1].direction.as_deref(), Some("auth-api-2"));
+
+    let mut scope_one = target(
+        Some("implementer"),
+        Some("alpha"),
+        Some("m"),
+        Some(AgentTeamPermissionPolicy::AutoWrite),
+        "write one",
+    );
+    scope_one.task_packet.write_scope = vec!["crates/x".to_owned()];
+    scope_one.isolation_mode = Some(AgentTeamIsolationMode::SharedWrite);
+    let mut scope_two = target(
+        Some("implementer"),
+        Some("alpha"),
+        Some("m"),
+        Some(AgentTeamPermissionPolicy::AutoWrite),
+        "write two",
+    );
+    scope_two.task_packet.write_scope = vec!["./crates/x/sub/".to_owned()];
+    let conflict = rig
+        .submit(
+            "spawn-scope-conflict-batch",
+            spawn_command(&rig.thread_id, vec![scope_one, scope_two]),
+        )
+        .await;
+    assert_eq!(conflict.status, CommandStatus::Rejected, "{conflict:?}");
+    let error = conflict.error.expect("conflict error");
+    assert_eq!(error.code, ErrorCode::ValidationFailed);
+    assert!(error.message.contains("write_scope"), "{}", error.message);
+    assert!(error.message.contains("crates/x"), "{}", error.message);
+    assert!(error.message.contains("crates/x/sub"), "{}", error.message);
+
+    let mut multi_a = target(
+        Some("implementer"),
+        Some("alpha"),
+        Some("m"),
+        Some(AgentTeamPermissionPolicy::AutoWrite),
+        "multi writer a",
+    );
+    multi_a.task_packet.write_scope = vec!["crates/a".to_owned()];
+    multi_a.isolation_mode = Some(AgentTeamIsolationMode::SharedWrite);
+    let mut multi_b = target(
+        Some("implementer"),
+        Some("alpha"),
+        Some("m"),
+        Some(AgentTeamPermissionPolicy::AutoWrite),
+        "multi writer b",
+    );
+    multi_b.task_packet.write_scope = vec!["crates/b".to_owned()];
+    multi_b.isolation_mode = Some(AgentTeamIsolationMode::SharedWrite);
+    let multi = rig
+        .submit(
+            "spawn-multi-writer-isolation",
+            spawn_command(&rig.thread_id, vec![multi_a, multi_b]),
+        )
+        .await;
+    assert_eq!(multi.status, CommandStatus::Accepted, "{multi:?}");
+    let multi_workers = spawn_result(&multi).workers;
+    for worker in &multi_workers {
+        assert_eq!(
+            worker.isolation_mode,
+            AgentTeamIsolationMode::IsolatedWorktree,
+            "concurrent writers must be forced into isolated worktrees: {worker:?}"
+        );
+    }
+    let multi_ids: Vec<String> = multi_workers
+        .iter()
+        .map(|worker| worker.worker_id.clone())
+        .collect();
+    rig.handle
+        .wait_agent_team_workers(&rig.thread_id, &multi_ids, Duration::from_secs(5))
+        .await
+        .expect("multi writers finish");
+
+    let mut single = target(
+        Some("implementer"),
+        Some("alpha"),
+        Some("m"),
+        Some(AgentTeamPermissionPolicy::AutoWrite),
+        "single writer",
+    );
+    single.task_packet.write_scope = vec!["crates/c".to_owned()];
+    single.isolation_mode = Some(AgentTeamIsolationMode::SharedWrite);
+    let single_response = rig
+        .submit(
+            "spawn-single-writer-shared",
+            spawn_command(&rig.thread_id, vec![single]),
+        )
+        .await;
+    assert_eq!(
+        single_response.status,
+        CommandStatus::Accepted,
+        "{single_response:?}"
+    );
+    let single_worker = spawn_result(&single_response).workers.remove(0);
+    assert_eq!(
+        single_worker.isolation_mode,
+        AgentTeamIsolationMode::SharedWrite
+    );
+    let _ = rig
+        .handle
+        .wait_agent_team_workers(
+            &rig.thread_id,
+            std::slice::from_ref(&single_worker.worker_id),
+            Duration::from_secs(5),
+        )
+        .await;
+
+    alpha.queue_turn(MockTurnScript {
+        hold_until_cancel: true,
+        ..Default::default()
+    });
+    let mut active = target(
+        Some("implementer"),
+        Some("alpha"),
+        Some("m"),
+        Some(AgentTeamPermissionPolicy::AutoWrite),
+        "active auth writer",
+    );
+    active.direction = Some("auth-api".to_owned());
+    active.task_packet.write_scope = vec!["crates/auth".to_owned()];
+    let active_response = rig
+        .submit(
+            "spawn-active-writer",
+            spawn_command(&rig.thread_id, vec![active]),
+        )
+        .await;
+    assert_eq!(
+        active_response.status,
+        CommandStatus::Accepted,
+        "{active_response:?}"
+    );
+    let active_worker = spawn_result(&active_response).workers.remove(0);
+    assert!(
+        wait_until(|| {
+            let storage = rig.storage.clone();
+            let worker_id = active_worker.worker_id.clone();
+            async move {
+                storage
+                    .get_agent_team_worker(&worker_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|worker| worker.status == AgentTeamWorkerStatus::Running)
+            }
+        })
+        .await,
+        "active writer should be running"
+    );
+    let mut overlapping = target(
+        Some("implementer"),
+        Some("alpha"),
+        Some("m"),
+        Some(AgentTeamPermissionPolicy::AutoWrite),
+        "overlapping writer",
+    );
+    overlapping.task_packet.write_scope = vec!["crates/auth/session".to_owned()];
+    let rejected = rig
+        .submit(
+            "spawn-overlapping-active-writer",
+            spawn_command(&rig.thread_id, vec![overlapping]),
+        )
+        .await;
+    assert_eq!(rejected.status, CommandStatus::Rejected, "{rejected:?}");
+    let error = rejected.error.expect("overlap error");
+    assert_eq!(error.code, ErrorCode::ValidationFailed);
+    assert!(error.message.contains("write_scope"), "{}", error.message);
+    assert!(error.message.contains("crates/auth"), "{}", error.message);
+    assert!(
+        error.message.contains("crates/auth/session"),
+        "{}",
+        error.message
+    );
+    assert!(
+        error.message.contains("implementer/auth-api"),
+        "conflict message must identify the conflicting worker: {}",
+        error.message
+    );
+    let cancelled = rig
+        .submit(
+            "cancel-active-writer",
+            Command::AgentTeamWorkerCancel(AgentTeamWorkerCancelParams {
+                thread_id: rig.thread_id.clone(),
+                worker_id: active_worker.worker_id.clone(),
+            }),
+        )
+        .await;
+    assert_eq!(cancelled.status, CommandStatus::Accepted);
+    rig.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn promoting_a_thread_with_history_injects_handoff_brief_and_starts_orchestrator_delivery() {
+    let alpha = provider();
+    alpha.queue_turn(report_script(
+        "Initial discussion conclusion about crates/braid-core/src/lib.rs.\n\
+         **Status**: done\n**Summary**: settled on in-place promotion\n\
+         **Evidence**: inspected crates/braid-core/src/lib.rs\n**Open items**: none\nVERDICT: done",
+    ));
+    alpha.queue_turn(report_script(
+        "Scout mapped the repository\n\n**Status**: done\n**Summary**: mapped crates\n\
+         **Evidence**: `rg --files crates` listed sources\n**Open items**: none\nVERDICT: done",
+    ));
+    let rig = Rig::new(tempfile::tempdir().expect("tempdir"), vec![alpha.clone()]).await;
+
+    let submitted = rig
+        .submit(
+            "history-message",
+            Command::MessageSubmit(MessageSubmitParams {
+                thread_id: rig.thread_id.clone(),
+                message: UserMessage {
+                    text: "Discuss how to build the orchestrator feature in crates/braid-core/src/lib.rs"
+                        .to_owned(),
+                    attachments: Vec::new(),
+                },
+                dispatch_mode: DispatchMode::StartImmediately,
+                delivery_intent: DeliveryIntent::Auto,
+                provider: None,
+                model: None,
+                reasoning_effort: None,
+                permission_mode: None,
+                interaction_mode: None,
+            }),
+        )
+        .await;
+    assert_eq!(submitted.status, CommandStatus::Accepted);
+    assert!(
+        wait_until(|| {
+            let storage = rig.storage.clone();
+            let thread_id = rig.thread_id.clone();
+            async move {
+                storage
+                    .list_turns(&thread_id)
+                    .await
+                    .map(|turns| {
+                        turns
+                            .iter()
+                            .any(|turn| turn.status == TurnStatus::Completed)
+                    })
+                    .unwrap_or(false)
+            }
+        })
+        .await,
+        "seed history turn should complete"
+    );
+
+    let completed_turn_id = rig
+        .storage
+        .list_turns(&rig.thread_id)
+        .await
+        .expect("turns")
+        .into_iter()
+        .find(|turn| turn.status == TurnStatus::Completed)
+        .expect("seed history turn")
+        .turn_id;
+    let promoted = rig
+        .submit(
+            "promote-with-history",
+            Command::ThreadPromoteToOrchestrator(ThreadPromoteToOrchestratorParams {
+                thread_id: rig.thread_id.clone(),
+                provider: Some("alpha".to_owned()),
+                model: Some("model-a".to_owned()),
+                reasoning_effort: None,
+                message: None,
+                start_workflow: None,
+            }),
+        )
+        .await;
+    assert_eq!(promoted.status, CommandStatus::Accepted, "{promoted:?}");
+    let result: ThreadPromoteToOrchestratorResult =
+        serde_json::from_value(promoted.data).expect("promote result");
+    assert_eq!(result.thread.team_mode, ThreadTeamMode::Orchestrator);
+    assert_eq!(result.thread.provider, "alpha");
+    assert_eq!(result.thread.model, "model-a");
+    assert_eq!(result.thread.provider_session_id, None);
+    assert_eq!(
+        result
+            .thread
+            .promoted_to_orchestrator_after_turn_id
+            .as_deref(),
+        Some(completed_turn_id.as_str()),
+        "promotion must anchor the thread after its last completed turn"
+    );
+    assert_eq!(result.thread.promoted_discussion_rounds, Some(1));
+    let stored_thread = rig
+        .storage
+        .get_thread(&rig.thread_id)
+        .await
+        .expect("thread read")
+        .expect("thread exists");
+    assert_eq!(
+        stored_thread
+            .promoted_to_orchestrator_after_turn_id
+            .as_deref(),
+        Some(completed_turn_id.as_str())
+    );
+    assert_eq!(stored_thread.promoted_discussion_rounds, Some(1));
+    let run = result.playbook_run.expect("orchestrator-delivery run");
+    assert_eq!(run.playbook_id, "orchestrator-delivery");
+    assert_eq!(run.current_stage_index, 0);
+    let found = wait_until(|| {
+        let alpha = alpha.clone();
+        async move {
+            alpha.contexts().iter().any(|context| {
+                context
+                    .user_message
+                    .text
+                    .contains("Conversation Handoff Brief")
+                    && context
+                        .user_message
+                        .text
+                        .contains("crates/braid-core/src/lib.rs")
+                    && context
+                        .session_instructions
+                        .as_deref()
+                        .is_some_and(|instructions| {
+                            instructions
+                                .contains(braid_core::ports::ORCHESTRATOR_LEADER_INSTRUCTIONS)
+                        })
+            })
+        }
+    })
+    .await;
+    assert!(
+        found,
+        "promoted main-session turn must carry the handoff brief and orchestrator leader instructions"
+    );
+    rig.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn orchestrator_first_message_starts_workflow_once_and_spawns_research_scout() {
+    let alpha = provider();
+    alpha.queue_turn(MockTurnScript {
+        hold_until_cancel: true,
+        ..Default::default()
+    });
+    alpha.queue_turn(MockTurnScript {
+        hold_until_cancel: true,
+        ..Default::default()
+    });
+    let rig = Rig::new(tempfile::tempdir().expect("tempdir"), vec![alpha.clone()]).await;
+
+    let mode = rig
+        .submit(
+            "set-orchestrator-before-first-message",
+            Command::ThreadSetTeamMode(ThreadSetTeamModeParams {
+                thread_id: rig.thread_id.clone(),
+                mode: ThreadTeamMode::Orchestrator,
+            }),
+        )
+        .await;
+    assert_eq!(mode.status, CommandStatus::Accepted, "{mode:?}");
+
+    let goal_text = "Build the orchestrator delivery workflow in crates/braid-core/src/lib.rs";
+    let submitted = rig
+        .submit(
+            "first-orchestrator-message",
+            Command::MessageSubmit(MessageSubmitParams {
+                thread_id: rig.thread_id.clone(),
+                message: UserMessage {
+                    text: goal_text.to_owned(),
+                    attachments: Vec::new(),
+                },
+                dispatch_mode: DispatchMode::StartImmediately,
+                delivery_intent: DeliveryIntent::Auto,
+                provider: None,
+                model: None,
+                reasoning_effort: None,
+                permission_mode: None,
+                interaction_mode: None,
+            }),
+        )
+        .await;
+    assert_eq!(submitted.status, CommandStatus::Accepted, "{submitted:?}");
+
+    let runs = rig
+        .storage
+        .list_agent_team_playbook_runs(&rig.thread_id)
+        .await
+        .expect("playbook runs");
+    assert_eq!(
+        runs.len(),
+        1,
+        "the first orchestrator message must start exactly one workflow run"
+    );
+    assert_eq!(runs[0].playbook_id, "orchestrator-delivery");
+    assert_eq!(
+        runs[0].status,
+        AgentTeamPlaybookRunStatus::Running,
+        "the started workflow must be active"
+    );
+    let workers = rig
+        .storage
+        .list_agent_team_workers(&rig.thread_id)
+        .await
+        .expect("workers");
+    assert_eq!(
+        workers.len(),
+        1,
+        "research stage must spawn one scout worker"
+    );
+    assert_eq!(workers[0].agent_id.as_deref(), Some("scout"));
+    assert_eq!(workers[0].stage_id.as_deref(), Some("research"));
+    assert!(
+        workers[0].task_packet.goal.contains(goal_text),
+        "workflow goal must carry the submitted message: {}",
+        workers[0].task_packet.goal
+    );
+
+    let second = rig
+        .submit(
+            "second-message-while-workflow-active",
+            Command::MessageSubmit(MessageSubmitParams {
+                thread_id: rig.thread_id.clone(),
+                message: UserMessage {
+                    text: "Keep going while the workflow is active".to_owned(),
+                    attachments: Vec::new(),
+                },
+                dispatch_mode: DispatchMode::StartImmediately,
+                delivery_intent: DeliveryIntent::Auto,
+                provider: None,
+                model: None,
+                reasoning_effort: None,
+                permission_mode: None,
+                interaction_mode: None,
+            }),
+        )
+        .await;
+    assert_eq!(second.status, CommandStatus::Accepted, "{second:?}");
+    let runs_after = rig
+        .storage
+        .list_agent_team_playbook_runs(&rig.thread_id)
+        .await
+        .expect("playbook runs after second message");
+    assert_eq!(
+        runs_after.len(),
+        1,
+        "an active orchestrator-delivery run must never be duplicated by another message"
+    );
+    rig.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn orchestrator_submit_locks_to_profile_routing_and_honors_explicit_overrides() {
+    let alpha = provider();
+    let beta = named_provider("beta");
+    let rig = Rig::new(
+        tempfile::tempdir().expect("tempdir"),
+        vec![alpha.clone(), beta.clone()],
+    )
+    .await;
+
+    let upsert = rig
+        .submit(
+            "upsert-orchestrator-profile",
+            Command::AgentTeamAgentUpsert(AgentTeamAgentUpsertParams {
+                input: AgentTeamAgentUpsertInput {
+                    agent_id: "orchestrator".to_owned(),
+                    provider: Some("beta".to_owned()),
+                    model: Some("model-orch".to_owned()),
+                    reasoning_effort: Some("high".to_owned()),
+                    ..AgentTeamAgentUpsertInput::default()
+                },
+            }),
+        )
+        .await;
+    assert_eq!(upsert.status, CommandStatus::Accepted, "{upsert:?}");
+    let scout_upsert = rig
+        .submit(
+            "upsert-scout-profile",
+            Command::AgentTeamAgentUpsert(AgentTeamAgentUpsertParams {
+                input: AgentTeamAgentUpsertInput {
+                    agent_id: "scout".to_owned(),
+                    provider: Some("alpha".to_owned()),
+                    model: Some("model-a".to_owned()),
+                    ..AgentTeamAgentUpsertInput::default()
+                },
+            }),
+        )
+        .await;
+    assert_eq!(
+        scout_upsert.status,
+        CommandStatus::Accepted,
+        "{scout_upsert:?}"
+    );
+    alpha.queue_turn(report_script(
+        "Scout mapped the repository\n\n**Status**: done\n**Summary**: mapped crates\n\
+         **Evidence**: `rg --files crates` listed sources\n**Open items**: none\nVERDICT: done",
+    ));
+    // mode, so a later submit with no routing fields exercises the orchestrator profile lock.
+    let promoted = rig
+        .submit(
+            "promote-with-standard-routing",
+            Command::ThreadPromoteToOrchestrator(ThreadPromoteToOrchestratorParams {
+                thread_id: rig.thread_id.clone(),
+                provider: Some("alpha".to_owned()),
+                model: Some("model-a".to_owned()),
+                reasoning_effort: Some("low".to_owned()),
+                message: None,
+                start_workflow: Some(false),
+            }),
+        )
+        .await;
+    assert_eq!(promoted.status, CommandStatus::Accepted, "{promoted:?}");
+    let promoted_result: ThreadPromoteToOrchestratorResult =
+        serde_json::from_value(promoted.data).expect("promote result");
+    assert_eq!(promoted_result.thread.provider, "alpha");
+    assert_eq!(promoted_result.thread.model, "model-a");
+    assert_eq!(
+        promoted_result
+            .thread
+            .promoted_to_orchestrator_after_turn_id,
+        None
+    );
+    assert_eq!(promoted_result.thread.promoted_discussion_rounds, None);
+    assert!(promoted_result.playbook_run.is_none());
+
+    let submitted = rig
+        .submit(
+            "orchestrator-profile-message",
+            Command::MessageSubmit(MessageSubmitParams {
+                thread_id: rig.thread_id.clone(),
+                message: UserMessage {
+                    text: "Deliver the orchestrator feature".to_owned(),
+                    attachments: Vec::new(),
+                },
+                dispatch_mode: DispatchMode::StartImmediately,
+                delivery_intent: DeliveryIntent::Auto,
+                provider: None,
+                model: None,
+                reasoning_effort: None,
+                permission_mode: None,
+                interaction_mode: None,
+            }),
+        )
+        .await;
+    assert_eq!(submitted.status, CommandStatus::Accepted, "{submitted:?}");
+    let first_turn_id = submitted.data["turn_id"]
+        .as_str()
+        .expect("first dispatch turn id")
+        .to_owned();
+    let first_turn = rig
+        .storage
+        .get_turn(&first_turn_id)
+        .await
+        .expect("turn read")
+        .expect("turn exists");
+    assert_eq!(first_turn.provider, "beta");
+    assert_eq!(first_turn.model, "model-orch");
+    assert_eq!(first_turn.reasoning_effort.as_deref(), Some("high"));
+    let thread_after = rig
+        .storage
+        .get_thread(&rig.thread_id)
+        .await
+        .expect("thread read")
+        .expect("thread exists");
+    assert_eq!(thread_after.provider, "beta");
+    assert_eq!(thread_after.model, "model-orch");
+    assert_eq!(thread_after.reasoning_effort.as_deref(), Some("high"));
+    assert_eq!(
+        rig.storage
+            .list_agent_team_playbook_runs(&rig.thread_id)
+            .await
+            .expect("runs")
+            .len(),
+        1,
+        "submit without an active run must start orchestrator-delivery"
+    );
+
+    let settled = wait_until(|| {
+        let storage = rig.storage.clone();
+        let thread_id = rig.thread_id.clone();
+        async move {
+            let Ok(Some(thread)) = storage.get_thread(&thread_id).await else {
+                return false;
+            };
+            if thread.status != ThreadStatus::Idle {
+                return false;
+            }
+            let Ok(runs) = storage.list_agent_team_playbook_runs(&thread_id).await else {
+                return false;
+            };
+            if !runs
+                .iter()
+                .any(|run| run.status == AgentTeamPlaybookRunStatus::WaitingGate)
+            {
+                return false;
+            }
+            let Ok(turns) = storage.list_turns(&thread_id).await else {
+                return false;
+            };
+            !turns.is_empty()
+                && turns.iter().all(|turn| {
+                    !matches!(
+                        turn.status,
+                        TurnStatus::Queued
+                            | TurnStatus::Preparing
+                            | TurnStatus::Running
+                            | TurnStatus::WaitingApproval
+                    )
+                })
+        }
+    })
+    .await;
+    assert!(
+        settled,
+        "research progression should settle the orchestrator thread at the plan gate"
+    );
+
+    let explicit = rig
+        .submit(
+            "explicit-routing-message",
+            Command::MessageSubmit(MessageSubmitParams {
+                thread_id: rig.thread_id.clone(),
+                message: UserMessage {
+                    text: "Use explicit routing for this message".to_owned(),
+                    attachments: Vec::new(),
+                },
+                dispatch_mode: DispatchMode::StartImmediately,
+                delivery_intent: DeliveryIntent::Auto,
+                provider: Some("alpha".to_owned()),
+                model: Some("model-a".to_owned()),
+                reasoning_effort: Some("low".to_owned()),
+                permission_mode: None,
+                interaction_mode: None,
+            }),
+        )
+        .await;
+    assert_eq!(explicit.status, CommandStatus::Accepted, "{explicit:?}");
+    let explicit_turn_id = explicit.data["turn_id"]
+        .as_str()
+        .expect("explicit dispatch turn id")
+        .to_owned();
+    let explicit_turn = rig
+        .storage
+        .get_turn(&explicit_turn_id)
+        .await
+        .expect("explicit turn read")
+        .expect("explicit turn exists");
+    assert_eq!(explicit_turn.provider, "alpha");
+    assert_eq!(explicit_turn.model, "model-a");
+    assert_eq!(explicit_turn.reasoning_effort.as_deref(), Some("low"));
+    let thread_explicit = rig
+        .storage
+        .get_thread(&rig.thread_id)
+        .await
+        .expect("thread read")
+        .expect("thread exists");
+    assert_eq!(thread_explicit.provider, "alpha");
+    assert_eq!(thread_explicit.model, "model-a");
+    assert_eq!(thread_explicit.reasoning_effort.as_deref(), Some("low"));
+    assert_eq!(
+        rig.storage
+            .list_agent_team_playbook_runs(&rig.thread_id)
+            .await
+            .expect("runs after explicit message")
+            .len(),
+        1,
+        "explicit routing submit must not duplicate the active workflow run"
+    );
+    rig.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn forked_thread_inherits_team_mode_but_not_promotion_anchors() {
+    let alpha = Arc::new(MockProvider::new(
+        "alpha",
+        ProviderCapabilities {
+            supports_session_fork: true,
+            ..ProviderCapabilities::default()
+        },
+    ));
+    alpha.queue_turn(report_script(
+        "Discussion finished.\n**Status**: done\n**Summary**: ready to promote\n\
+         **Evidence**: inspected crates/braid-core/src/lib.rs\n**Open items**: none\nVERDICT: done",
+    ));
+    let rig = Rig::new(tempfile::tempdir().expect("tempdir"), vec![alpha.clone()]).await;
+
+    let submitted = rig
+        .submit(
+            "fork-source-message",
+            Command::MessageSubmit(MessageSubmitParams {
+                thread_id: rig.thread_id.clone(),
+                message: UserMessage {
+                    text: "Discuss the orchestrator feature".to_owned(),
+                    attachments: Vec::new(),
+                },
+                dispatch_mode: DispatchMode::StartImmediately,
+                delivery_intent: DeliveryIntent::Auto,
+                provider: None,
+                model: None,
+                reasoning_effort: None,
+                permission_mode: None,
+                interaction_mode: None,
+            }),
+        )
+        .await;
+    assert_eq!(submitted.status, CommandStatus::Accepted, "{submitted:?}");
+    let idle = wait_until(|| {
+        let storage = rig.storage.clone();
+        let thread_id = rig.thread_id.clone();
+        async move {
+            let Ok(Some(thread)) = storage.get_thread(&thread_id).await else {
+                return false;
+            };
+            if thread.status != ThreadStatus::Idle {
+                return false;
+            }
+            storage
+                .list_turns(&thread_id)
+                .await
+                .map(|turns| {
+                    turns
+                        .iter()
+                        .any(|turn| turn.status == TurnStatus::Completed)
+                })
+                .unwrap_or(false)
+        }
+    })
+    .await;
+    assert!(idle, "source turn should complete before promotion");
+
+    let promoted = rig
+        .submit(
+            "promote-before-fork",
+            Command::ThreadPromoteToOrchestrator(ThreadPromoteToOrchestratorParams {
+                thread_id: rig.thread_id.clone(),
+                provider: Some("alpha".to_owned()),
+                model: Some("model-a".to_owned()),
+                reasoning_effort: None,
+                message: None,
+                start_workflow: Some(false),
+            }),
+        )
+        .await;
+    assert_eq!(promoted.status, CommandStatus::Accepted, "{promoted:?}");
+    let promoted_result: ThreadPromoteToOrchestratorResult =
+        serde_json::from_value(promoted.data).expect("promote result");
+    let source_anchor = promoted_result
+        .thread
+        .promoted_to_orchestrator_after_turn_id
+        .clone()
+        .expect("promotion anchor turn id");
+    assert_eq!(promoted_result.thread.promoted_discussion_rounds, Some(1));
+
+    let forked = rig
+        .submit(
+            "fork-promoted-thread",
+            Command::ThreadFork {
+                thread_id: rig.thread_id.clone(),
+            },
+        )
+        .await;
+    assert_eq!(forked.status, CommandStatus::Accepted, "{forked:?}");
+    let target_id = forked.data["thread_id"]
+        .as_str()
+        .expect("fork target id")
+        .to_owned();
+    let target = rig
+        .storage
+        .get_thread(&target_id)
+        .await
+        .expect("target thread read")
+        .expect("target thread exists");
+    assert_eq!(target.team_mode, ThreadTeamMode::Orchestrator);
+    assert_eq!(
+        target.forked_from_thread_id.as_deref(),
+        Some(rig.thread_id.as_str())
+    );
+    assert_eq!(target.promoted_to_orchestrator_after_turn_id, None);
+    assert_eq!(target.promoted_discussion_rounds, None);
+    let source = rig
+        .storage
+        .get_thread(&rig.thread_id)
+        .await
+        .expect("source thread read")
+        .expect("source thread exists");
+    assert_eq!(
+        source.promoted_to_orchestrator_after_turn_id.as_deref(),
+        Some(source_anchor.as_str())
+    );
+    assert_eq!(source.promoted_discussion_rounds, Some(1));
+    rig.handle.shutdown().await;
 }

@@ -680,3 +680,185 @@ async fn diagnostics_log_tail_is_chronological_bounded_and_redacted() {
         "log_tail must not leak either raw credential"
     );
 }
+
+#[tokio::test]
+async fn migration_0047_round_trips_pending_orchestrator_handoff_brief() {
+    let dir = tempfile::tempdir().expect("temporary data dir");
+    let storage = open_registry_storage(dir.path()).await;
+    seed_thread_without_title_locked(&storage, "t-brief").await;
+
+    let columns = storage
+        .read_string_column("SELECT name FROM pragma_table_info('proj_threads')")
+        .await
+        .expect("proj_threads columns");
+    assert!(
+        columns
+            .iter()
+            .any(|name| name == "orchestrator_handoff_brief"),
+        "proj_threads must persist the pending orchestrator handoff brief"
+    );
+
+    assert_eq!(
+        storage
+            .get_thread_orchestrator_handoff_brief("t-brief")
+            .await
+            .expect("read missing brief"),
+        None
+    );
+    storage
+        .set_thread_orchestrator_handoff_brief("t-brief", Some("# Conversation Handoff Brief"))
+        .await
+        .expect("store brief");
+    assert_eq!(
+        storage
+            .get_thread_orchestrator_handoff_brief("t-brief")
+            .await
+            .expect("read stored brief"),
+        Some("# Conversation Handoff Brief".to_owned())
+    );
+    storage
+        .set_thread_orchestrator_handoff_brief("t-brief", None)
+        .await
+        .expect("clear brief");
+    assert_eq!(
+        storage
+            .get_thread_orchestrator_handoff_brief("t-brief")
+            .await
+            .expect("read cleared brief"),
+        None
+    );
+}
+
+#[tokio::test]
+async fn migration_0048_adds_promotion_columns_updates_default_policy_and_round_trips_anchors() {
+    use braid_protocol::domain::ThreadTeamMode;
+
+    let dir = tempfile::tempdir().expect("temporary data dir");
+    let storage = open_registry_storage(dir.path()).await;
+
+    let thread_columns = storage
+        .read_string_column("SELECT name FROM pragma_table_info('proj_threads')")
+        .await
+        .expect("proj_threads columns");
+    for column in [
+        "promoted_to_orchestrator_after_turn_id",
+        "promoted_discussion_rounds",
+    ] {
+        assert!(
+            thread_columns.iter().any(|name| name == column),
+            "proj_threads must have column {column}"
+        );
+    }
+    let worker_columns = storage
+        .read_string_column("SELECT name FROM pragma_table_info('proj_agent_team_workers')")
+        .await
+        .expect("proj_agent_team_workers columns");
+    assert!(
+        worker_columns
+            .iter()
+            .any(|name| name == "latest_progress_percent"),
+        "proj_agent_team_workers must have column latest_progress_percent"
+    );
+    assert_eq!(
+        storage
+            .read_scalar_i64("SELECT auto_merge_if_clean FROM agent_team_policy WHERE id = 1")
+            .await
+            .expect("fresh default policy auto_merge_if_clean"),
+        1,
+        "migration 0048 must enable auto_merge_if_clean on the untouched default policy row"
+    );
+
+    seed_thread_without_title_locked(&storage, "t-existing").await;
+    storage
+        .execute_write(
+            "INSERT INTO proj_threads (thread_id, project_id, workspace_id, title, status, provider, \
+             model, permission_mode, interaction_mode, updated_at, team_mode, \
+             promoted_to_orchestrator_after_turn_id, promoted_discussion_rounds) \
+             VALUES ('t-anchor', 'p-1', 'w-1', 'anchor', 'idle', 'codex', 'gpt-5', 'supervised', \
+             'normal', 1, 'orchestrator', 'turn-3', 3)",
+        )
+        .await
+        .expect("seed anchored thread");
+    let anchored = storage
+        .get_thread("t-anchor")
+        .await
+        .expect("anchored thread read")
+        .expect("anchored thread exists");
+    assert_eq!(anchored.team_mode, ThreadTeamMode::Orchestrator);
+    assert_eq!(
+        anchored.promoted_to_orchestrator_after_turn_id.as_deref(),
+        Some("turn-3")
+    );
+    assert_eq!(anchored.promoted_discussion_rounds, Some(3));
+
+    // Re-running migration 0048 over an untouched pre-0048 row upgrades it to auto merge.
+    storage
+        .execute_write(
+            "UPDATE agent_team_policy SET auto_merge_if_clean = 0, updated_at = 0 WHERE id = 1",
+        )
+        .await
+        .expect("reset untouched policy row");
+    forget_migration_0048(&storage).await;
+    drop(storage);
+    let upgraded = open_registry_storage(dir.path()).await;
+    assert_eq!(
+        upgraded
+            .read_scalar_i64("SELECT auto_merge_if_clean FROM agent_team_policy WHERE id = 1")
+            .await
+            .expect("upgraded default policy"),
+        1,
+        "an untouched pre-0048 policy row must be upgraded to auto_merge_if_clean = 1"
+    );
+    let re_added = upgraded
+        .read_string_column("SELECT name FROM pragma_table_info('proj_threads')")
+        .await
+        .expect("re-added proj_threads columns");
+    assert!(
+        re_added
+            .iter()
+            .any(|name| name == "promoted_to_orchestrator_after_turn_id")
+    );
+
+    // A policy row the operator already customized must survive a re-run unchanged.
+    upgraded
+        .execute_write(
+            "UPDATE agent_team_policy SET auto_merge_if_clean = 0, updated_at = 42 WHERE id = 1",
+        )
+        .await
+        .expect("customize policy row");
+    forget_migration_0048(&upgraded).await;
+    drop(upgraded);
+    let customized = open_registry_storage(dir.path()).await;
+    assert_eq!(
+        customized
+            .read_scalar_i64("SELECT auto_merge_if_clean FROM agent_team_policy WHERE id = 1")
+            .await
+            .expect("customized policy auto_merge_if_clean"),
+        0,
+        "a customized policy row must not be overwritten by migration 0048"
+    );
+    assert_eq!(
+        customized
+            .read_scalar_i64("SELECT updated_at FROM agent_team_policy WHERE id = 1")
+            .await
+            .expect("customized policy updated_at"),
+        42
+    );
+}
+
+async fn forget_migration_0048(storage: &Storage) {
+    for statement in [
+        "ALTER TABLE proj_threads DROP COLUMN promoted_to_orchestrator_after_turn_id",
+        "ALTER TABLE proj_threads DROP COLUMN promoted_discussion_rounds",
+        "ALTER TABLE proj_agent_team_workers DROP COLUMN latest_progress_percent",
+    ] {
+        storage
+            .execute_write(statement)
+            .await
+            .expect("drop migration 0048 column");
+    }
+    storage
+        .execute_write("DELETE FROM _sqlx_migrations WHERE version = 48")
+        .await
+        .expect("forget migration 0048 application");
+}

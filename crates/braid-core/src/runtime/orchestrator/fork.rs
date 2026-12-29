@@ -248,6 +248,9 @@ impl Actor {
             forked_from_thread_id: Some(current.thread_id.clone()),
             context_usage: None,
             queued_count: 0,
+            team_mode: current.team_mode,
+            promoted_to_orchestrator_after_turn_id: None,
+            promoted_discussion_rounds: None,
         };
         insert_thread(&mut transaction, &target).await?;
         let mut copied_attachments: HashMap<String, String> = HashMap::new();

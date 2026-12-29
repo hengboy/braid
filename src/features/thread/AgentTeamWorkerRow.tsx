@@ -49,6 +49,11 @@ const WORKER_STATUS: Record<AgentTeamWorkerStatus, AgentTeamWorkerStatusMeta> =
       tone: "warning",
       kind: "waiting",
     },
+    waiting_decision: {
+      label: "Waiting decision",
+      tone: "warning",
+      kind: "waiting",
+    },
     completed: { label: "Completed", tone: "success", kind: "done" },
     failed: { label: "Failed", tone: "danger", kind: "failed" },
     cancelled: { label: "Stopped", tone: "warning", kind: "interrupted" },
@@ -102,6 +107,134 @@ export function agentWorkerTitle(worker: AgentTeamWorkerSummary): string {
     workerShortId(worker) ||
     worker.worker_id
   );
+}
+
+/** Default review rework budget assumed when no policy was loaded. */
+export const DEFAULT_WORKER_REVIEW_ROUNDS_LIMIT = 2;
+
+/**
+ * Readable worker handle: `agent/direction` when the Leader assigned a
+ * business direction, otherwise `agent #short`.
+ */
+export function workerDisplayHandle(worker: AgentTeamWorkerSummary): string {
+  const agent = worker.agent_id?.trim() || "worker";
+  const direction = worker.direction?.trim();
+  if (direction) {
+    return `${agent}/${direction}`;
+  }
+  return `${agent} #${workerShortId(worker)}`;
+}
+
+/** `@`-prefixed handle used in cards and the worker panel header. */
+export function workerAtHandle(worker: AgentTeamWorkerSummary): string {
+  return `@${workerDisplayHandle(worker)}`;
+}
+
+/** Whether a worker is parked on an escalation decision needing an answer. */
+export function workerWaitingDecision(worker: AgentTeamWorkerSummary): boolean {
+  return (
+    worker.status === "waiting_decision" ||
+    worker.pending_decision?.status === "pending"
+  );
+}
+
+/**
+ * Percentage reported by a worker: prefers the structured
+ * `latest_progress_percent` (including 0), then parses the latest progress
+ * line. Returns null when neither reports a usable number.
+ */
+export function workerProgressPercent(
+  worker: AgentTeamWorkerSummary,
+): number | null {
+  const structured = worker.latest_progress_percent;
+  if (typeof structured === "number" && Number.isFinite(structured)) {
+    return Math.max(0, Math.min(100, structured));
+  }
+  const text = worker.latest_progress?.trim() ?? "";
+  const match = text.match(/(\d{1,3})\s*%/);
+  if (!match) {
+    return null;
+  }
+  const value = Number.parseInt(match[1] ?? "", 10);
+  if (!Number.isFinite(value)) {
+    return null;
+  }
+  return Math.max(0, Math.min(100, value));
+}
+
+/** Minimal one-line status used by compact sidebar and context rows. */
+export function workerCompactStatus(
+  worker: AgentTeamWorkerSummary,
+  t: Translate,
+  reviewRoundsLimit = DEFAULT_WORKER_REVIEW_ROUNDS_LIMIT,
+): string {
+  if (workerWaitingDecision(worker)) {
+    return t("Waiting decision");
+  }
+  const percent = workerProgressPercent(worker);
+  if (percent !== null) {
+    return `${percent}%`;
+  }
+  if (worker.agent_id === "reviewer" && worker.review_round > 0) {
+    return `R${worker.review_round}/${reviewRoundsLimit}`;
+  }
+  if (worker.status === "completed") {
+    return "✓";
+  }
+  return t(agentWorkerStatusMeta(worker.status).label);
+}
+
+/** Stage bucket of one worker used by the context panel navigation list. */
+export function workerStageBucket(worker: AgentTeamWorkerSummary): string {
+  const stage = worker.stage_id?.trim();
+  if (stage === "research" || stage === "scout") {
+    return "research";
+  }
+  if (stage === "implement" || stage === "review") {
+    return "implement_review";
+  }
+  if (stage === "deliver") {
+    return "deliver";
+  }
+  if (stage === "plan_confirm") {
+    return "plan_confirm";
+  }
+  if (stage) {
+    return stage;
+  }
+  const agent = worker.agent_id?.trim();
+  if (agent === "scout") {
+    return "research";
+  }
+  if (agent === "implementer" || agent === "reviewer") {
+    return "implement_review";
+  }
+  if (agent === "orchestrator") {
+    return "deliver";
+  }
+  return "workers";
+}
+
+/** Human title of one stage bucket. */
+export function workerStageBucketTitle(bucket: string, t: Translate): string {
+  switch (bucket) {
+    case "research":
+      return t("Research");
+    case "implement_review":
+      return t("Implementation & review");
+    case "deliver":
+      return t("Delivery");
+    case "plan_confirm":
+      return t("Plan");
+    case "workers":
+      return t("Agent Workers");
+    default: {
+      const spaced = bucket.replace(/[_-]+/g, " ").trim();
+      return spaced
+        ? `${spaced.charAt(0).toUpperCase()}${spaced.slice(1)}`
+        : bucket;
+    }
+  }
 }
 
 /** Cumulative usage across every follow-up turn of a worker. */
@@ -365,6 +498,167 @@ export function resolveRelayTargetWorker(
     )[0];
 }
 
+/** Worktree worker the merge relay should target for this worker. */
+export function resolveWorkerMergeTarget(
+  worker: AgentTeamWorkerSummary,
+  relatedWorkers: readonly AgentTeamWorkerSummary[] | undefined,
+): AgentTeamWorkerSummary | undefined {
+  if (worker.agent_id === "reviewer") {
+    const targetWorker = resolveRelayTargetWorker(worker, relatedWorkers);
+    if (targetWorker && workerHasActiveWorktree(targetWorker)) {
+      return targetWorker;
+    }
+    return workerHasActiveWorktree(worker) ? worker : undefined;
+  }
+  return workerHasActiveWorktree(worker) ? worker : undefined;
+}
+
+/** One one-click relay action offered by a worker card or compact row. */
+export type AgentTeamWorkerRelayAction = {
+  key: string;
+  label: string;
+  variant: "default" | "outline" | "secondary" | "ghost" | "danger";
+  disabled: boolean;
+  title?: string;
+  onClick: () => void;
+};
+
+/**
+ * Derives the status/verdict-aware one-click relay actions of one worker,
+ * shared by the full timeline card and the compact batch row.
+ */
+export function buildAgentTeamWorkerRelayActions(input: {
+  worker: AgentTeamWorkerSummary;
+  relatedWorkers?: readonly AgentTeamWorkerSummary[];
+  artifact?: SessionArtifact;
+  onOpenDiff?: (workerId: string, title?: string) => void;
+  onPrefillComposer?: (request: AgentTeamWorkerRelayRequest) => void;
+  onSetArtifactPinned?: (artifact: SessionArtifact, pinned: boolean) => void;
+  /** Present when merging is available; receives the resolved merge target. */
+  onMerge?: (target: AgentTeamWorkerSummary) => void;
+  mergeBusy?: boolean;
+  t: Translate;
+}): AgentTeamWorkerRelayAction[] {
+  const {
+    worker,
+    relatedWorkers,
+    artifact,
+    onOpenDiff,
+    onPrefillComposer,
+    onSetArtifactPinned,
+    onMerge,
+    mergeBusy = false,
+    t,
+  } = input;
+  const agentId = worker.agent_id?.trim() ?? "";
+  const shortId = workerShortId(worker);
+  const title = agentWorkerTitle(worker);
+  const targetWorker =
+    agentId === "reviewer"
+      ? resolveRelayTargetWorker(worker, relatedWorkers)
+      : undefined;
+  const mergeTarget = resolveWorkerMergeTarget(worker, relatedWorkers);
+  const actions: AgentTeamWorkerRelayAction[] = [];
+
+  if (agentId === "scout") {
+    if (artifact && onSetArtifactPinned && artifact.path) {
+      actions.push({
+        key: "pin",
+        label: artifact.pinned ? t("Pinned") : t("Pin"),
+        variant: artifact.pinned ? "default" : "outline",
+        disabled: false,
+        title: t("Pin as default handoff context"),
+        onClick: () => onSetArtifactPinned(artifact, !artifact.pinned),
+      });
+    }
+    actions.push({
+      key: "dispatch-implementer",
+      label: t("Dispatch @implementer"),
+      variant: "default",
+      disabled: !onPrefillComposer,
+      onClick: () =>
+        onPrefillComposer?.({
+          agentId: "implementer",
+          text: `@implementer Based on @worker:${shortId}, implement the next step.`,
+        }),
+    });
+  } else if (agentId === "implementer") {
+    actions.push({
+      key: "dispatch-reviewer",
+      label: t("Dispatch @reviewer"),
+      variant: "default",
+      disabled: !onPrefillComposer,
+      onClick: () =>
+        onPrefillComposer?.({
+          agentId: "reviewer",
+          workerShortId: shortId,
+          text: `@reviewer Review @worker:${shortId} and report findings.`,
+        }),
+    });
+    if (onOpenDiff) {
+      actions.push({
+        key: "view-diff",
+        label: t("View diff"),
+        variant: "outline",
+        disabled: false,
+        onClick: () => onOpenDiff(worker.worker_id, title),
+      });
+    }
+    if (mergeTarget && onMerge) {
+      actions.push({
+        key: "merge",
+        label: t("Merge to workspace"),
+        variant: "secondary",
+        disabled: mergeBusy,
+        onClick: () => onMerge(mergeTarget),
+      });
+    }
+  } else if (agentId === "reviewer") {
+    if (worker.verdict === "changes_requested") {
+      actions.push({
+        key: "send-back",
+        label: targetWorker
+          ? t("Send back to @implementer (#W{shortId})", {
+              shortId: workerShortId(targetWorker),
+            })
+          : t("Send back to @implementer"),
+        variant: "secondary",
+        disabled: !onPrefillComposer || !targetWorker,
+        onClick: () => {
+          if (!targetWorker) {
+            return;
+          }
+          const targetShortId = workerShortId(targetWorker);
+          onPrefillComposer?.({
+            workerShortId: targetShortId,
+            text: `@worker:${targetShortId} Address the review findings from @worker:${shortId} and rerun verification.`,
+          });
+        },
+      });
+    } else if (worker.verdict === "approved") {
+      if (mergeTarget && onMerge) {
+        actions.push({
+          key: "merge-approved",
+          label: t("Merge to workspace"),
+          variant: "secondary",
+          disabled: mergeBusy,
+          onClick: () => onMerge(mergeTarget),
+        });
+      }
+    }
+    if (targetWorker && onOpenDiff) {
+      actions.push({
+        key: "view-target-diff",
+        label: t("View diff"),
+        variant: "outline",
+        disabled: false,
+        onClick: () => onOpenDiff(targetWorker.worker_id, targetWorker.title),
+      });
+    }
+  }
+  return actions;
+}
+
 /** Pending and resolved approvals raised by one Agent Worker. */
 export function AgentTeamApprovalBars({
   approvals,
@@ -510,20 +804,6 @@ export function AgentTeamWorkerRow({
   const routingNote = worker.routing_note?.trim() ?? "";
   const resultSummary = worker.result_summary?.trim() ?? "";
   const executable = agentWorkerTerminal(worker);
-  const targetWorker =
-    agentId === "reviewer"
-      ? resolveRelayTargetWorker(worker, relatedWorkers)
-      : undefined;
-  const mergeTarget =
-    agentId === "reviewer"
-      ? targetWorker && workerHasActiveWorktree(targetWorker)
-        ? targetWorker
-        : workerHasActiveWorktree(worker)
-          ? worker
-          : undefined
-      : workerHasActiveWorktree(worker)
-        ? worker
-        : undefined;
 
   const mergeWorker = async (target: AgentTeamWorkerSummary) => {
     if (!onCommand || mergeBusy) {
@@ -548,111 +828,21 @@ export function AgentTeamWorkerRow({
     }
   };
 
-  const relayActions: Array<{
-    key: string;
-    label: string;
-    variant: "default" | "outline" | "secondary" | "ghost" | "danger";
-    disabled: boolean;
-    title?: string;
-    onClick: () => void;
-  }> = [];
-
-  if (agentId === "scout") {
-    if (artifact && onSetArtifactPinned && artifact.path) {
-      relayActions.push({
-        key: "pin",
-        label: artifact.pinned ? t("Pinned") : t("Pin"),
-        variant: artifact.pinned ? "default" : "outline",
-        disabled: false,
-        title: t("Pin as default handoff context"),
-        onClick: () => onSetArtifactPinned(artifact, !artifact.pinned),
-      });
-    }
-    relayActions.push({
-      key: "dispatch-implementer",
-      label: t("Dispatch @implementer"),
-      variant: "default",
-      disabled: !onPrefillComposer,
-      onClick: () =>
-        onPrefillComposer?.({
-          agentId: "implementer",
-          text: `@implementer Based on @worker:${shortId}, implement the next step.`,
-        }),
-    });
-  } else if (agentId === "implementer") {
-    relayActions.push({
-      key: "dispatch-reviewer",
-      label: t("Dispatch @reviewer"),
-      variant: "default",
-      disabled: !onPrefillComposer,
-      onClick: () =>
-        onPrefillComposer?.({
-          agentId: "reviewer",
-          workerShortId: shortId,
-          text: `@reviewer Review @worker:${shortId} and report findings.`,
-        }),
-    });
-    if (onOpenDiff) {
-      relayActions.push({
-        key: "view-diff",
-        label: t("View diff"),
-        variant: "outline",
-        disabled: false,
-        onClick: () => onOpenDiff(worker.worker_id, title),
-      });
-    }
-    if (mergeTarget && onCommand) {
-      relayActions.push({
-        key: "merge",
-        label: t("Merge to workspace"),
-        variant: "secondary",
-        disabled: mergeBusy,
-        onClick: () => void mergeWorker(mergeTarget),
-      });
-    }
-  } else if (agentId === "reviewer") {
-    if (worker.verdict === "changes_requested") {
-      relayActions.push({
-        key: "send-back",
-        label: targetWorker
-          ? t("Send back to @implementer (#W{shortId})", {
-              shortId: workerShortId(targetWorker),
-            })
-          : t("Send back to @implementer"),
-        variant: "secondary",
-        disabled: !onPrefillComposer || !targetWorker,
-        onClick: () => {
-          if (!targetWorker) {
-            return;
-          }
-          const targetShortId = workerShortId(targetWorker);
-          onPrefillComposer?.({
-            workerShortId: targetShortId,
-            text: `@worker:${targetShortId} Address the review findings from @worker:${shortId} and rerun verification.`,
-          });
-        },
-      });
-    } else if (worker.verdict === "approved") {
-      if (mergeTarget && onCommand) {
-        relayActions.push({
-          key: "merge-approved",
-          label: t("Merge to workspace"),
-          variant: "secondary",
-          disabled: mergeBusy,
-          onClick: () => void mergeWorker(mergeTarget),
-        });
-      }
-    }
-    if (targetWorker && onOpenDiff) {
-      relayActions.push({
-        key: "view-target-diff",
-        label: t("View diff"),
-        variant: "outline",
-        disabled: false,
-        onClick: () => onOpenDiff(targetWorker.worker_id, targetWorker.title),
-      });
-    }
-  }
+  const relayActions = buildAgentTeamWorkerRelayActions({
+    worker,
+    relatedWorkers,
+    artifact,
+    onOpenDiff,
+    onPrefillComposer,
+    onSetArtifactPinned,
+    onMerge: onCommand
+      ? (target) => {
+          void mergeWorker(target);
+        }
+      : undefined,
+    mergeBusy,
+    t,
+  });
 
   return (
     <div

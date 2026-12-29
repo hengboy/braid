@@ -185,6 +185,11 @@ export type AgentTeamParentContextMode = "none" | "summary" | "pinned_artifacts"
 export type AgentTeamPermissionPolicy = "read_only" | "auto_write" | "isolated_write" | "full_access" | "unknown";
 
 /**
+ * One business direction planned for the implementation stage.
+ */
+export type AgentTeamPlanDirection = { direction: string, goal: string, write_scope: Array<string>, verify_commands: Array<string>, };
+
+/**
  * Built-in or custom Agent Team collaboration playbook definition.
  */
 export type AgentTeamPlaybookDefinition = { playbook_id: string, display_name: string, description: string, builtin: boolean, stages: Array<AgentTeamPlaybookStageDefinition>, };
@@ -212,7 +217,27 @@ export type AgentTeamPlaybookStageDefinition = { stage_id: string, title: string
 /**
  * Persisted state of one stage inside an Agent Team playbook run.
  */
-export type AgentTeamPlaybookStageState = { stage_id: string, status: AgentTeamPlaybookStageStatus, worker_id?: string | null, started_at?: number | null, completed_at?: number | null, };
+export type AgentTeamPlaybookStageState = { stage_id: string, status: AgentTeamPlaybookStageStatus, worker_id?: string | null, 
+/**
+ * Every worker dispatched for this stage, in dispatch order.
+ */
+worker_ids?: Array<string>, 
+/**
+ * Persisted artifact id of the confirmed plan for this stage, when one exists.
+ */
+plan_artifact_id?: string | null, 
+/**
+ * Structured implementation directions submitted with the plan.
+ */
+plan_directions?: Array<AgentTeamPlanDirection>, 
+/**
+ * Static write_scope overlap diagnostics computed for the submitted directions.
+ */
+plan_scope_conflicts?: Array<string>, 
+/**
+ * Number of rework dispatches this stage already consumed.
+ */
+rework_count?: number, started_at?: number | null, completed_at?: number | null, };
 
 /**
  * Lifecycle state of one stage inside an Agent Team playbook run.
@@ -291,9 +316,29 @@ export type AgentTeamVerdict = "done" | "blocked" | "gap" | "approved" | "change
 export type AgentTeamVerificationResult = { command: string, exit_code?: number | null, passed: boolean, timed_out: boolean, duration_ms: number, output_preview: string, log_blob_sha256?: string | null, };
 
 /**
+ * One escalation decision requested by an Agent Worker and resolved by the leader or user.
+ */
+export type AgentTeamWorkerDecision = { decision_id: string, worker_id: string, parent_thread_id: string, turn_ordinal: number, question: string, options: Array<string>, recommended_option?: string | null, impact?: string | null, status: AgentTeamWorkerDecisionStatus, answer_text?: string | null, answered_by?: string | null, created_at: number, resolved_at?: number | null, };
+
+/**
+ * Resolution state of one worker escalation decision requested from the leader or user.
+ */
+export type AgentTeamWorkerDecisionStatus = "pending" | "answered_by_leader" | "answered_by_user" | "cancelled" | "unknown";
+
+/**
  * Kind of structured worker-turn delta delivered on the live stream.
  */
 export type AgentTeamWorkerDeltaKind = "text" | "reasoning" | "tool" | "item" | "status" | "unknown";
+
+/**
+ * One progress, decision or leader-reply event recorded for an Agent Worker.
+ */
+export type AgentTeamWorkerEvent = { event_id: string, worker_id: string, parent_thread_id: string, kind: AgentTeamWorkerEventKind, summary: string, percent?: number | null, payload?: Record<string, unknown> | null, created_at: number, };
+
+/**
+ * Kind of progress or decision event emitted by an Agent Worker.
+ */
+export type AgentTeamWorkerEventKind = "progress" | "decision_requested" | "decision_answered" | "leader_reply" | "unknown";
 
 /**
  * In-memory merged hot snapshot of a streaming Agent Worker turn.
@@ -313,7 +358,7 @@ export type AgentTeamWorkerItemKind = "reasoning" | "assistant_text" | "tool_cal
 /**
  * Persisted lifecycle state of an Agent Worker.
  */
-export type AgentTeamWorkerStatus = "queued" | "preparing" | "running" | "waiting_approval" | "completed" | "failed" | "cancelled" | "interrupted" | "unknown";
+export type AgentTeamWorkerStatus = "queued" | "preparing" | "running" | "waiting_approval" | "waiting_decision" | "completed" | "failed" | "cancelled" | "interrupted" | "unknown";
 
 /**
  * Persisted projection of one Agent Worker attached to a parent thread.
@@ -366,7 +411,31 @@ auto_feedback: boolean,
 /**
  * Playbook run that owns this worker, when dispatched by a playbook stage.
  */
-playbook_run_id?: string | null, };
+playbook_run_id?: string | null, 
+/**
+ * Orchestrator direction this worker executes, when assigned by the leader.
+ */
+direction?: string | null, 
+/**
+ * Playbook stage that dispatched this worker, when it belongs to one.
+ */
+stage_id?: string | null, 
+/**
+ * Latest human-readable progress line reported by this worker.
+ */
+latest_progress?: string | null, 
+/**
+ * Latest progress percentage (0-100) reported by this worker.
+ */
+latest_progress_percent?: number | null, 
+/**
+ * Host time (epoch ms) of the latest progress report.
+ */
+progress_updated_at?: number | null, 
+/**
+ * Pending escalation decision this worker is waiting on, when it is blocked on one.
+ */
+pending_decision?: AgentTeamWorkerDecision | null, };
 
 /**
  * One structured turn of an Agent Worker, reusing the Main Session item, tool and usage shapes.
@@ -403,7 +472,7 @@ export type DeliveryIntent = "auto" | "explicit" | "unknown";
 /**
  * What produced a host-directed wake turn.
  */
-export type DirectedWakeSource = "background_task" | "agent_team_feedback" | "unknown";
+export type DirectedWakeSource = "background_task" | "agent_team_feedback" | "agent_team_decision" | "unknown";
 
 /**
  * Canonical dispatch decision for a submitted message.
@@ -566,7 +635,19 @@ context_usage?: ContextUsage | null,
 /**
  * Queued turns waiting behind the active run.
  */
-queued_count: number, };
+queued_count: number, 
+/**
+ * Collaboration mode of this thread; older peers omit it and read the fallback.
+ */
+team_mode?: ThreadTeamMode, 
+/**
+ * Last completed turn id before a mid-discussion promotion into orchestrator mode.
+ */
+promoted_to_orchestrator_after_turn_id?: string | null, 
+/**
+ * Number of completed discussion rounds recorded when the thread was promoted.
+ */
+promoted_discussion_rounds?: number | null, };
 
 /**
  * Persisted thread artifact that can be pinned as default handoff context.
@@ -589,6 +670,11 @@ export type ThreadArtifactSource = "workspace" | "main_session" | "agent_worker"
  * Persisted conversation lifecycle state.
  */
 export type ThreadStatus = "idle" | "preparing" | "working" | "waiting_approval" | "auth_required" | "interrupted" | "error" | "unknown";
+
+/**
+ * Collaboration mode of one thread.
+ */
+export type ThreadTeamMode = "standard" | "orchestrator" | "unknown";
 
 /**
  * Provider-neutral category of a tool invocation.

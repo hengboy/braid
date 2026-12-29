@@ -7,17 +7,17 @@ use ts_rs::TS;
 use crate::agent_team::{
     AgentTeamAgentProfile, AgentTeamAgentUpsertInput, AgentTeamIsolationMode,
     AgentTeamPermissionPolicy, AgentTeamPlaybookDefinition, AgentTeamPlaybookRun, AgentTeamPolicy,
-    AgentTeamTaskPacket, AgentTeamTriggerSource, AgentTeamWorkerHotSnapshot, AgentTeamWorkerItem,
-    AgentTeamWorkerSummary, AgentTeamWorkerTurn, ThreadArtifact, ThreadArtifactKind,
-    ThreadArtifactSource,
+    AgentTeamTaskPacket, AgentTeamTriggerSource, AgentTeamWorkerDecision, AgentTeamWorkerEvent,
+    AgentTeamWorkerHotSnapshot, AgentTeamWorkerItem, AgentTeamWorkerSummary, AgentTeamWorkerTurn,
+    ThreadArtifact, ThreadArtifactKind, ThreadArtifactSource,
 };
 use crate::browser::BrowserApproval;
 use crate::domain::{
     ActionApproval, ActionApprovalOutcome, Activity, Approval, ApprovalDecision,
     BackgroundTaskSummary, DeliveryIntent, DispatchMode, InteractionMode, MergeConflict,
     PermissionMode, Project, RestoreMode, ReviewNoteSide, ReviewNoteStatus, ServerEvent,
-    SubagentItem, SubagentRun, SubagentSummary, Thread, ToolCallProgress, Turn, TurnItem,
-    UserMessage, WorkspaceMode,
+    SubagentItem, SubagentRun, SubagentSummary, Thread, ThreadTeamMode, ToolCallProgress, Turn,
+    TurnItem, UserMessage, WorkspaceMode,
 };
 use crate::host::{HostDescriptor, ProviderSummary};
 use crate::http::{AttachmentInfo, ErrorBody};
@@ -425,6 +425,14 @@ pub enum Command {
     AgentTeamPlaybookRunAdvance(AgentTeamPlaybookRunAdvanceParams),
     /// Cancel one Agent Team playbook run.
     AgentTeamPlaybookRunCancel(AgentTeamPlaybookRunCancelParams),
+    /// Promote a thread into orchestrator team mode, optionally starting a playbook run.
+    ThreadPromoteToOrchestrator(ThreadPromoteToOrchestratorParams),
+    /// Set the collaboration mode of a thread.
+    ThreadSetTeamMode(ThreadSetTeamModeParams),
+    /// Reply to a pending Agent Worker escalation decision.
+    AgentTeamWorkerReplyDecision(AgentTeamWorkerReplyDecisionParams),
+    /// List progress, decision and leader-reply events of a thread's Agent Workers.
+    AgentTeamWorkerListEvents(AgentTeamWorkerListEventsParams),
     /// Forward-compatibility fallback for methods introduced by a newer client.
     #[default]
     Unknown,
@@ -499,6 +507,10 @@ const KNOWN_COMMAND_METHODS: &[&str] = &[
     "agent_team_playbook_run_start",
     "agent_team_playbook_run_advance",
     "agent_team_playbook_run_cancel",
+    "thread_promote_to_orchestrator",
+    "thread_set_team_mode",
+    "agent_team_worker_reply_decision",
+    "agent_team_worker_list_events",
 ];
 
 /// Decodable mirror of the known [`Command`] variants.
@@ -708,6 +720,10 @@ enum KnownCommand {
     AgentTeamPlaybookRunStart(AgentTeamPlaybookRunStartParams),
     AgentTeamPlaybookRunAdvance(AgentTeamPlaybookRunAdvanceParams),
     AgentTeamPlaybookRunCancel(AgentTeamPlaybookRunCancelParams),
+    ThreadPromoteToOrchestrator(ThreadPromoteToOrchestratorParams),
+    ThreadSetTeamMode(ThreadSetTeamModeParams),
+    AgentTeamWorkerReplyDecision(AgentTeamWorkerReplyDecisionParams),
+    AgentTeamWorkerListEvents(AgentTeamWorkerListEventsParams),
 }
 
 impl From<KnownCommand> for Command {
@@ -980,6 +996,16 @@ impl From<KnownCommand> for Command {
             }
             KnownCommand::AgentTeamPlaybookRunCancel(params) => {
                 Self::AgentTeamPlaybookRunCancel(params)
+            }
+            KnownCommand::ThreadPromoteToOrchestrator(params) => {
+                Self::ThreadPromoteToOrchestrator(params)
+            }
+            KnownCommand::ThreadSetTeamMode(params) => Self::ThreadSetTeamMode(params),
+            KnownCommand::AgentTeamWorkerReplyDecision(params) => {
+                Self::AgentTeamWorkerReplyDecision(params)
+            }
+            KnownCommand::AgentTeamWorkerListEvents(params) => {
+                Self::AgentTeamWorkerListEvents(params)
             }
         }
     }
@@ -1564,6 +1590,14 @@ pub struct AgentTeamWorkerSpawnTarget {
     #[serde(default)]
     #[ts(optional = nullable)]
     pub auto_feedback: Option<bool>,
+    /// Orchestrator direction this worker should execute, when assigned.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub direction: Option<String>,
+    /// Playbook stage that dispatches this worker, when spawned by a stage.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub stage_id: Option<String>,
     pub task_packet: AgentTeamTaskPacket,
 }
 
@@ -1925,4 +1959,108 @@ pub struct AgentTeamPlaybookRunCancelParams {
 #[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
 pub struct AgentTeamPlaybookRunCancelResult {
     pub run: AgentTeamPlaybookRun,
+}
+
+/// Parameters for promoting a thread into orchestrator team mode.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
+pub struct ThreadPromoteToOrchestratorParams {
+    pub thread_id: String,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub provider: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub model: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub reasoning_effort: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub message: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub start_workflow: Option<bool>,
+}
+
+/// Thread returned after promotion, plus the playbook run it started when any.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
+pub struct ThreadPromoteToOrchestratorResult {
+    pub thread: Thread,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub playbook_run: Option<AgentTeamPlaybookRun>,
+}
+
+/// Parameters for setting the collaboration mode of a thread.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
+pub struct ThreadSetTeamModeParams {
+    pub thread_id: String,
+    #[serde(default)]
+    pub mode: ThreadTeamMode,
+}
+
+/// Thread returned after changing its collaboration mode.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
+pub struct ThreadSetTeamModeResult {
+    pub thread: Thread,
+}
+
+/// Parameters for replying to a pending Agent Worker escalation decision.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
+pub struct AgentTeamWorkerReplyDecisionParams {
+    pub thread_id: String,
+    pub worker_id: String,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub decision_id: Option<String>,
+    pub text: String,
+}
+
+/// Worker projection and resolved decision returned after replying to a decision.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
+pub struct AgentTeamWorkerReplyDecisionResult {
+    pub worker: AgentTeamWorkerSummary,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub decision: Option<AgentTeamWorkerDecision>,
+}
+
+/// Parameters for listing Agent Worker events of a thread.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
+pub struct AgentTeamWorkerListEventsParams {
+    pub thread_id: String,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub worker_id: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub after_created_at: Option<i64>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub limit: Option<u32>,
+}
+
+/// Events and decisions returned for one thread's Agent Workers.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
+pub struct AgentTeamWorkerListEventsResult {
+    #[serde(default)]
+    pub events: Vec<AgentTeamWorkerEvent>,
+    #[serde(default)]
+    pub decisions: Vec<AgentTeamWorkerDecision>,
 }

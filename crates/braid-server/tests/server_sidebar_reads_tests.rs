@@ -278,6 +278,12 @@ async fn agent_team_workers_route_lists_every_thread_and_status() {
         depth: 1,
         auto_feedback: true,
         playbook_run_id: None,
+        direction: None,
+        stage_id: None,
+        latest_progress: None,
+        latest_progress_percent: None,
+        progress_updated_at: None,
+        pending_decision: None,
     };
 
     for row in [

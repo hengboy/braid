@@ -12,13 +12,15 @@ use braid_protocol::agent_team::{
     AgentTeamPermissionPolicy, AgentTeamPlaybookRun, AgentTeamPlaybookRunStatus,
     AgentTeamPlaybookStageState, AgentTeamPlaybookStageStatus, AgentTeamPolicy,
     AgentTeamTaskPacket, AgentTeamToolExecutionSummary, AgentTeamToolFailure,
-    AgentTeamTriggerSource, AgentTeamVerdict, AgentTeamVerificationResult, AgentTeamWorkerItemKind,
-    AgentTeamWorkerStatus, AgentTeamWorkerSummary, AgentTeamWorkerTurn,
+    AgentTeamTriggerSource, AgentTeamVerdict, AgentTeamVerificationResult, AgentTeamWorkerDecision,
+    AgentTeamWorkerDecisionStatus, AgentTeamWorkerEvent, AgentTeamWorkerEventKind,
+    AgentTeamWorkerItemKind, AgentTeamWorkerStatus, AgentTeamWorkerSummary, AgentTeamWorkerTurn,
     AgentTeamWorktreeMergeState, ThreadArtifactKind, ThreadArtifactSource,
 };
 use braid_protocol::domain::{
-    DirectedWakeSource, MergeConflict, ToolCallMetadata, ToolCallProgress, ToolCallStatus,
-    ToolFileChange, TurnItem, TurnItemKind, TurnStatus, TurnUsage, UserMessage, WorkspaceKind,
+    DirectedWakeSource, MergeConflict, ThreadTeamMode, ToolCallMetadata, ToolCallProgress,
+    ToolCallStatus, ToolFileChange, TurnItem, TurnItemKind, TurnStatus, TurnUsage, UserMessage,
+    WorkspaceKind,
 };
 
 async fn open_storage(dir: &Path) -> Storage {
@@ -130,6 +132,12 @@ fn sample_worker(
         depth: 0,
         auto_feedback: false,
         playbook_run_id: None,
+        direction: None,
+        stage_id: None,
+        latest_progress: None,
+        latest_progress_percent: None,
+        progress_updated_at: None,
+        pending_decision: None,
     }
 }
 
@@ -186,6 +194,7 @@ async fn migration_creates_agent_team_v5_tables_indexes_and_columns() {
             "SELECT name FROM sqlite_master WHERE type = 'table' \
              AND name IN ('agent_team_agent_profiles', 'proj_agent_team_workers', \
              'proj_agent_team_items', 'proj_agent_team_worker_turns', \
+             'proj_agent_team_worker_decisions', 'proj_agent_team_worker_events', \
              'proj_agent_team_playbook_runs', 'proj_thread_artifacts') \
              ORDER BY name",
         )
@@ -197,6 +206,8 @@ async fn migration_creates_agent_team_v5_tables_indexes_and_columns() {
             "agent_team_agent_profiles".to_owned(),
             "proj_agent_team_items".to_owned(),
             "proj_agent_team_playbook_runs".to_owned(),
+            "proj_agent_team_worker_decisions".to_owned(),
+            "proj_agent_team_worker_events".to_owned(),
             "proj_agent_team_worker_turns".to_owned(),
             "proj_agent_team_workers".to_owned(),
             "proj_thread_artifacts".to_owned(),
@@ -211,6 +222,11 @@ async fn migration_creates_agent_team_v5_tables_indexes_and_columns() {
              'idx_proj_agent_team_workers_parent_worker', \
              'idx_proj_agent_team_workers_short_id', \
              'idx_proj_agent_team_worker_turns_worker', \
+             'idx_proj_agent_team_worker_decisions_worker', \
+             'idx_proj_agent_team_worker_decisions_thread', \
+             'idx_proj_agent_team_worker_decisions_worker_status', \
+             'idx_proj_agent_team_worker_events_worker', \
+             'idx_proj_agent_team_worker_events_thread', \
              'idx_proj_agent_team_playbook_runs_thread', \
              'idx_proj_thread_artifacts_thread_path') \
              ORDER BY name",
@@ -219,6 +235,11 @@ async fn migration_creates_agent_team_v5_tables_indexes_and_columns() {
         .expect("indexes query should succeed");
     for expected in [
         "idx_proj_agent_team_playbook_runs_thread",
+        "idx_proj_agent_team_worker_decisions_thread",
+        "idx_proj_agent_team_worker_decisions_worker",
+        "idx_proj_agent_team_worker_decisions_worker_status",
+        "idx_proj_agent_team_worker_events_thread",
+        "idx_proj_agent_team_worker_events_worker",
         "idx_proj_agent_team_worker_turns_worker",
         "idx_proj_agent_team_workers_parent",
         "idx_proj_agent_team_workers_parent_worker",
@@ -249,6 +270,12 @@ async fn migration_creates_agent_team_v5_tables_indexes_and_columns() {
         "playbook_run_id",
         "turn_count",
         "consumed_by_wait",
+        "direction",
+        "worker_nonce",
+        "stage_id",
+        "latest_progress",
+        "latest_progress_percent",
+        "progress_updated_at",
     ] {
         assert!(
             worker_cols.iter().any(|name| name == column),
@@ -387,7 +414,7 @@ async fn migration_creates_agent_team_v5_tables_indexes_and_columns() {
     assert_eq!(policy, AgentTeamPolicy::default());
     assert_eq!(policy.max_concurrency, 4);
     assert_eq!(policy.review_rounds_limit, 2);
-    assert!(!policy.auto_merge_if_clean);
+    assert!(policy.auto_merge_if_clean);
     assert!(policy.auto_feedback_to_lead);
 
     let thread_cols = storage
@@ -397,12 +424,63 @@ async fn migration_creates_agent_team_v5_tables_indexes_and_columns() {
     assert!(thread_cols.contains(&"agent_team_policy_json".to_owned()));
     assert!(thread_cols.contains(&"agent_team_review_rounds_used".to_owned()));
     assert!(thread_cols.contains(&"context_usage_json".to_owned()));
+    assert!(thread_cols.contains(&"team_mode".to_owned()));
+
+    let decision_cols = storage
+        .read_string_column(
+            "SELECT name FROM pragma_table_info('proj_agent_team_worker_decisions') ORDER BY cid",
+        )
+        .await
+        .expect("decision columns should load");
+    assert_eq!(
+        decision_cols,
+        vec![
+            "decision_id".to_owned(),
+            "worker_id".to_owned(),
+            "parent_thread_id".to_owned(),
+            "turn_ordinal".to_owned(),
+            "question".to_owned(),
+            "options_json".to_owned(),
+            "recommended_option".to_owned(),
+            "impact".to_owned(),
+            "status".to_owned(),
+            "answer_text".to_owned(),
+            "answered_by".to_owned(),
+            "created_at".to_owned(),
+            "resolved_at".to_owned(),
+        ]
+    );
+
+    let event_cols = storage
+        .read_string_column(
+            "SELECT name FROM pragma_table_info('proj_agent_team_worker_events') ORDER BY cid",
+        )
+        .await
+        .expect("event columns should load");
+    assert_eq!(
+        event_cols,
+        vec![
+            "event_id".to_owned(),
+            "worker_id".to_owned(),
+            "parent_thread_id".to_owned(),
+            "kind".to_owned(),
+            "summary".to_owned(),
+            "percent".to_owned(),
+            "payload_json".to_owned(),
+            "created_at".to_owned(),
+        ]
+    );
 
     let migration_applied = storage
         .read_scalar_i64("SELECT COUNT(*) FROM _sqlx_migrations WHERE version = 43")
         .await
         .expect("migration 43 record");
     assert_eq!(migration_applied, 1);
+    let orchestrator_migration_applied = storage
+        .read_scalar_i64("SELECT COUNT(*) FROM _sqlx_migrations WHERE version = 46")
+        .await
+        .expect("migration 46 record");
+    assert_eq!(orchestrator_migration_applied, 1);
 
     let fk_violations = storage
         .read_string_column("SELECT \"table\" FROM pragma_foreign_key_check")
@@ -1440,6 +1518,11 @@ async fn playbook_runs_persist_state_and_cascade_with_thread_delete() {
                 stage_id: "scout".to_owned(),
                 status: AgentTeamPlaybookStageStatus::Active,
                 worker_id: Some("worker-scout".to_owned()),
+                worker_ids: vec!["worker-scout".to_owned()],
+                plan_artifact_id: None,
+                plan_directions: Vec::new(),
+                plan_scope_conflicts: Vec::new(),
+                rework_count: 0,
                 started_at: Some(10),
                 completed_at: None,
             },
@@ -1447,6 +1530,11 @@ async fn playbook_runs_persist_state_and_cascade_with_thread_delete() {
                 stage_id: "plan".to_owned(),
                 status: AgentTeamPlaybookStageStatus::Pending,
                 worker_id: None,
+                worker_ids: Vec::new(),
+                plan_artifact_id: None,
+                plan_directions: Vec::new(),
+                plan_scope_conflicts: Vec::new(),
+                rework_count: 0,
                 started_at: None,
                 completed_at: None,
             },
@@ -1666,6 +1754,11 @@ async fn approval_worker_link_wake_source_and_subscription_snapshot_round_trip()
             stage_id: "implement".to_owned(),
             status: AgentTeamPlaybookStageStatus::Active,
             worker_id: Some("worker-a".to_owned()),
+            worker_ids: vec!["worker-a".to_owned()],
+            plan_artifact_id: None,
+            plan_directions: Vec::new(),
+            plan_scope_conflicts: Vec::new(),
+            rework_count: 0,
             started_at: Some(10),
             completed_at: None,
         }],
@@ -1784,4 +1877,990 @@ async fn approval_worker_link_wake_source_and_subscription_snapshot_round_trip()
         Some("worker-a")
     );
     assert_eq!(snapshot.approvals[1].agent_team_worker_id, None);
+}
+
+#[tokio::test]
+async fn thread_team_mode_defaults_to_standard_and_round_trips_orchestrator() {
+    let temp = tempfile::tempdir().expect("tempdir should exist");
+    let storage = open_storage(temp.path()).await;
+    let (_, _) =
+        seed_project_and_threads(&storage, "/tmp/braid-thread-team-mode", &["t-mode"]).await;
+
+    let thread = storage
+        .get_thread("t-mode")
+        .await
+        .expect("get_thread should succeed")
+        .expect("thread should exist");
+    assert_eq!(thread.team_mode, ThreadTeamMode::Standard);
+
+    storage
+        .execute_write(
+            "UPDATE proj_threads SET team_mode = 'orchestrator' WHERE thread_id = 't-mode'",
+        )
+        .await
+        .expect("team_mode update should succeed");
+    let thread = storage
+        .get_thread("t-mode")
+        .await
+        .expect("get_thread after update should succeed")
+        .expect("thread should still exist");
+    assert_eq!(thread.team_mode, ThreadTeamMode::Orchestrator);
+}
+
+#[tokio::test]
+async fn worker_direction_stage_progress_round_trip_via_insert_and_patch() {
+    let temp = tempfile::tempdir().expect("tempdir should exist");
+    let storage = open_storage(temp.path()).await;
+    let (_, workspace_id) =
+        seed_project_and_threads(&storage, "/tmp/braid-worker-orchestration", &["t-orch"]).await;
+
+    let mut worker = sample_worker(
+        "worker-orch",
+        "t-orch",
+        &workspace_id,
+        AgentTeamWorkerStatus::Running,
+        10,
+    );
+    worker.direction = Some("Audit the storage layer".to_owned());
+    worker.stage_id = Some("scout".to_owned());
+    worker.latest_progress = Some("reading storage.rs".to_owned());
+    worker.progress_updated_at = Some(150);
+    storage
+        .insert_agent_team_worker(&worker)
+        .await
+        .expect("worker insert should succeed");
+
+    let fetched = storage
+        .get_agent_team_worker("worker-orch")
+        .await
+        .expect("get worker should succeed")
+        .expect("worker should exist");
+    assert_eq!(fetched, worker);
+    assert_eq!(
+        fetched.direction.as_deref(),
+        Some("Audit the storage layer")
+    );
+    assert_eq!(fetched.stage_id.as_deref(), Some("scout"));
+    assert_eq!(
+        fetched.latest_progress.as_deref(),
+        Some("reading storage.rs")
+    );
+    assert_eq!(fetched.progress_updated_at, Some(150));
+
+    let patched = storage
+        .update_agent_team_worker(
+            "worker-orch",
+            &AgentTeamWorkerPatch {
+                direction: Some(Some("Implement migration".to_owned())),
+                stage_id: Some(Some("implement".to_owned())),
+                latest_progress: Some(Some("wrote 0046 migration".to_owned())),
+                progress_updated_at: Some(Some(250)),
+                ..AgentTeamWorkerPatch::default()
+            },
+        )
+        .await
+        .expect("worker patch should succeed")
+        .expect("worker should exist");
+    assert_eq!(patched.direction.as_deref(), Some("Implement migration"));
+    assert_eq!(patched.stage_id.as_deref(), Some("implement"));
+    assert_eq!(
+        patched.latest_progress.as_deref(),
+        Some("wrote 0046 migration")
+    );
+    assert_eq!(patched.progress_updated_at, Some(250));
+    let listed = storage
+        .list_agent_team_workers("t-orch")
+        .await
+        .expect("list workers should succeed");
+    assert_eq!(listed, vec![patched.clone()]);
+
+    let cleared = storage
+        .update_agent_team_worker(
+            "worker-orch",
+            &AgentTeamWorkerPatch {
+                direction: Some(None),
+                stage_id: Some(None),
+                latest_progress: Some(None),
+                progress_updated_at: Some(None),
+                ..AgentTeamWorkerPatch::default()
+            },
+        )
+        .await
+        .expect("worker clear patch should succeed")
+        .expect("worker should exist");
+    assert_eq!(cleared.direction, None);
+    assert_eq!(cleared.stage_id, None);
+    assert_eq!(cleared.latest_progress, None);
+    assert_eq!(cleared.progress_updated_at, None);
+}
+
+#[tokio::test]
+async fn worker_latest_progress_percent_persists_round_trip_and_patch() {
+    let temp = tempfile::tempdir().expect("tempdir should exist");
+    let storage = open_storage(temp.path()).await;
+    let (_, workspace_id) =
+        seed_project_and_threads(&storage, "/tmp/braid-worker-progress-percent", &["t-pct"]).await;
+
+    let mut worker = sample_worker(
+        "worker-pct",
+        "t-pct",
+        &workspace_id,
+        AgentTeamWorkerStatus::Running,
+        10,
+    );
+    worker.latest_progress = Some("halfway".to_owned());
+    worker.latest_progress_percent = Some(42);
+    worker.progress_updated_at = Some(150);
+    storage
+        .insert_agent_team_worker(&worker)
+        .await
+        .expect("worker insert should succeed");
+
+    let fetched = storage
+        .get_agent_team_worker("worker-pct")
+        .await
+        .expect("get worker should succeed")
+        .expect("worker should exist");
+    assert_eq!(fetched, worker);
+    assert_eq!(fetched.latest_progress_percent, Some(42));
+
+    let listed = storage
+        .list_agent_team_workers("t-pct")
+        .await
+        .expect("list workers should succeed");
+    assert_eq!(listed, vec![worker.clone()]);
+
+    let patched = storage
+        .update_agent_team_worker(
+            "worker-pct",
+            &AgentTeamWorkerPatch {
+                latest_progress: Some(Some("almost done".to_owned())),
+                latest_progress_percent: Some(Some(75)),
+                progress_updated_at: Some(Some(250)),
+                ..AgentTeamWorkerPatch::default()
+            },
+        )
+        .await
+        .expect("worker patch should succeed")
+        .expect("worker should exist");
+    assert_eq!(patched.latest_progress.as_deref(), Some("almost done"));
+    assert_eq!(patched.latest_progress_percent, Some(75));
+    assert_eq!(patched.progress_updated_at, Some(250));
+
+    // A patch that omits latest_progress_percent preserves the stored percent.
+    let preserved = storage
+        .update_agent_team_worker(
+            "worker-pct",
+            &AgentTeamWorkerPatch {
+                latest_progress: Some(Some("still working".to_owned())),
+                ..AgentTeamWorkerPatch::default()
+            },
+        )
+        .await
+        .expect("worker patch should succeed")
+        .expect("worker should exist");
+    assert_eq!(preserved.latest_progress_percent, Some(75));
+
+    let cleared = storage
+        .update_agent_team_worker(
+            "worker-pct",
+            &AgentTeamWorkerPatch {
+                latest_progress: Some(None),
+                latest_progress_percent: Some(None),
+                progress_updated_at: Some(None),
+                ..AgentTeamWorkerPatch::default()
+            },
+        )
+        .await
+        .expect("worker clear patch should succeed")
+        .expect("worker should exist");
+    assert_eq!(cleared.latest_progress, None);
+    assert_eq!(cleared.latest_progress_percent, None);
+    assert_eq!(cleared.progress_updated_at, None);
+
+    // Out-of-range stored values are rejected on decode instead of silently truncating.
+    storage
+        .execute_write(
+            "UPDATE proj_agent_team_workers SET latest_progress_percent = 150 \
+             WHERE worker_id = 'worker-pct'",
+        )
+        .await
+        .expect("raw percent write should succeed");
+    let error = storage
+        .get_agent_team_worker("worker-pct")
+        .await
+        .expect_err("out-of-range percent must fail decode");
+    assert!(
+        error.to_string().contains("latest_progress_percent"),
+        "unexpected decode error: {error}"
+    );
+}
+
+#[tokio::test]
+async fn pending_decision_tracks_newest_pending_and_clears_on_resolve() {
+    let temp = tempfile::tempdir().expect("tempdir should exist");
+    let storage = open_storage(temp.path()).await;
+    let (_, workspace_id) =
+        seed_project_and_threads(&storage, "/tmp/braid-pending-decision", &["t-pend"]).await;
+    let worker = sample_worker(
+        "worker-pend",
+        "t-pend",
+        &workspace_id,
+        AgentTeamWorkerStatus::WaitingDecision,
+        10,
+    );
+    storage
+        .insert_agent_team_worker(&worker)
+        .await
+        .expect("worker insert should succeed");
+
+    let fetched = storage
+        .get_agent_team_worker("worker-pend")
+        .await
+        .expect("get worker should succeed")
+        .expect("worker should exist");
+    assert_eq!(fetched.pending_decision, None);
+
+    let first = AgentTeamWorkerDecision {
+        decision_id: "dec-1".to_owned(),
+        worker_id: "worker-pend".to_owned(),
+        parent_thread_id: "t-pend".to_owned(),
+        turn_ordinal: 1,
+        question: "Use SQLite or JSON storage?".to_owned(),
+        options: vec!["sqlite".to_owned(), "json".to_owned()],
+        recommended_option: Some("sqlite".to_owned()),
+        impact: Some("Affects persistence".to_owned()),
+        status: AgentTeamWorkerDecisionStatus::Pending,
+        answer_text: None,
+        answered_by: None,
+        created_at: 100,
+        resolved_at: None,
+    };
+    storage
+        .insert_agent_team_worker_decision(&first)
+        .await
+        .expect("first decision insert should succeed");
+    let fetched = storage
+        .get_agent_team_worker("worker-pend")
+        .await
+        .expect("get worker should succeed")
+        .expect("worker should exist");
+    assert_eq!(fetched.pending_decision, Some(first.clone()));
+
+    let second = AgentTeamWorkerDecision {
+        decision_id: "dec-2".to_owned(),
+        worker_id: "worker-pend".to_owned(),
+        parent_thread_id: "t-pend".to_owned(),
+        turn_ordinal: 2,
+        question: "Keep migration additive?".to_owned(),
+        options: Vec::new(),
+        recommended_option: None,
+        impact: None,
+        status: AgentTeamWorkerDecisionStatus::Pending,
+        answer_text: None,
+        answered_by: None,
+        created_at: 200,
+        resolved_at: None,
+    };
+    storage
+        .insert_agent_team_worker_decision(&second)
+        .await
+        .expect("second decision insert should succeed");
+    let fetched = storage
+        .get_agent_team_worker("worker-pend")
+        .await
+        .expect("get worker should succeed")
+        .expect("worker should exist");
+    assert_eq!(
+        fetched
+            .pending_decision
+            .as_ref()
+            .map(|decision| decision.decision_id.as_str()),
+        Some("dec-2")
+    );
+
+    // A non-pending decision never becomes the pending decision.
+    let answered = AgentTeamWorkerDecision {
+        decision_id: "dec-3".to_owned(),
+        worker_id: "worker-pend".to_owned(),
+        parent_thread_id: "t-pend".to_owned(),
+        turn_ordinal: 3,
+        question: "Already answered?".to_owned(),
+        options: Vec::new(),
+        recommended_option: None,
+        impact: None,
+        status: AgentTeamWorkerDecisionStatus::Cancelled,
+        answer_text: Some("cancelled".to_owned()),
+        answered_by: Some("leader".to_owned()),
+        created_at: 300,
+        resolved_at: Some(301),
+    };
+    storage
+        .insert_agent_team_worker_decision(&answered)
+        .await
+        .expect("cancelled decision insert should succeed");
+    let fetched = storage
+        .get_agent_team_worker("worker-pend")
+        .await
+        .expect("get worker should succeed")
+        .expect("worker should exist");
+    assert_eq!(
+        fetched
+            .pending_decision
+            .as_ref()
+            .map(|decision| decision.decision_id.as_str()),
+        Some("dec-2")
+    );
+
+    let resolved_second = storage
+        .resolve_agent_team_worker_decision(
+            "dec-2",
+            AgentTeamWorkerDecisionStatus::AnsweredByLeader,
+            Some("Yes, fully additive"),
+            Some("orchestrator"),
+            400,
+        )
+        .await
+        .expect("resolve second decision should succeed")
+        .expect("second decision should exist");
+    assert_eq!(
+        resolved_second.status,
+        AgentTeamWorkerDecisionStatus::AnsweredByLeader
+    );
+    assert_eq!(
+        resolved_second.answer_text.as_deref(),
+        Some("Yes, fully additive")
+    );
+    assert_eq!(resolved_second.answered_by.as_deref(), Some("orchestrator"));
+    assert_eq!(resolved_second.resolved_at, Some(400));
+
+    let fetched = storage
+        .get_agent_team_worker("worker-pend")
+        .await
+        .expect("get worker should succeed")
+        .expect("worker should exist");
+    assert_eq!(fetched.pending_decision, Some(first.clone()));
+
+    storage
+        .resolve_agent_team_worker_decision(
+            "dec-1",
+            AgentTeamWorkerDecisionStatus::AnsweredByUser,
+            Some("sqlite"),
+            Some("user"),
+            500,
+        )
+        .await
+        .expect("resolve first decision should succeed")
+        .expect("first decision should exist");
+    let fetched = storage
+        .get_agent_team_worker("worker-pend")
+        .await
+        .expect("get worker should succeed")
+        .expect("worker should exist");
+    assert_eq!(fetched.pending_decision, None);
+}
+
+#[tokio::test]
+async fn worker_decisions_crud_resolve_and_lists_per_worker_and_thread() {
+    let temp = tempfile::tempdir().expect("tempdir should exist");
+    let storage = open_storage(temp.path()).await;
+    let (_, workspace_id) = seed_project_and_threads(
+        &storage,
+        "/tmp/braid-worker-decisions",
+        &["t-dec", "t-dec-2"],
+    )
+    .await;
+    let worker_a = sample_worker(
+        "worker-dec-a",
+        "t-dec",
+        &workspace_id,
+        AgentTeamWorkerStatus::WaitingDecision,
+        10,
+    );
+    let worker_b = sample_worker(
+        "worker-dec-b",
+        "t-dec",
+        &workspace_id,
+        AgentTeamWorkerStatus::WaitingDecision,
+        20,
+    );
+    let worker_out = sample_worker(
+        "worker-dec-out",
+        "t-dec-2",
+        &workspace_id,
+        AgentTeamWorkerStatus::Running,
+        30,
+    );
+    for worker in [&worker_a, &worker_b, &worker_out] {
+        storage
+            .insert_agent_team_worker(worker)
+            .await
+            .expect("worker insert should succeed");
+    }
+
+    let decision = |decision_id: &str, worker_id: &str, thread_id: &str, created_at: i64| {
+        AgentTeamWorkerDecision {
+            decision_id: decision_id.to_owned(),
+            worker_id: worker_id.to_owned(),
+            parent_thread_id: thread_id.to_owned(),
+            turn_ordinal: 1,
+            question: format!("Question {decision_id}"),
+            options: vec!["yes".to_owned(), "no".to_owned()],
+            recommended_option: Some("yes".to_owned()),
+            impact: Some("medium".to_owned()),
+            status: AgentTeamWorkerDecisionStatus::Pending,
+            answer_text: None,
+            answered_by: None,
+            created_at,
+            resolved_at: None,
+        }
+    };
+    let dec_1 = decision("dec-1", "worker-dec-a", "t-dec", 10);
+    let dec_2 = decision("dec-2", "worker-dec-a", "t-dec", 20);
+    let dec_3 = decision("dec-3", "worker-dec-b", "t-dec", 15);
+    let dec_out = decision("dec-out", "worker-dec-out", "t-dec-2", 12);
+
+    let missing_worker = AgentTeamWorkerDecision {
+        decision_id: "dec-ghost".to_owned(),
+        worker_id: "worker-ghost".to_owned(),
+        parent_thread_id: "t-dec".to_owned(),
+        ..dec_1.clone()
+    };
+    assert!(matches!(
+        storage
+            .insert_agent_team_worker_decision(&missing_worker)
+            .await,
+        Err(CoreError::NotFound)
+    ));
+
+    let inserted = storage
+        .insert_agent_team_worker_decision(&dec_1)
+        .await
+        .expect("dec-1 insert should succeed");
+    assert_eq!(inserted, dec_1);
+    assert!(matches!(
+        storage.insert_agent_team_worker_decision(&dec_1).await,
+        Err(CoreError::InvalidState(_))
+    ));
+    storage
+        .insert_agent_team_worker_decision(&dec_2)
+        .await
+        .expect("dec-2 insert should succeed");
+    storage
+        .insert_agent_team_worker_decision(&dec_3)
+        .await
+        .expect("dec-3 insert should succeed");
+    storage
+        .insert_agent_team_worker_decision(&dec_out)
+        .await
+        .expect("dec-out insert should succeed");
+
+    assert_eq!(
+        storage
+            .get_agent_team_worker_decision("dec-1")
+            .await
+            .expect("get decision should succeed"),
+        Some(dec_1.clone())
+    );
+    assert_eq!(
+        storage
+            .get_agent_team_worker_decision("dec-missing")
+            .await
+            .expect("get missing decision should succeed"),
+        None
+    );
+
+    let for_worker_a = storage
+        .list_agent_team_worker_decisions("worker-dec-a")
+        .await
+        .expect("list worker decisions should succeed");
+    assert_eq!(
+        for_worker_a
+            .iter()
+            .map(|decision| decision.decision_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["dec-1", "dec-2"]
+    );
+    assert_eq!(for_worker_a, vec![dec_1.clone(), dec_2.clone()]);
+
+    let for_thread = storage
+        .list_agent_team_thread_worker_decisions("t-dec")
+        .await
+        .expect("list thread decisions should succeed");
+    assert_eq!(
+        for_thread
+            .iter()
+            .map(|decision| decision.decision_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["dec-1", "dec-3", "dec-2"]
+    );
+    let for_other_thread = storage
+        .list_agent_team_thread_worker_decisions("t-dec-2")
+        .await
+        .expect("list other thread decisions should succeed");
+    assert_eq!(for_other_thread, vec![dec_out.clone()]);
+
+    let pending_a = storage
+        .list_agent_team_pending_worker_decisions("worker-dec-a")
+        .await
+        .expect("pending decisions should load");
+    assert_eq!(
+        pending_a
+            .iter()
+            .map(|decision| decision.decision_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["dec-1", "dec-2"]
+    );
+
+    let resolved = storage
+        .resolve_agent_team_worker_decision(
+            "dec-2",
+            AgentTeamWorkerDecisionStatus::AnsweredByLeader,
+            Some("yes"),
+            Some("leader-1"),
+            900,
+        )
+        .await
+        .expect("resolve decision should succeed")
+        .expect("dec-2 should exist");
+    assert_eq!(resolved.decision_id, "dec-2");
+    assert_eq!(
+        resolved.status,
+        AgentTeamWorkerDecisionStatus::AnsweredByLeader
+    );
+    assert_eq!(resolved.answer_text.as_deref(), Some("yes"));
+    assert_eq!(resolved.answered_by.as_deref(), Some("leader-1"));
+    assert_eq!(resolved.resolved_at, Some(900));
+    assert_eq!(
+        storage
+            .get_agent_team_worker_decision("dec-2")
+            .await
+            .expect("get resolved decision should succeed"),
+        Some(resolved.clone())
+    );
+    let pending_a = storage
+        .list_agent_team_pending_worker_decisions("worker-dec-a")
+        .await
+        .expect("pending decisions after resolve should load");
+    assert_eq!(
+        pending_a
+            .iter()
+            .map(|decision| decision.decision_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["dec-1"]
+    );
+    let all_for_worker_a = storage
+        .list_agent_team_worker_decisions("worker-dec-a")
+        .await
+        .expect("all worker decisions after resolve should load");
+    assert_eq!(
+        all_for_worker_a
+            .iter()
+            .map(|decision| decision.decision_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["dec-1", "dec-2"]
+    );
+    assert_eq!(all_for_worker_a[1], resolved);
+
+    assert_eq!(
+        storage
+            .resolve_agent_team_worker_decision(
+                "dec-missing",
+                AgentTeamWorkerDecisionStatus::AnsweredByLeader,
+                Some("n/a"),
+                Some("leader-1"),
+                901,
+            )
+            .await
+            .expect("resolve missing decision should succeed"),
+        None
+    );
+}
+
+#[tokio::test]
+async fn worker_events_crud_and_lists_per_worker_and_thread() {
+    let temp = tempfile::tempdir().expect("tempdir should exist");
+    let storage = open_storage(temp.path()).await;
+    let (_, workspace_id) =
+        seed_project_and_threads(&storage, "/tmp/braid-worker-events", &["t-ev", "t-ev-2"]).await;
+    let worker_a = sample_worker(
+        "worker-ev-a",
+        "t-ev",
+        &workspace_id,
+        AgentTeamWorkerStatus::Running,
+        10,
+    );
+    let worker_b = sample_worker(
+        "worker-ev-b",
+        "t-ev",
+        &workspace_id,
+        AgentTeamWorkerStatus::Running,
+        20,
+    );
+    let worker_out = sample_worker(
+        "worker-ev-out",
+        "t-ev-2",
+        &workspace_id,
+        AgentTeamWorkerStatus::Running,
+        30,
+    );
+    for worker in [&worker_a, &worker_b, &worker_out] {
+        storage
+            .insert_agent_team_worker(worker)
+            .await
+            .expect("worker insert should succeed");
+    }
+
+    let ev_1 = AgentTeamWorkerEvent {
+        event_id: "ev-1".to_owned(),
+        worker_id: "worker-ev-a".to_owned(),
+        parent_thread_id: "t-ev".to_owned(),
+        kind: AgentTeamWorkerEventKind::Progress,
+        summary: "Scanned 12 files".to_owned(),
+        percent: Some(25),
+        payload: Some(serde_json::json!({"step": "scan"})),
+        created_at: 10,
+    };
+    let ev_2 = AgentTeamWorkerEvent {
+        event_id: "ev-2".to_owned(),
+        worker_id: "worker-ev-a".to_owned(),
+        parent_thread_id: "t-ev".to_owned(),
+        kind: AgentTeamWorkerEventKind::DecisionRequested,
+        summary: "Need a decision".to_owned(),
+        percent: None,
+        payload: None,
+        created_at: 20,
+    };
+    let ev_3 = AgentTeamWorkerEvent {
+        event_id: "ev-3".to_owned(),
+        worker_id: "worker-ev-b".to_owned(),
+        parent_thread_id: "t-ev".to_owned(),
+        kind: AgentTeamWorkerEventKind::LeaderReply,
+        summary: "Proceed with plan".to_owned(),
+        percent: Some(100),
+        payload: Some(serde_json::json!({"answer": "yes"})),
+        created_at: 15,
+    };
+    let ev_out = AgentTeamWorkerEvent {
+        event_id: "ev-out".to_owned(),
+        worker_id: "worker-ev-out".to_owned(),
+        parent_thread_id: "t-ev-2".to_owned(),
+        kind: AgentTeamWorkerEventKind::DecisionAnswered,
+        summary: "Answered".to_owned(),
+        percent: None,
+        payload: None,
+        created_at: 12,
+    };
+
+    let missing_worker = AgentTeamWorkerEvent {
+        event_id: "ev-ghost".to_owned(),
+        worker_id: "worker-ghost".to_owned(),
+        parent_thread_id: "t-ev".to_owned(),
+        ..ev_1.clone()
+    };
+    assert!(matches!(
+        storage
+            .insert_agent_team_worker_event(&missing_worker)
+            .await,
+        Err(CoreError::NotFound)
+    ));
+
+    let inserted_1 = storage
+        .insert_agent_team_worker_event(&ev_1)
+        .await
+        .expect("ev-1 insert should succeed");
+    assert_eq!(inserted_1, ev_1);
+    assert!(matches!(
+        storage.insert_agent_team_worker_event(&ev_1).await,
+        Err(CoreError::InvalidState(_))
+    ));
+    let inserted_2 = storage
+        .insert_agent_team_worker_event(&ev_2)
+        .await
+        .expect("ev-2 insert should succeed");
+    assert_eq!(inserted_2.event_id, "ev-2");
+    assert_eq!(inserted_2.kind, AgentTeamWorkerEventKind::DecisionRequested);
+    assert_eq!(inserted_2.percent, None);
+    assert_eq!(inserted_2.payload, Some(serde_json::json!({})));
+    storage
+        .insert_agent_team_worker_event(&ev_3)
+        .await
+        .expect("ev-3 insert should succeed");
+    storage
+        .insert_agent_team_worker_event(&ev_out)
+        .await
+        .expect("ev-out insert should succeed");
+
+    let worker_events = storage
+        .list_agent_team_worker_events("worker-ev-a")
+        .await
+        .expect("list worker events should succeed");
+    assert_eq!(
+        worker_events
+            .iter()
+            .map(|event| event.event_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["ev-1", "ev-2"]
+    );
+    assert_eq!(worker_events[0], ev_1);
+    assert_eq!(worker_events[1], inserted_2);
+
+    let thread_events = storage
+        .list_agent_team_thread_worker_events("t-ev")
+        .await
+        .expect("list thread events should succeed");
+    assert_eq!(
+        thread_events
+            .iter()
+            .map(|event| event.event_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["ev-1", "ev-3", "ev-2"]
+    );
+    assert_eq!(thread_events[1], ev_3);
+    assert_eq!(
+        storage
+            .list_agent_team_thread_worker_events("t-ev-2")
+            .await
+            .expect("list other thread events should succeed")
+            .len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn worker_decisions_and_events_cascade_with_thread_delete() {
+    let temp = tempfile::tempdir().expect("tempdir should exist");
+    let storage = open_storage(temp.path()).await;
+    let (_, workspace_id) = seed_project_and_threads(
+        &storage,
+        "/tmp/braid-worker-cascade",
+        &["t-cas-1", "t-cas-2"],
+    )
+    .await;
+    let worker_1 = sample_worker(
+        "worker-cas-1",
+        "t-cas-1",
+        &workspace_id,
+        AgentTeamWorkerStatus::WaitingDecision,
+        10,
+    );
+    let worker_2 = sample_worker(
+        "worker-cas-2",
+        "t-cas-2",
+        &workspace_id,
+        AgentTeamWorkerStatus::WaitingDecision,
+        20,
+    );
+    for worker in [&worker_1, &worker_2] {
+        storage
+            .insert_agent_team_worker(worker)
+            .await
+            .expect("worker insert should succeed");
+    }
+    for (index, worker) in [&worker_1, &worker_2].iter().enumerate() {
+        let created_at = 100 + index as i64;
+        storage
+            .insert_agent_team_worker_decision(&AgentTeamWorkerDecision {
+                decision_id: format!("dec-cas-{index}"),
+                worker_id: worker.worker_id.clone(),
+                parent_thread_id: worker.parent_thread_id.clone(),
+                turn_ordinal: 1,
+                question: "Continue?".to_owned(),
+                options: vec!["yes".to_owned()],
+                recommended_option: None,
+                impact: None,
+                status: AgentTeamWorkerDecisionStatus::Pending,
+                answer_text: None,
+                answered_by: None,
+                created_at,
+                resolved_at: None,
+            })
+            .await
+            .expect("decision insert should succeed");
+        storage
+            .insert_agent_team_worker_event(&AgentTeamWorkerEvent {
+                event_id: format!("ev-cas-{index}"),
+                worker_id: worker.worker_id.clone(),
+                parent_thread_id: worker.parent_thread_id.clone(),
+                kind: AgentTeamWorkerEventKind::Progress,
+                summary: "progress".to_owned(),
+                percent: None,
+                payload: None,
+                created_at,
+            })
+            .await
+            .expect("event insert should succeed");
+    }
+
+    storage
+        .delete_thread("t-cas-1")
+        .await
+        .expect("delete_thread should succeed");
+
+    assert!(
+        storage
+            .list_agent_team_worker_decisions("worker-cas-1")
+            .await
+            .expect("list deleted worker decisions should succeed")
+            .is_empty()
+    );
+    assert!(
+        storage
+            .list_agent_team_thread_worker_decisions("t-cas-1")
+            .await
+            .expect("list deleted thread decisions should succeed")
+            .is_empty()
+    );
+    assert!(
+        storage
+            .list_agent_team_worker_events("worker-cas-1")
+            .await
+            .expect("list deleted worker events should succeed")
+            .is_empty()
+    );
+    assert!(
+        storage
+            .list_agent_team_thread_worker_events("t-cas-1")
+            .await
+            .expect("list deleted thread events should succeed")
+            .is_empty()
+    );
+    assert_eq!(
+        storage
+            .list_agent_team_worker_decisions("worker-cas-2")
+            .await
+            .expect("sibling worker decisions should remain")
+            .len(),
+        1
+    );
+    assert_eq!(
+        storage
+            .list_agent_team_worker_events("worker-cas-2")
+            .await
+            .expect("sibling worker events should remain")
+            .len(),
+        1
+    );
+    assert_eq!(
+        storage
+            .list_agent_team_thread_worker_decisions("t-cas-2")
+            .await
+            .expect("sibling thread decisions should remain")
+            .len(),
+        1
+    );
+    assert_eq!(
+        storage
+            .list_agent_team_thread_worker_events("t-cas-2")
+            .await
+            .expect("sibling thread events should remain")
+            .len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn worker_nonce_round_trip_is_preserved_by_patch_and_missing_worker_is_not_found() {
+    let temp = tempfile::tempdir().expect("tempdir should exist");
+    let storage = open_storage(temp.path()).await;
+    let (_, workspace_id) =
+        seed_project_and_threads(&storage, "/tmp/braid-worker-nonce", &["t-nonce"]).await;
+
+    assert!(matches!(
+        storage.get_agent_team_worker_nonce("worker-missing").await,
+        Err(CoreError::NotFound)
+    ));
+    assert!(matches!(
+        storage
+            .set_agent_team_worker_nonce("worker-missing", Some("nonce-0"))
+            .await,
+        Err(CoreError::NotFound)
+    ));
+
+    let worker = sample_worker(
+        "worker-nonce",
+        "t-nonce",
+        &workspace_id,
+        AgentTeamWorkerStatus::Running,
+        10,
+    );
+    storage
+        .insert_agent_team_worker(&worker)
+        .await
+        .expect("worker insert should succeed");
+    assert_eq!(
+        storage
+            .get_agent_team_worker_nonce("worker-nonce")
+            .await
+            .expect("initial nonce read should succeed"),
+        None
+    );
+
+    storage
+        .set_agent_team_worker_nonce("worker-nonce", Some("nonce-1"))
+        .await
+        .expect("set nonce should succeed");
+    assert_eq!(
+        storage
+            .get_agent_team_worker_nonce("worker-nonce")
+            .await
+            .expect("nonce read should succeed"),
+        Some("nonce-1".to_owned())
+    );
+
+    storage
+        .update_agent_team_worker(
+            "worker-nonce",
+            &AgentTeamWorkerPatch {
+                latest_progress: Some(Some("working".to_owned())),
+                ..AgentTeamWorkerPatch::default()
+            },
+        )
+        .await
+        .expect("worker patch should succeed")
+        .expect("worker should exist");
+    assert_eq!(
+        storage
+            .get_agent_team_worker_nonce("worker-nonce")
+            .await
+            .expect("nonce after patch should load"),
+        Some("nonce-1".to_owned())
+    );
+
+    storage
+        .set_agent_team_worker_nonce("worker-nonce", None)
+        .await
+        .expect("clear nonce should succeed");
+    assert_eq!(
+        storage
+            .get_agent_team_worker_nonce("worker-nonce")
+            .await
+            .expect("cleared nonce read should succeed"),
+        None
+    );
+
+    let generated_first = braid_core::storage::agent_team::generate_agent_team_worker_nonce();
+    let generated_second = braid_core::storage::agent_team::generate_agent_team_worker_nonce();
+    assert_eq!(generated_first.len(), 32);
+    assert_ne!(generated_first, generated_second);
+
+    let ensured = storage
+        .ensure_agent_team_worker_nonce("worker-nonce")
+        .await
+        .expect("ensure nonce should generate one");
+    assert_eq!(ensured.len(), 32);
+    assert_eq!(
+        storage
+            .get_agent_team_worker_nonce("worker-nonce")
+            .await
+            .expect("ensured nonce read should succeed"),
+        Some(ensured.clone())
+    );
+    assert_eq!(
+        storage
+            .ensure_agent_team_worker_nonce("worker-nonce")
+            .await
+            .expect("second ensure should reuse the stored nonce"),
+        ensured
+    );
 }

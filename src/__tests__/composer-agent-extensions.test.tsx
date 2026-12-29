@@ -751,6 +751,15 @@ describe("Agent Team mention parsing and permissions", () => {
     expect(agentTeamPermissionPolicyForMode("supervised", "implementer")).toBe(
       "isolated_write",
     );
+    expect(agentTeamPermissionPolicyForMode("supervised", "orchestrator")).toBe(
+      "isolated_write",
+    );
+    expect(agentTeamPermissionPolicyForMode("supervised", "reviewer")).toBe(
+      "read_only",
+    );
+    expect(agentTeamPermissionPolicyForMode("supervised", "scout")).toBe(
+      "read_only",
+    );
     expect(agentTeamPermissionPolicyForMode("auto", "implementer")).toBe(
       "auto_write",
     );
@@ -929,9 +938,18 @@ describe("composer @ mention menu", () => {
   it("renders only mention groups with no skills or commands", async () => {
     const user = userEvent.setup();
     renderComposer({
-      agentTeamAgents: defaultAgents,
+      agentTeamAgents: [
+        ...defaultAgents,
+        agentProfile({
+          agent_id: "custom",
+          display_name: "Custom",
+          builtin: false,
+        }),
+      ],
       agentTeamPlaybooks: defaultPlaybooks,
-      agentTeamWorkers: [workerFixture()],
+      agentTeamWorkers: [
+        workerFixture({ status: "running", direction: "ui-panel" }),
+      ],
       threadArtifacts: [artifactFixture()],
     });
     const composer = screen.getByLabelText("Message");
@@ -945,11 +963,11 @@ describe("composer @ mention menu", () => {
     const groups = within(list).getAllByRole("group");
     expect(groups.map((group) => group.getAttribute("aria-label"))).toEqual([
       "Team Agents",
-      "Playbooks",
       "Agent Workers",
       "Artifacts & Files",
     ]);
     expect(within(list).queryByRole("group", { name: "Roles" })).toBeNull();
+    expect(within(list).queryByRole("group", { name: "Playbooks" })).toBeNull();
     expect(
       within(list).queryByRole("group", { name: "Skills & Commands" }),
     ).toBeNull();
@@ -973,22 +991,20 @@ describe("composer @ mention menu", () => {
     expect(
       within(teamAgents).getByRole("option", { name: /@orchestrator/ }),
     ).toBeInTheDocument();
-
-    const playbooks = within(list).getByRole("group", { name: "Playbooks" });
     expect(
-      within(playbooks).getByRole("option", { name: /@feature-flow/ }),
-    ).toBeInTheDocument();
+      within(teamAgents).queryByRole("option", { name: /@custom/ }),
+    ).toBeNull();
     expect(
-      within(playbooks).getByRole("option", { name: /@review-gate/ }),
-    ).toBeInTheDocument();
+      within(list).queryByRole("option", { name: /@feature-flow/ }),
+    ).toBeNull();
 
     const workers = within(list).getByRole("group", {
       name: "Agent Workers",
     });
     const workerOption = within(workers).getByRole("option", {
-      name: /@worker:impl-2/,
+      name: /@implementer\/ui-panel/,
     });
-    expect(workerOption).toHaveTextContent("@implementer #impl-2");
+    expect(workerOption).toHaveTextContent("@implementer/ui-panel");
 
     const artifacts = within(list).getByRole("group", {
       name: "Artifacts & Files",
@@ -1039,11 +1055,19 @@ describe("composer @ mention menu", () => {
         playbookFixture({ playbook_id: "feature-flow" }),
       ],
       agentTeamWorkers: [
-        workerFixture({ worker_id: "w-1", short_id: "same" }),
-        workerFixture({ worker_id: "w-2", short_id: "same" }),
+        workerFixture({
+          worker_id: "w-1",
+          short_id: "same",
+          status: "running",
+        }),
+        workerFixture({
+          worker_id: "w-2",
+          short_id: "same",
+          status: "running",
+        }),
       ],
       threadArtifacts: [
-        artifactFixture({ path: "feature-flow", title: "Collision" }),
+        artifactFixture({ path: "scout", title: "Collision" }),
         artifactFixture({ artifact_id: "art-2", path: "plan.md" }),
       ],
     });
@@ -1059,9 +1083,7 @@ describe("composer @ mention menu", () => {
         (option.getAttribute("aria-label") ?? "").startsWith("@scout "),
       ),
     ).toHaveLength(1);
-    const playbooksGroup = within(list).getByRole("group", {
-      name: "Playbooks",
-    });
+    expect(within(list).queryByRole("group", { name: "Playbooks" })).toBeNull();
     const artifactsGroup = within(list).getByRole("group", {
       name: "Artifacts & Files",
     });
@@ -1069,11 +1091,11 @@ describe("composer @ mention menu", () => {
       name: "Agent Workers",
     });
     expect(
-      within(playbooksGroup).queryByRole("option", { name: /@scout/ }),
+      within(artifactsGroup).queryByRole("option", { name: /@scout/ }),
     ).toBeNull();
     expect(
-      within(artifactsGroup).queryByRole("option", { name: /@feature-flow/ }),
-    ).toBeNull();
+      within(artifactsGroup).getByRole("option", { name: /@plan\.md/ }),
+    ).toBeInTheDocument();
     expect(within(workersGroup).getAllByRole("option")).toHaveLength(1);
   });
 
@@ -1081,7 +1103,7 @@ describe("composer @ mention menu", () => {
     const user = userEvent.setup();
     renderComposer({
       agentTeamAgents: defaultAgents,
-      agentTeamWorkers: [workerFixture()],
+      agentTeamWorkers: [workerFixture({ status: "running" })],
     });
     const composer = screen.getByLabelText("Message");
 
@@ -1103,7 +1125,9 @@ describe("composer @ mention menu", () => {
     const { onSubmit } = renderComposer({
       agentTeamAgents: defaultAgents,
       agentTeamPlaybooks: defaultPlaybooks,
-      agentTeamWorkers: [workerFixture()],
+      agentTeamWorkers: [
+        workerFixture({ status: "running", direction: "ui-panel" }),
+      ],
       threadArtifacts: [artifactFixture()],
     });
     const composer = screen.getByLabelText("Message");
@@ -1116,12 +1140,13 @@ describe("composer @ mention menu", () => {
     expect(
       within(list).getByRole("group", { name: "Team Agents" }),
     ).toBeVisible();
-    expect(
-      within(list).getByRole("group", { name: "Playbooks" }),
-    ).toBeVisible();
+    expect(within(list).queryByRole("group", { name: "Playbooks" })).toBeNull();
     expect(
       within(list).getByRole("group", { name: "Agent Workers" }),
     ).toBeVisible();
+    expect(
+      within(list).getByRole("option", { name: /@implementer\/ui-panel/ }),
+    ).toBeInTheDocument();
     expect(
       within(list).getByRole("group", { name: "Artifacts & Files" }),
     ).toBeVisible();

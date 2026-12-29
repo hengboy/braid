@@ -1897,6 +1897,9 @@ fn sample_thread(status: &str) -> Value {
         "forked_from_thread_id": null,
         "context_usage": null,
         "queued_count": 0,
+        "team_mode": "unknown",
+        "promoted_to_orchestrator_after_turn_id": null,
+        "promoted_discussion_rounds": null,
     })
 }
 

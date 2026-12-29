@@ -14,7 +14,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use braid_protocol::agent_team::{AgentTeamWorkerStatus, AgentTeamWorkerSummary};
+use braid_protocol::agent_team::{
+    AgentTeamWorkerDecision, AgentTeamWorkerEvent, AgentTeamWorkerStatus, AgentTeamWorkerSummary,
+};
 use braid_protocol::domain::{
     ActionApprovalOutcome, ActionApprovalRespondResult, ActionApprovalStatus, Activity,
     ActivityKind, Approval, ApprovalDecision, ApprovalKind, ApprovalOutcome, ApprovalRequest,
@@ -24,18 +26,19 @@ use braid_protocol::domain::{
     MergeConflict, PromoteDispatchOutcome, PromoteToSteerResult, QueueReorderResult,
     QuickActionCommand, QuickActionRunResult, QuickActionTrustStatus, RestoreMode, ServerEvent,
     SubagentCapabilities, SubagentItem, SubagentItemKind, SubagentRun, SubagentStatus, Thread,
-    ThreadStatus, ToolCallMetadata, ToolCallProgress, ToolCallStatus, TrustWarning, Turn,
-    TurnOrigin, TurnStatus, UserMessage, Workspace, WorkspaceCleanResult, WorkspaceCommitResult,
-    WorkspaceFinishResult, WorkspaceKind, WorkspaceMergeResult, WorkspaceMode, WorkspacePushResult,
-    WorkspaceReopenResult, WorkspaceSetupGate, WorkspaceStatus, WorktreeSetupAction,
-    WorktreeSetupPayload, WorktreeSetupStartup, WorktreeSetupStatus,
+    ThreadStatus, ThreadTeamMode, ToolCallMetadata, ToolCallProgress, ToolCallStatus, TrustWarning,
+    Turn, TurnOrigin, TurnStatus, UserMessage, Workspace, WorkspaceCleanResult,
+    WorkspaceCommitResult, WorkspaceFinishResult, WorkspaceKind, WorkspaceMergeResult,
+    WorkspaceMode, WorkspacePushResult, WorkspaceReopenResult, WorkspaceSetupGate, WorkspaceStatus,
+    WorktreeSetupAction, WorktreeSetupPayload, WorktreeSetupStartup, WorktreeSetupStatus,
 };
 use braid_protocol::error::ErrorCode;
 use braid_protocol::http::{ErrorBody, PullRequestRecord, TextGenerationSource};
 use braid_protocol::rpc::{
     AgentTeamWorkerSpawnParams, Command, CommandEnvelope, CommandResponse, CommandStatus,
     EventEnvelope, MessageSubmitParams, SubagentHistoryResult, ThreadCreateParams,
-    ThreadSubscribeResult,
+    ThreadPromoteToOrchestratorParams, ThreadPromoteToOrchestratorResult, ThreadSetTeamModeParams,
+    ThreadSetTeamModeResult, ThreadSubscribeResult,
 };
 use serde_json::{Value, json};
 use sqlx::{AssertSqlSafe, Row, Sqlite, Transaction};
@@ -565,6 +568,17 @@ pub(crate) fn agent_team_worker_is_terminal(status: AgentTeamWorkerStatus) -> bo
     )
 }
 
+/// Parameters for submitting a structured Plan Artifact to an orchestrator-delivery run.
+pub struct SubmitOrchestratorPlanRequest {
+    pub thread_id: String,
+    pub playbook_run_id: Option<String>,
+    pub artifact_id: Option<String>,
+    pub title: Option<String>,
+    pub path: Option<String>,
+    pub content: Option<String>,
+    pub directions: Vec<braid_protocol::agent_team::AgentTeamPlanDirection>,
+}
+
 /// Cloneable surface a host server uses to talk to its one runtime.
 #[derive(Clone)]
 pub struct RuntimeHandle {
@@ -715,6 +729,7 @@ impl RuntimeHandle {
         loop {
             let mut workers = Vec::with_capacity(worker_ids.len());
             let mut all_terminal = true;
+            let mut any_waiting_decision = false;
             for worker_id in worker_ids {
                 let mut worker = self
                     .get_agent_team_worker_scoped(thread_id, worker_id, caller_worker_id)
@@ -723,6 +738,9 @@ impl RuntimeHandle {
                 let terminal = agent_team_worker_is_terminal(worker.status);
                 if !terminal {
                     all_terminal = false;
+                }
+                if worker.status == AgentTeamWorkerStatus::WaitingDecision {
+                    any_waiting_decision = true;
                 }
                 let need_consumed = terminal && !worker.consumed_by_wait;
                 let need_summarized = terminal && !worker.summarized_to_lead;
@@ -749,7 +767,7 @@ impl RuntimeHandle {
                 }
                 workers.push(worker);
             }
-            if all_terminal {
+            if all_terminal || any_waiting_decision {
                 return Ok(workers);
             }
             if tokio::time::Instant::now() >= deadline {
@@ -759,6 +777,97 @@ impl RuntimeHandle {
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+    }
+
+    /// Record one progress event for an active Agent Team worker.
+    pub async fn report_agent_team_worker_progress(
+        &self,
+        worker_id: &str,
+        summary: &str,
+        percent: Option<u32>,
+    ) -> Result<(AgentTeamWorkerSummary, AgentTeamWorkerEvent), CoreError> {
+        let (reply, response) = oneshot::channel();
+        self.tx
+            .send(RuntimeRequest::AgentTeamReportProgress {
+                worker_id: worker_id.to_owned(),
+                summary: summary.to_owned(),
+                percent,
+                reply,
+            })
+            .await
+            .map_err(|_| CoreError::InvalidState("runtime is not accepting requests".to_owned()))?;
+        response
+            .await
+            .map_err(|_| CoreError::InvalidState("runtime stopped before replying".to_owned()))?
+    }
+
+    /// Record one escalation decision request for an active Agent Team worker.
+    pub async fn request_agent_team_worker_decision(
+        &self,
+        worker_id: &str,
+        question: &str,
+        options: Vec<String>,
+        recommended_option: Option<String>,
+        impact: Option<String>,
+    ) -> Result<(AgentTeamWorkerSummary, AgentTeamWorkerDecision), CoreError> {
+        let (reply, response) = oneshot::channel();
+        self.tx
+            .send(RuntimeRequest::AgentTeamRequestDecision {
+                worker_id: worker_id.to_owned(),
+                question: question.to_owned(),
+                options,
+                recommended_option,
+                impact,
+                reply,
+            })
+            .await
+            .map_err(|_| CoreError::InvalidState("runtime is not accepting requests".to_owned()))?;
+        response
+            .await
+            .map_err(|_| CoreError::InvalidState("runtime stopped before replying".to_owned()))?
+    }
+
+    /// Reply to one Agent Team worker by worker id, short id or `<agent>/<direction>`.
+    pub async fn reply_agent_team_worker(
+        &self,
+        thread_id: String,
+        target: String,
+        message: String,
+        decision_id: Option<String>,
+        caller_run_id: Option<String>,
+        answered_by_leader: bool,
+    ) -> Result<Value, CoreError> {
+        let (reply, response) = oneshot::channel();
+        self.tx
+            .send(RuntimeRequest::AgentTeamReplyWorker {
+                thread_id,
+                target,
+                message,
+                decision_id,
+                caller_run_id,
+                answered_by_leader,
+                reply,
+            })
+            .await
+            .map_err(|_| CoreError::InvalidState("runtime is not accepting requests".to_owned()))?;
+        response
+            .await
+            .map_err(|_| CoreError::InvalidState("runtime stopped before replying".to_owned()))?
+    }
+
+    /// Submit a Plan Artifact for the active orchestrator-delivery plan gate.
+    pub async fn submit_orchestrator_plan(
+        &self,
+        request: SubmitOrchestratorPlanRequest,
+    ) -> Result<Value, CoreError> {
+        let (reply, response) = oneshot::channel();
+        self.tx
+            .send(RuntimeRequest::AgentTeamSubmitPlan { request, reply })
+            .await
+            .map_err(|_| CoreError::InvalidState("runtime is not accepting requests".to_owned()))?;
+        response
+            .await
+            .map_err(|_| CoreError::InvalidState("runtime stopped before replying".to_owned()))?
     }
 
     /// Broadcast a plugin runtime revision change to every subscriber.
@@ -1200,6 +1309,45 @@ enum RuntimeRequest {
         parent_thread_id: String,
         worker_id: String,
     },
+    /// Record one progress event reported by an Agent Team worker.
+    AgentTeamReportProgress {
+        worker_id: String,
+        summary: String,
+        percent: Option<u32>,
+        reply: oneshot::Sender<Result<(AgentTeamWorkerSummary, AgentTeamWorkerEvent), CoreError>>,
+    },
+    /// Record one escalation decision requested by an Agent Team worker.
+    AgentTeamRequestDecision {
+        worker_id: String,
+        question: String,
+        options: Vec<String>,
+        recommended_option: Option<String>,
+        impact: Option<String>,
+        reply:
+            oneshot::Sender<Result<(AgentTeamWorkerSummary, AgentTeamWorkerDecision), CoreError>>,
+    },
+    /// Reply to one Agent Team worker by handle, resolving decisions or resuming it.
+    AgentTeamReplyWorker {
+        thread_id: String,
+        target: String,
+        message: String,
+        decision_id: Option<String>,
+        caller_run_id: Option<String>,
+        answered_by_leader: bool,
+        reply: oneshot::Sender<Result<Value, CoreError>>,
+    },
+    /// Submit a Plan Artifact and bind it into the active orchestrator-delivery plan gate.
+    AgentTeamSubmitPlan {
+        request: SubmitOrchestratorPlanRequest,
+        reply: oneshot::Sender<Result<Value, CoreError>>,
+    },
+    /// Complete global delivery verification after its provider-free command loop.
+    AgentTeamDeliverVerifyReady {
+        thread_id: String,
+        playbook_run_id: String,
+        all_passed: bool,
+        results: Vec<braid_protocol::agent_team::AgentTeamVerificationResult>,
+    },
     /// Rewrite a thread's title and publish the committed update.
     RenameThread {
         thread_id: String,
@@ -1589,6 +1737,22 @@ enum Action {
     NotifyBackgroundTask {
         task: Box<BackgroundTaskSummary>,
         force: bool,
+    },
+    /// Dispatch a DirectedWake turn already persisted by a playbook stage wake.
+    AgentTeamDispatchWake {
+        thread: Box<Thread>,
+        turn: Box<Turn>,
+        cwd: PathBuf,
+    },
+    /// Start one automatic merge for an orchestrator-delivery stage worker.
+    AgentTeamPlaybookMerge {
+        thread_id: String,
+        worker_id: String,
+    },
+    /// Run global verification over the parent workspace after all delivery merges.
+    AgentTeamDeliverVerify {
+        thread_id: String,
+        playbook_run_id: String,
     },
 }
 
@@ -2279,6 +2443,83 @@ impl Actor {
                             %worker_id,
                             %error,
                             "releasing an Agent Team slot failed"
+                        );
+                    }
+                }
+                RuntimeRequest::AgentTeamReportProgress {
+                    worker_id,
+                    summary,
+                    percent,
+                    reply,
+                } => {
+                    let result =
+                        Box::pin(self.handle_report_agent_team_worker_progress(
+                            &worker_id, &summary, percent,
+                        ))
+                        .await;
+                    let _ = reply.send(result);
+                }
+                RuntimeRequest::AgentTeamRequestDecision {
+                    worker_id,
+                    question,
+                    options,
+                    recommended_option,
+                    impact,
+                    reply,
+                } => {
+                    let result = Box::pin(self.handle_request_agent_team_worker_decision(
+                        &worker_id,
+                        &question,
+                        options,
+                        recommended_option,
+                        impact,
+                    ))
+                    .await;
+                    let _ = reply.send(result);
+                }
+                RuntimeRequest::AgentTeamReplyWorker {
+                    thread_id,
+                    target,
+                    message,
+                    decision_id,
+                    caller_run_id,
+                    answered_by_leader,
+                    reply,
+                } => {
+                    let result = Box::pin(self.handle_agent_team_reply_worker(
+                        thread_id,
+                        target,
+                        message,
+                        decision_id,
+                        caller_run_id,
+                        answered_by_leader,
+                    ))
+                    .await;
+                    let _ = reply.send(result);
+                }
+                RuntimeRequest::AgentTeamSubmitPlan { request, reply } => {
+                    let result = Box::pin(self.handle_agent_team_submit_plan(request)).await;
+                    let _ = reply.send(result);
+                }
+                RuntimeRequest::AgentTeamDeliverVerifyReady {
+                    thread_id,
+                    playbook_run_id,
+                    all_passed,
+                    results,
+                } => {
+                    if let Err(error) = Box::pin(self.handle_agent_team_deliver_verify_ready(
+                        &thread_id,
+                        &playbook_run_id,
+                        all_passed,
+                        &results,
+                    ))
+                    .await
+                    {
+                        tracing::warn!(
+                            %thread_id,
+                            %playbook_run_id,
+                            %error,
+                            "applying Agent Team deliver verification failed"
                         );
                     }
                 }
@@ -2986,6 +3227,11 @@ impl Actor {
                 )
                 .await;
         }
+        if let Command::AgentTeamWorkerListEvents(params) = &envelope.command {
+            return self
+                .handle_agent_team_worker_list_events(command_id, params.clone())
+                .await;
+        }
         if let Command::ThreadArtifactList(params) = &envelope.command {
             return self
                 .handle_thread_artifact_list(command_id, params.clone())
@@ -3222,15 +3468,15 @@ impl Actor {
                     .await?
             }
             Command::AgentTeamPlaybookRunStart(params) => {
-                self.plan_agent_team_playbook_run_start(&mut transaction, params, now)
+                Box::pin(self.plan_agent_team_playbook_run_start(&mut transaction, params, now))
                     .await?
             }
             Command::AgentTeamPlaybookRunAdvance(params) => {
-                self.plan_agent_team_playbook_run_advance(&mut transaction, params, now)
+                Box::pin(self.plan_agent_team_playbook_run_advance(&mut transaction, params, now))
                     .await?
             }
             Command::AgentTeamPlaybookRunCancel(params) => {
-                self.plan_agent_team_playbook_run_cancel(&mut transaction, params, now)
+                Box::pin(self.plan_agent_team_playbook_run_cancel(&mut transaction, params, now))
                     .await?
             }
             Command::ThreadArtifactUpsert(params) => {
@@ -3245,10 +3491,23 @@ impl Actor {
                 self.plan_thread_artifact_delete(&mut transaction, params, now)
                     .await?
             }
+            Command::ThreadSetTeamMode(params) => {
+                self.plan_thread_set_team_mode(&mut transaction, params, now)
+                    .await?
+            }
+            Command::ThreadPromoteToOrchestrator(params) => {
+                self.plan_thread_promote_to_orchestrator(&mut transaction, params, now)
+                    .await?
+            }
+            Command::AgentTeamWorkerReplyDecision(params) => {
+                self.plan_agent_team_worker_reply_decision(&mut transaction, params, now)
+                    .await?
+            }
             Command::AgentTeamAgentList(_)
             | Command::AgentTeamAgentPreviewPrompt(_)
             | Command::AgentTeamWorkerHistory(_)
             | Command::AgentTeamWorkerTurns(_)
+            | Command::AgentTeamWorkerListEvents(_)
             | Command::AgentTeamPlaybookList(_)
             | Command::AgentTeamPlaybookRunList(_)
             | Command::ThreadArtifactList(_)
@@ -3428,7 +3687,7 @@ impl Actor {
                 });
             }
         }
-        self.execute(actions).await;
+        Box::pin(self.execute(actions)).await;
         if outcome.status == CommandStatus::Accepted {
             for orphan in prepared_agent_team_worktrees {
                 match self
@@ -4290,14 +4549,14 @@ impl Actor {
                     handoff,
                     host_restart_continuation,
                 } => {
-                    self.dispatch_action(
+                    Box::pin(self.dispatch_action(
                         *thread,
                         *turn,
                         cwd,
                         handoff,
                         host_restart_continuation,
                         None,
-                    )
+                    ))
                     .await;
                 }
                 Action::Steer { turn_id, input } => {
@@ -4464,12 +4723,14 @@ impl Actor {
                     self.bus.remove_pending_approvals(&thread_id, &ids);
                 }
                 Action::AgentTeamDispatch { worker_id } => {
-                    if let Err(error) = self.dispatch_agent_team_worker_by_id(&worker_id).await {
+                    if let Err(error) =
+                        Box::pin(self.dispatch_agent_team_worker_by_id(&worker_id)).await
+                    {
                         tracing::warn!(%worker_id, %error, "dispatching Agent Team worker failed");
                     }
                 }
                 Action::DrainAgentTeamQueue { thread_id } => {
-                    if let Err(error) = self.schedule_agent_team_queue(&thread_id).await {
+                    if let Err(error) = Box::pin(self.schedule_agent_team_queue(&thread_id)).await {
                         tracing::warn!(
                             %thread_id,
                             %error,
@@ -4478,9 +4739,12 @@ impl Actor {
                     }
                 }
                 Action::NotifyBackgroundTask { task, force } => {
-                    if let Err(error) = self
-                        .enqueue_background_task_notify_wake(&task, crate::now_ms(), force)
-                        .await
+                    if let Err(error) = Box::pin(self.enqueue_background_task_notify_wake(
+                        &task,
+                        crate::now_ms(),
+                        force,
+                    ))
+                    .await
                     {
                         tracing::warn!(
                             task_id = %task.task_id,
@@ -4488,6 +4752,44 @@ impl Actor {
                             "enqueueing a background task notification wake failed"
                         );
                     }
+                }
+                Action::AgentTeamDispatchWake { thread, turn, cwd } => {
+                    Box::pin(self.dispatch_action(*thread, *turn, cwd, None, false, None)).await;
+                }
+                Action::AgentTeamPlaybookMerge {
+                    thread_id,
+                    worker_id,
+                } => {
+                    let (reply, _response) = oneshot::channel();
+                    Box::pin(self.handle_agent_team_worktree_merge_command(
+                        uuid::Uuid::now_v7().to_string(),
+                        braid_protocol::rpc::AgentTeamWorktreeMergeParams {
+                            thread_id,
+                            worker_id,
+                        },
+                        None,
+                        reply,
+                    ))
+                    .await;
+                }
+                Action::AgentTeamDeliverVerify {
+                    thread_id,
+                    playbook_run_id,
+                } => {
+                    let storage = self.storage.clone();
+                    let requests = self.requests.clone();
+                    tokio::spawn(async move {
+                        if let Err(error) = run_agent_team_deliver_verify(
+                            storage,
+                            requests,
+                            thread_id,
+                            playbook_run_id,
+                        )
+                        .await
+                        {
+                            tracing::warn!(%error, "running Agent Team deliver verification failed");
+                        }
+                    });
                 }
             }
         }
@@ -4497,6 +4799,138 @@ impl Actor {
             tokio::task::yield_now().await;
         }
     }
+}
+
+impl Actor {
+    async fn handle_agent_team_submit_plan(
+        &self,
+        request: SubmitOrchestratorPlanRequest,
+    ) -> Result<Value, CoreError> {
+        let now = crate::now_ms();
+        let mut transaction = self.storage.begin_write().await?;
+        let mut outcome =
+            Box::pin(self.submit_orchestrator_plan_in_tx(&mut transaction, request, now)).await?;
+        if outcome.status != CommandStatus::Accepted {
+            transaction.rollback().await?;
+            let error = outcome.error.take().unwrap_or(ErrorBody {
+                code: ErrorCode::InvalidState,
+                message: "plan submission was rejected".to_owned(),
+                detail: None,
+            });
+            return Err(match error.code {
+                ErrorCode::NotFound => CoreError::NotFound,
+                ErrorCode::ValidationFailed | ErrorCode::InvalidRequest => {
+                    CoreError::InvalidInput(error.message)
+                }
+                _ => CoreError::InvalidState(error.message),
+            });
+        }
+        let events = std::mem::take(&mut outcome.events);
+        let actions = std::mem::take(&mut outcome.actions);
+        let data = outcome.data.clone();
+        let outcome_thread = outcome.thread_id.clone();
+        self.finalize(transaction, &outcome_thread, &events, None, now)
+            .await?;
+        self.execute(actions).await;
+        Ok(data)
+    }
+
+    async fn handle_agent_team_deliver_verify_ready(
+        &self,
+        thread_id: &str,
+        playbook_run_id: &str,
+        all_passed: bool,
+        results: &[braid_protocol::agent_team::AgentTeamVerificationResult],
+    ) -> Result<(), CoreError> {
+        let now = crate::now_ms();
+        let mut transaction = self.storage.begin_write().await?;
+        let progression = Box::pin(self.advance_playbook_after_deliver_verify_in_tx(
+            &mut transaction,
+            thread_id,
+            playbook_run_id,
+            all_passed,
+            results,
+            now,
+        ))
+        .await?;
+        let events = progression.events;
+        let actions = progression.actions;
+        self.finalize(transaction, thread_id, &events, None, now)
+            .await?;
+        self.execute(actions).await;
+        Ok(())
+    }
+}
+
+/// Run the global post-merge verification commands for one orchestrator-delivery run.
+async fn run_agent_team_deliver_verify(
+    storage: Storage,
+    requests: mpsc::Sender<RuntimeRequest>,
+    thread_id: String,
+    playbook_run_id: String,
+) -> Result<(), CoreError> {
+    let workers = storage.list_agent_team_workers(&thread_id).await?;
+    let mut commands: Vec<String> = Vec::new();
+    let mut exit_codes: std::collections::BTreeMap<String, Vec<i32>> =
+        std::collections::BTreeMap::new();
+    for worker in &workers {
+        if worker.playbook_run_id.as_deref() != Some(playbook_run_id.as_str())
+            || worker.stage_id.as_deref() != Some("implement")
+        {
+            continue;
+        }
+        for command in &worker.task_packet.verify_commands {
+            let trimmed = command.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if !commands.iter().any(|existing| existing == trimmed) {
+                commands.push(trimmed.to_owned());
+            }
+            if let Some(codes) = worker
+                .task_packet
+                .verify_exit_codes
+                .as_ref()
+                .and_then(|map| map.get(command))
+                .or_else(|| {
+                    worker
+                        .task_packet
+                        .verify_exit_codes
+                        .as_ref()
+                        .and_then(|map| map.get(trimmed))
+                })
+                && !exit_codes.contains_key(trimmed)
+            {
+                exit_codes.insert(trimmed.to_owned(), codes.clone());
+            }
+        }
+    }
+    let cwd = storage
+        .thread_workspace_root(&thread_id)
+        .await?
+        .ok_or_else(|| {
+            CoreError::InvalidState("thread workspace has no checkout path".to_owned())
+        })?;
+    let results = if commands.is_empty() {
+        Vec::new()
+    } else {
+        crate::runtime::agent_team_verification::run_verification_commands_with_exit_codes(
+            &commands,
+            Path::new(&cwd),
+            (!exit_codes.is_empty()).then_some(&exit_codes),
+        )
+        .await
+    };
+    let all_passed = results.iter().all(|result| result.passed);
+    requests
+        .send(RuntimeRequest::AgentTeamDeliverVerifyReady {
+            thread_id,
+            playbook_run_id,
+            all_passed,
+            results,
+        })
+        .await
+        .map_err(|_| CoreError::InvalidState("runtime stopped before delivery verify".to_owned()))
 }
 
 #[cfg(test)]

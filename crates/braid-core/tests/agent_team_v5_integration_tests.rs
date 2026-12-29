@@ -391,6 +391,8 @@ fn spawn_target(
         isolation_mode: None,
         title: Some(title.to_owned()),
         auto_feedback: None,
+        direction: None,
+        stage_id: None,
         task_packet: braid_protocol::agent_team::AgentTeamTaskPacket {
             goal: goal.to_owned(),
             ..Default::default()

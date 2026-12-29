@@ -27,7 +27,7 @@ pub use approval_router::ApprovalRouter;
 pub use dispatch_policy::{ActiveTurn, DispatchDecision, DispatchRequest, decide};
 pub use event_bus::EventBus;
 pub use hot_buffer::{ActiveTurnBuffer, HotBufferLimits};
-pub use orchestrator::{Runtime, RuntimeHandle};
+pub use orchestrator::{Runtime, RuntimeHandle, SubmitOrchestratorPlanRequest};
 pub use session_processes::SESSION_PROCESS_TAG_ENV;
 pub use supervisor::{ActiveRunSupervisor, ReconcileReport};
 pub use worker::{EffectHandler, Heartbeat, OutboxWorker};

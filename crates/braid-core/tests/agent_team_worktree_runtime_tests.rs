@@ -397,6 +397,8 @@ fn target(permission: AgentTeamPermissionPolicy, goal: &str) -> AgentTeamWorkerS
         isolation_mode: None,
         title: None,
         auto_feedback: None,
+        direction: None,
+        stage_id: None,
         task_packet: AgentTeamTaskPacket {
             goal: goal.to_owned(),
             ..Default::default()

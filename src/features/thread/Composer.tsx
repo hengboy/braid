@@ -9,6 +9,7 @@ import type {
   AgentExtensionList,
   AgentTeamAgentListResult,
   AgentTeamAgentProfile,
+  AgentTeamAgentUpsertInput,
   AgentTeamPlaybookDefinition,
   AgentTeamPlaybookListResult,
   AgentTeamWorkerSpawnTarget,
@@ -24,6 +25,7 @@ import type {
   ProjectBranchesResponse,
   Thread,
   ThreadArtifact,
+  ThreadTeamMode,
   Workspace,
 } from "@braid/protocol-ts";
 import {
@@ -66,6 +68,7 @@ import {
   formatComposerAnnotationsAsMarkdown,
 } from "@/lib/composer-annotations";
 import { subscribeComposerAnnotationUpdate } from "@/lib/composer-insert";
+import { isRejectedCommandResult } from "@/lib/errors";
 import { type Translate, useT } from "@/lib/i18n";
 import { useMediaQuery } from "@/lib/media";
 import { cn } from "@/lib/utils";
@@ -77,8 +80,12 @@ import {
 import {
   type AgentTeamDispatchPlan,
   agentTeamStatusMeta,
+  agentTeamWorkerDisplayHandle,
+  agentTeamWorkerInFlight,
+  findAgentTeamWorker,
   parseAgentTeamMentions,
   resolveAgentTeamDispatch,
+  shortAgentTeamModel,
   workerIdForShortId,
   workerShortId,
 } from "./agent-team-runs";
@@ -168,6 +175,8 @@ export type ComposerDraft = {
   agentTeamTargets?: AgentTeamWorkerSpawnTarget[];
   /** Structured quick-dispatch plan for one or more Agent Team target mentions. */
   agentTeamDispatch?: AgentTeamDispatchPlan;
+  /** Collaboration mode requested for a new draft thread. */
+  teamMode?: ThreadTeamMode;
 };
 
 /**
@@ -345,6 +354,18 @@ export type ComposerProps = {
   onDisableSeasonalEffects?: () => void;
   /** Opens the built-in browser to edit one pending annotation. */
   onEditAnnotation?: (annotation: ComposerAnnotation) => void;
+  /** Collaboration mode of the current thread; falls back to `thread.team_mode`. */
+  teamMode?: ThreadTeamMode;
+  /** Switches the current thread between standard and orchestrator modes. */
+  onTeamModeChange?: (
+    mode: ThreadTeamMode,
+  ) => Promise<boolean | unknown> | unknown;
+  /** Saves one global Agent Team role profile from the picker. */
+  onUpsertAgentTeamAgent?: (
+    input: AgentTeamAgentUpsertInput,
+  ) => Promise<unknown> | unknown;
+  /** Opens the Agent Team collaboration policy settings. */
+  onOpenAgentTeamSettings?: () => void;
 };
 
 /** One selectable model of an agent provider in the composer cascade. */
@@ -548,6 +569,23 @@ const PICKER_RAIL =
 const PICKER_RAIL_OPTION =
   "relative flex size-[34px] shrink-0 cursor-pointer items-center justify-center rounded-[9px] transition-colors hover:bg-surface-muted focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus";
 
+/** Built-in Agent Team roles in the picker overview order. */
+const BUILTIN_AGENT_TEAM_ROLE_IDS = [
+  "orchestrator",
+  "scout",
+  "implementer",
+  "reviewer",
+] as const;
+
+const AGENT_TEAM_ROLE_DESCRIPTIONS: Record<string, string> = {
+  orchestrator: "Leader · plan & delegate",
+  scout: "Research · read-only",
+  implementer: "Build · isolated worktree",
+  reviewer: "Review · heterogeneous",
+};
+
+const AGENT_TEAM_ROLE_EFFORTS = ["low", "medium", "high", "xhigh"] as const;
+
 const PICKER_HEADING =
   "flex shrink-0 items-center gap-1.5 px-3 pb-1.5 min-h-[26px]";
 
@@ -693,6 +731,10 @@ export function Composer({
   seasonalEffects = true,
   onDisableSeasonalEffects,
   onEditAnnotation,
+  teamMode,
+  onTeamModeChange,
+  onUpsertAgentTeamAgent,
+  onOpenAgentTeamSettings,
 }: ComposerProps) {
   const t = useT();
   const [providerId, setProviderId] = useState(
@@ -778,6 +820,25 @@ export function Composer({
   const [modelOpen, setModelOpen] = useState(false);
   const [permissionsOpen, setPermissionsOpen] = useState(false);
   const [menu, setMenu] = useState<ContextMenu>(null);
+  const [teamEditingRole, setTeamEditingRole] = useState<string | null>(null);
+  const [agentTeamRoleOverrides, setAgentTeamRoleOverrides] = useState<
+    Record<string, Partial<AgentTeamAgentProfile>>
+  >({});
+  const [localTeamMode, setLocalTeamMode] = useState<ThreadTeamMode>(
+    (teamMode ?? thread.team_mode) === "orchestrator"
+      ? "orchestrator"
+      : "standard",
+  );
+  const isOrchestrator = localTeamMode === "orchestrator";
+
+  // The server's collaboration mode is authoritative: a thread switch or a
+  // later store refresh reconciles the local optimistic selection.
+  const propTeamMode: ThreadTeamMode | undefined = teamMode ?? thread.team_mode;
+  useEffect(() => {
+    setLocalTeamMode(
+      propTeamMode === "orchestrator" ? "orchestrator" : "standard",
+    );
+  }, [propTeamMode]);
   // Draft-only worktree posture: the selected local branch is the fork point,
   // never a switch of the project's main checkout. `null` follows the project's
   // Auto worktree default; a toggle records the operator's choice for this draft.
@@ -929,6 +990,44 @@ export function Composer({
   const effectiveAgentTeamWorkers = agentTeamMenuEnabled
     ? agentTeamWorkers
     : [];
+  const builtinAgentTeamAgents = effectiveAgentTeamAgents.filter(
+    (agent) =>
+      agent.builtin === true &&
+      (BUILTIN_AGENT_TEAM_ROLE_IDS as readonly string[]).includes(
+        agent.agent_id,
+      ),
+  );
+  const activeMentionWorkers = effectiveAgentTeamWorkers.filter(
+    agentTeamWorkerInFlight,
+  );
+  const mergedAgentTeamAgents = effectiveAgentTeamAgents.map((agent) => {
+    const override = agentTeamRoleOverrides[agent.agent_id];
+    return override ? { ...agent, ...override } : agent;
+  });
+  const pickerTeamRoles = BUILTIN_AGENT_TEAM_ROLE_IDS.map((roleId) => {
+    const found = mergedAgentTeamAgents.find(
+      (agent) => agent.agent_id === roleId,
+    );
+    const profile: AgentTeamAgentProfile = found ?? {
+      agent_id: roleId,
+      display_name: roleId.charAt(0).toUpperCase() + roleId.slice(1),
+      builtin: true,
+      provider: providerId,
+      model: modelId,
+      reasoning_effort: reasoning ? reasoning : null,
+      permission_policy:
+        roleId === "implementer" || roleId === "orchestrator"
+          ? "isolated_write"
+          : "read_only",
+      prefer_heterogeneous: roleId === "reviewer",
+      system_prompt: "",
+      updated_at: 0,
+      can_delegate: roleId === "orchestrator",
+      max_child_depth: roleId === "orchestrator" ? 2 : 0,
+    };
+    return { id: roleId, profile };
+  });
+  const orchestratorRole = pickerTeamRoles[0];
   const pinnedArtifacts = threadArtifacts.filter((artifact) => artifact.pinned);
   const hasPluginMentions = pluginMentions.some((raw) => {
     const token = raw.trim();
@@ -941,9 +1040,7 @@ export function Composer({
   const hasFileSearch = Boolean(onSearchFiles);
   const hasPinnedArtifacts = pinnedArtifacts.length > 0;
   const hasAgentTeamMentions =
-    effectiveAgentTeamAgents.length > 0 ||
-    effectiveAgentTeamPlaybooks.length > 0 ||
-    effectiveAgentTeamWorkers.length > 0;
+    builtinAgentTeamAgents.length > 0 || activeMentionWorkers.length > 0;
   const hasNonExtensionMentions =
     hasAgentTeamMentions ||
     hasPluginMentions ||
@@ -966,7 +1063,7 @@ export function Composer({
         return 4;
     }
   };
-  const orderedAgentTeamAgents = effectiveAgentTeamAgents
+  const orderedAgentTeamAgents = builtinAgentTeamAgents
     .map((agent, index) => ({ agent, index }))
     .sort(
       (left, right) =>
@@ -1205,47 +1302,40 @@ export function Composer({
   }
 
   const playbookIdSet = new Set<string>();
-  const playbookPills: ComposerPill[] = [];
   for (const playbook of effectiveAgentTeamPlaybooks) {
     const id = playbook.playbook_id.trim();
-    if (!isValidAgentTeamMentionId(id) || playbookIdSet.has(id)) {
-      continue;
+    if (isValidAgentTeamMentionId(id)) {
+      playbookIdSet.add(id);
     }
-    const token = `@${id}`;
-    if (!claimMentionToken(claimedMentionTokens, token)) {
-      continue;
-    }
-    playbookIdSet.add(id);
-    playbookPills.push({
-      kind: "playbook",
-      name: id,
-      label: token,
-      token,
-      description: `${playbook.display_name || id} · ${playbook.description}`,
-    });
   }
 
   const seenWorkerShortIds = new Set<string>();
   const workerPills: ComposerPill[] = [];
-  for (const worker of effectiveAgentTeamWorkers) {
+  for (const worker of activeMentionWorkers) {
     const shortId = workerShortId(worker);
     if (shortId.length === 0 || seenWorkerShortIds.has(shortId)) {
       continue;
     }
-    const token = `@worker:${shortId}`;
+    const hasDirection = (worker.direction?.trim() ?? "").length > 0;
+    const token = hasDirection
+      ? agentTeamWorkerDisplayHandle(worker)
+      : `@worker:${shortId}`;
     if (!claimMentionToken(claimedMentionTokens, token)) {
       continue;
     }
     seenWorkerShortIds.add(shortId);
     const agentLabel = `@${worker.agent_id?.trim() || "worker"}`;
     const status = t(agentTeamStatusMeta(worker.status).label);
+    const label = hasDirection ? token : `${agentLabel} #${shortId}`;
     workerPills.push({
       kind: "worker",
-      name: shortId,
-      label: `${agentLabel} #${shortId}`,
+      name: hasDirection
+        ? `${worker.agent_id?.trim() || "worker"}/${worker.direction?.trim()}`
+        : shortId,
+      label,
       token,
       provider: worker.provider,
-      description: `${agentLabel} #${shortId} · ${status} · ${worker.provider}/${worker.model}${worker.title ? ` · ${worker.title}` : ""}`,
+      description: `${label} · ${status} · ${worker.provider}/${worker.model}${worker.title ? ` · ${worker.title}` : ""}`,
     });
   }
 
@@ -1314,7 +1404,6 @@ export function Composer({
   }
 
   const visibleTeamAgents = teamAgentPills.filter(matchesPill);
-  const visiblePlaybooks = playbookPills.filter(matchesPill);
   const visibleWorkers = workerPills.filter(matchesPill);
   const visibleArtifacts = artifactPills.filter(matchesPill);
   const visiblePluginMentions = pluginMentionPills.filter(matchesPill);
@@ -1333,15 +1422,13 @@ export function Composer({
       ? [...visibleSkills, ...visibleCommands]
       : [
           ...visibleTeamAgents,
-          ...visiblePlaybooks,
           ...visibleWorkers,
           ...visibleArtifacts,
           ...visibleFiles,
           ...visiblePluginMentions,
         ];
   const teamAgentsOffset = 0;
-  const playbooksOffset = visibleTeamAgents.length;
-  const workersOffset = playbooksOffset + visiblePlaybooks.length;
+  const workersOffset = visibleTeamAgents.length;
   const artifactsOffset = workersOffset + visibleWorkers.length;
   const filesOffset = artifactsOffset + visibleArtifacts.length;
   const mentionsOffset = filesOffset + visibleFiles.length;
@@ -1390,6 +1477,7 @@ export function Composer({
     ? parseAgentTeamMentions(text, {
         agentIds: agentIdSet,
         playbookIds: playbookIdSet,
+        workers: effectiveAgentTeamWorkers,
       })
     : [];
   const inlineWorkerIds = parsedAgentTeamMentions.some(
@@ -1444,11 +1532,9 @@ export function Composer({
                   id: mention.id,
                   shortId: mention.id,
                   token: mention.token,
-                  worker: effectiveAgentTeamWorkers.find(
-                    (worker) =>
-                      worker.short_id === mention.id ||
-                      worker.worker_id === mention.id ||
-                      workerShortId(worker) === mention.id,
+                  worker: findAgentTeamWorker(
+                    mention.id,
+                    effectiveAgentTeamWorkers,
                   ),
                 },
         )
@@ -1994,6 +2080,7 @@ export function Composer({
   const closeModelPicker = () => {
     setModelOpen(false);
     setEffortModel(null);
+    setTeamEditingRole(null);
     modelTriggerRef.current?.focus();
   };
 
@@ -2007,6 +2094,7 @@ export function Composer({
     options?: { focusSearch?: boolean },
   ) => {
     setModelGroup(group);
+    setTeamEditingRole(null);
     setEffortModel(null);
     setModelQuery("");
     if (options?.focusSearch) {
@@ -2014,7 +2102,7 @@ export function Composer({
     }
   };
 
-  const applyModel = (
+  const applyModel = async (
     nextProviderId: string,
     model: AgentModel,
     effort?: string,
@@ -2022,10 +2110,32 @@ export function Composer({
   ) => {
     const nextReasoning =
       effort !== undefined ? effort : (model.defaultEffort ?? "");
+    const previous = {
+      teamMode: localTeamMode,
+      providerId,
+      modelId,
+      reasoning,
+    };
     postureTouched.current = true;
     setProviderId(nextProviderId);
     setModelId(model.id);
     setReasoning(nextReasoning);
+    if (isOrchestrator) {
+      setLocalTeamMode("standard");
+      let result: unknown;
+      try {
+        result = await onTeamModeChange?.("standard");
+      } catch {
+        result = false;
+      }
+      if (result === false || isRejectedCommandResult(result)) {
+        setLocalTeamMode(previous.teamMode);
+        setProviderId(previous.providerId);
+        setModelId(previous.modelId);
+        setReasoning(previous.reasoning);
+        return;
+      }
+    }
     if (!keepOpen) {
       closeModelPicker();
     }
@@ -2055,12 +2165,83 @@ export function Composer({
   // no further choice, so that click closes the picker instead.
   const pickModel = (agent: AgentGroup, model: AgentModel) => {
     setEffortModel({ providerId: agent.id, modelId: model.id });
-    applyModel(
+    void applyModel(
       agent.id,
       model,
       model.defaultEffort ?? "",
       model.efforts.length > 0,
     );
+  };
+
+  /** Saves one role profile patch optimistically and rolls back on failure. */
+  const saveAgentTeamRole = (
+    agentId: string,
+    input: Omit<AgentTeamAgentUpsertInput, "agent_id">,
+  ) => {
+    const previous = agentTeamRoleOverrides[agentId];
+    setAgentTeamRoleOverrides((current) => {
+      const nextEntry = { ...(current[agentId] ?? {}) };
+      if (input.provider !== undefined && input.provider !== null) {
+        nextEntry.provider = input.provider;
+      }
+      if (input.model !== undefined && input.model !== null) {
+        nextEntry.model = input.model;
+      }
+      if (input.reasoning_effort !== undefined) {
+        nextEntry.reasoning_effort = input.reasoning_effort;
+      }
+      return { ...current, [agentId]: nextEntry };
+    });
+    if (!onUpsertAgentTeamAgent) {
+      return;
+    }
+    const rollback = () => {
+      setAgentTeamRoleOverrides((current) => {
+        const next = { ...current };
+        if (previous) {
+          next[agentId] = previous;
+        } else {
+          delete next[agentId];
+        }
+        return next;
+      });
+    };
+    try {
+      const outcome = onUpsertAgentTeamAgent({ agent_id: agentId, ...input });
+      if (
+        outcome &&
+        typeof (outcome as PromiseLike<unknown>).then === "function"
+      ) {
+        Promise.resolve(outcome).catch(rollback);
+      }
+    } catch {
+      rollback();
+    }
+  };
+
+  const activateOrchestratorMode = async () => {
+    postureTouched.current = true;
+    const previous = {
+      teamMode: localTeamMode,
+      providerId,
+      modelId,
+      reasoning,
+    };
+    setLocalTeamMode("orchestrator");
+    let result: unknown;
+    try {
+      result = await onTeamModeChange?.("orchestrator");
+    } catch {
+      result = false;
+    }
+    if (result === false || isRejectedCommandResult(result)) {
+      setLocalTeamMode(previous.teamMode);
+      setProviderId(previous.providerId);
+      setModelId(previous.modelId);
+      setReasoning(previous.reasoning);
+      return;
+    }
+    closeModelPicker();
   };
 
   const isFavorite = (agent: AgentGroup, model: AgentModel) =>
@@ -2074,14 +2255,22 @@ export function Composer({
     setModelOpen(next);
     setPermissionsOpen(false);
     if (next) {
-      selectModelGroup(providerId);
-      // The active model's efforts are already visible when the cascade opens.
-      setEffortModel({ providerId, modelId });
+      if (isOrchestrator) {
+        setModelGroup("team");
+        setTeamEditingRole(null);
+        setEffortModel(null);
+        setModelQuery("");
+      } else {
+        selectModelGroup(providerId);
+        // The active model's efforts are already visible when the cascade opens.
+        setEffortModel({ providerId, modelId });
+      }
       // Opening requests one refresh; a failed request leaves the current
       // catalog in place, and closing never asks again.
       onRefreshProviders?.();
     } else {
       setEffortModel(null);
+      setTeamEditingRole(null);
     }
   };
 
@@ -2426,6 +2615,19 @@ export function Composer({
       reasoningEffort: submittedReasoning,
       permissionMode: effectivePermissionMode,
     });
+    // Orchestrator mode routes through the built-in orchestrator profile, so
+    // its own posture travels with the draft without being clamped against the
+    // standard provider's capabilities.
+    const orchestratorProfile = orchestratorRole?.profile;
+    const submitProviderId = isOrchestrator
+      ? orchestratorProfile?.provider || providerId
+      : providerId;
+    const submitModelId = isOrchestrator
+      ? orchestratorProfile?.model || modelId
+      : modelId;
+    const submitReasoningEffort = isOrchestrator
+      ? (orchestratorProfile?.reasoning_effort ?? null)
+      : submittedReasoning;
     const goalPrefix = [annotationsMarkdown, contextText]
       .filter((part) => part.trim().length > 0)
       .join("\n\n");
@@ -2458,9 +2660,12 @@ export function Composer({
         text: message,
         ...(agentTeamDispatch ? { agentTeamDispatch } : {}),
         ...(agentTeamTargets ? { agentTeamTargets } : {}),
-        provider: providerId,
-        model: modelId,
-        reasoningEffort: submittedReasoning,
+        ...(thread.thread_id === "" && isOrchestrator
+          ? { teamMode: "orchestrator" as const }
+          : {}),
+        provider: submitProviderId,
+        model: submitModelId,
+        reasoningEffort: submitReasoningEffort,
         interactionMode: "normal",
         permissionMode: effectivePermissionMode,
         dispatchMode,
@@ -2535,11 +2740,25 @@ export function Composer({
     label: string;
     health?: string;
     favorites?: boolean;
+    team?: boolean;
   }) => {
-    const selected = options.id === modelGroup;
+    const selected = options.team
+      ? modelGroup === "team"
+      : options.id === modelGroup;
     const needsAttention =
       !options.favorites &&
+      !options.team &&
       (options.health === "unauthenticated" || options.health === "error");
+    const chooseRail = (focusSearch: boolean) => {
+      if (options.team) {
+        setModelGroup("team");
+        setTeamEditingRole(null);
+        setEffortModel(null);
+        setModelQuery("");
+        return;
+      }
+      selectModelGroup(options.id, { focusSearch });
+    };
     return (
       <div
         key={options.id}
@@ -2551,17 +2770,21 @@ export function Composer({
         className={cn(
           PICKER_RAIL_OPTION,
           selected &&
-            "bg-surface-muted ring-1 ring-inset ring-border-strong/60",
+            (options.team
+              ? "bg-accent/15 text-accent ring-1 ring-inset ring-accent/40"
+              : "bg-surface-muted ring-1 ring-inset ring-border-strong/60"),
         )}
-        onClick={() => selectModelGroup(options.id, { focusSearch: true })}
+        onClick={() => chooseRail(true)}
         onKeyDown={(event) => {
           if (event.key === "ArrowRight") {
             event.preventDefault();
-            selectModelGroup(options.id);
-            requestFocus("model");
+            chooseRail(false);
+            if (!options.team) {
+              requestFocus("model");
+            }
           } else if (event.key === "Enter" || event.key === " ") {
             event.preventDefault();
-            selectModelGroup(options.id, { focusSearch: true });
+            chooseRail(true);
           }
         }}
       >
@@ -2575,6 +2798,8 @@ export function Composer({
               fill="currentColor"
             />
           </span>
+        ) : options.team ? (
+          <Users aria-hidden="true" className="size-4 shrink-0" />
         ) : (
           // The brand mark occupies the leading slot; the tint stays as a
           // secondary cue while the dedicated dot carries the health state.
@@ -2639,7 +2864,9 @@ export function Composer({
                   ? "bg-surface-muted text-foreground ring-1 ring-inset ring-border-strong/50"
                   : "text-foreground/85 hover:bg-surface-muted hover:text-foreground",
               )}
-              onClick={() => applyModel(agent.id, model, value)}
+              onClick={() => {
+                void applyModel(agent.id, model, value);
+              }}
               onKeyDown={(event) => {
                 if (event.key === "ArrowLeft") {
                   event.preventDefault();
@@ -2647,7 +2874,7 @@ export function Composer({
                   requestFocus("model");
                 } else if (event.key === "Enter" || event.key === " ") {
                   event.preventDefault();
-                  applyModel(agent.id, model, value);
+                  void applyModel(agent.id, model, value);
                 }
               }}
             >
@@ -2914,6 +3141,263 @@ export function Composer({
             <span className="sr-only">{sourceLabel}</span>
           </span>
         )}
+      </div>
+    );
+  };
+
+  const renderTeamPane = () => {
+    if (teamEditingRole !== null) {
+      const role =
+        pickerTeamRoles.find((candidate) => candidate.id === teamEditingRole) ??
+        pickerTeamRoles[0];
+      if (!role) {
+        return null;
+      }
+      const profile = role.profile;
+      const providerGroup =
+        agents.find((agent) => agent.id === profile.provider) ??
+        agents.find((agent) => agent.id === providerId) ??
+        agents[0];
+      const editingProvider = providerGroup?.id ?? profile.provider;
+      const models = providerGroup?.models ?? [];
+      const activeEffort = (profile.reasoning_effort ?? "")
+        .trim()
+        .toLowerCase();
+      return (
+        <div
+          data-testid="agent-team-role-editor"
+          className="flex h-[252px] min-h-0 min-w-0 flex-1 flex-col"
+        >
+          <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border px-2.5 py-1.5">
+            <button
+              type="button"
+              onClick={() => setTeamEditingRole(null)}
+              className="inline-flex h-7 shrink-0 items-center gap-1 rounded-md px-1.5 text-xs text-muted-foreground transition-colors hover:bg-surface-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
+            >
+              <span>‹ {t("Back")} ·</span>{" "}
+              <span className="font-mono font-semibold text-foreground">
+                @{role.id}
+              </span>
+            </button>
+            <fieldset
+              aria-label={t("Provider")}
+              className="m-0 inline-flex min-w-0 flex-wrap items-center justify-end gap-0.5 rounded-md border border-border bg-surface-muted p-0.5"
+            >
+              {agents.map((agent) => {
+                const active = agent.id === editingProvider;
+                return (
+                  <button
+                    key={agent.id}
+                    type="button"
+                    aria-pressed={active}
+                    onClick={() => {
+                      const firstModel = agent.models[0];
+                      if (!firstModel) {
+                        return;
+                      }
+                      saveAgentTeamRole(role.id, {
+                        provider: agent.id,
+                        model: firstModel.id,
+                      });
+                    }}
+                    className={cn(
+                      "inline-flex h-6 items-center gap-1 rounded-[5px] px-2 text-[11px] font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
+                      active
+                        ? "bg-surface-raised text-foreground shadow-sm"
+                        : "text-muted-foreground hover:text-foreground",
+                    )}
+                  >
+                    <AgentLogo
+                      providerId={agent.id}
+                      className="size-3 shrink-0"
+                    />
+                    <span>{agent.label}</span>
+                  </button>
+                );
+              })}
+            </fieldset>
+          </div>
+          <div className="flex min-h-0 flex-1">
+            <div
+              role="listbox"
+              aria-label={t("Models")}
+              className="flex min-h-0 min-w-0 flex-1 flex-col gap-0.5 overflow-y-auto p-1.5"
+            >
+              {models.length === 0 ? (
+                <p className="px-3 py-4 text-center text-[11px] leading-relaxed text-muted-foreground">
+                  {t("This agent has no models yet.")}
+                </p>
+              ) : (
+                models.map((model) => {
+                  const active = model.id === profile.model;
+                  return (
+                    <button
+                      key={model.id}
+                      type="button"
+                      aria-pressed={active}
+                      onClick={() =>
+                        saveAgentTeamRole(role.id, { model: model.id })
+                      }
+                      className={cn(
+                        "flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left transition-colors focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-focus",
+                        active
+                          ? "bg-accent/10 text-foreground"
+                          : "hover:bg-surface-muted",
+                      )}
+                    >
+                      <span className="flex min-w-0 flex-1 flex-col">
+                        <span className="truncate text-xs font-medium">
+                          {model.label}
+                        </span>
+                        {model.route ? (
+                          <span className="truncate font-mono text-[10px] text-muted-foreground">
+                            {model.route}
+                          </span>
+                        ) : null}
+                      </span>
+                      {active ? (
+                        <Check
+                          aria-hidden="true"
+                          className="size-3 shrink-0 text-accent"
+                        />
+                      ) : null}
+                    </button>
+                  );
+                })
+              )}
+            </div>
+            <div className="flex w-[156px] shrink-0 flex-col gap-0.5 border-l border-border bg-surface-muted/30 p-2">
+              <div className="px-2 pt-1 pb-1.5 text-[10px] font-semibold tracking-wide text-muted-foreground uppercase">
+                {t("Thinking effort")}
+              </div>
+              {AGENT_TEAM_ROLE_EFFORTS.map((effort) => {
+                const active = activeEffort === effort;
+                return (
+                  <button
+                    key={effort}
+                    type="button"
+                    aria-pressed={active}
+                    onClick={() =>
+                      saveAgentTeamRole(role.id, { reasoning_effort: effort })
+                    }
+                    className={cn(
+                      "flex w-full items-center justify-between rounded-[7px] px-2 py-1.5 text-left text-xs transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
+                      active
+                        ? "bg-surface-muted font-medium text-foreground"
+                        : "text-muted-foreground hover:bg-surface-muted hover:text-foreground",
+                    )}
+                  >
+                    <span>{formatAgentLabel(effort)}</span>
+                    {active ? (
+                      <Check
+                        aria-hidden="true"
+                        className="size-3 shrink-0 text-accent"
+                      />
+                    ) : null}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+      );
+    }
+    return (
+      <div
+        data-testid="agent-team-overview"
+        className="flex h-[252px] min-h-0 min-w-0 flex-1 flex-col"
+      >
+        <div className="flex shrink-0 items-start justify-between gap-3 border-b border-border px-3.5 pt-3 pb-2.5">
+          <div className="min-w-0">
+            <div className="flex items-center gap-1.5">
+              <span className="text-[13.5px] font-semibold text-foreground">
+                Orchestrator
+              </span>
+              {isOrchestrator ? (
+                <span
+                  data-testid="agent-team-mode-tag"
+                  className="rounded border border-info/40 bg-info/10 px-1.5 py-0.5 text-[10px] font-medium text-info"
+                >
+                  {t("Current mode")}
+                </span>
+              ) : null}
+            </div>
+            <p className="mt-0.5 truncate text-[11.5px] text-muted-foreground">
+              {t(
+                "Full-auto team orchestration · click any role to tune its model",
+              )}
+            </p>
+          </div>
+          <button
+            type="button"
+            disabled={isOrchestrator}
+            aria-pressed={isOrchestrator}
+            onClick={activateOrchestratorMode}
+            className={cn(
+              "inline-flex h-7 shrink-0 items-center rounded-md px-2.5 text-[11px] font-semibold transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
+              isOrchestrator
+                ? "bg-surface-muted text-muted-foreground"
+                : "bg-foreground text-background hover:bg-foreground/90",
+            )}
+          >
+            {isOrchestrator ? `✓ ${t("In use")}` : t("Enable mode")}
+          </button>
+        </div>
+        <div className="flex min-h-0 flex-1 flex-col gap-0.5 overflow-y-auto px-2 py-1.5">
+          {pickerTeamRoles.map(({ id, profile }) => (
+            <button
+              key={id}
+              type="button"
+              data-testid={`agent-team-role-${id}`}
+              onClick={() => setTeamEditingRole(id)}
+              className="flex w-full items-center justify-between gap-3 rounded-lg px-2.5 py-2 text-left transition-colors hover:bg-surface-muted focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-focus"
+            >
+              <span className="flex min-w-0 items-baseline gap-2">
+                <span className="shrink-0 font-mono text-xs font-semibold text-foreground">
+                  @{id}
+                </span>
+                <span className="truncate text-[11.5px] text-muted-foreground">
+                  {t(AGENT_TEAM_ROLE_DESCRIPTIONS[id] ?? id)}
+                </span>
+              </span>
+              <span className="flex shrink-0 items-center gap-1.5 text-xs text-muted-foreground">
+                <AgentLogo
+                  providerId={profile.provider || providerId}
+                  className="size-3.5 shrink-0"
+                />
+                <span className="font-medium text-foreground/85">
+                  {shortAgentTeamModel(profile.model || modelId) || "—"}
+                </span>
+                <span>
+                  {formatReasoningEffortLabel(
+                    (profile.reasoning_effort ?? "").toLowerCase(),
+                    t,
+                  )}
+                </span>
+                <span aria-hidden="true" className="opacity-45">
+                  ›
+                </span>
+              </span>
+            </button>
+          ))}
+        </div>
+        <div className="flex shrink-0 items-center justify-between border-t border-border px-3.5 py-2 text-[11px] text-muted-foreground">
+          <span>
+            {t(
+              "Changes save automatically to the global Agent Team configuration",
+            )}
+          </span>
+          <button
+            type="button"
+            onClick={() => {
+              closeModelPicker();
+              onOpenAgentTeamSettings?.();
+            }}
+            className="text-[11px] font-medium text-accent hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
+          >
+            {t("Collaboration policy")} ↗
+          </button>
+        </div>
       </div>
     );
   };
@@ -3680,23 +4164,6 @@ export function Composer({
                         )}
                       </fieldset>
                     ) : null}
-                    {visiblePlaybooks.length > 0 ? (
-                      <fieldset
-                        aria-label={t("Playbooks")}
-                        data-mention-group="playbooks"
-                        className="m-0 min-w-0 border-0 p-0"
-                      >
-                        <div className="px-2 py-1 text-[10px] font-semibold tracking-wide text-muted-foreground uppercase">
-                          {t("Playbooks")}
-                        </div>
-                        {visiblePlaybooks.map((pill, index) =>
-                          renderExtensionMenuOption(
-                            pill,
-                            playbooksOffset + index,
-                          ),
-                        )}
-                      </fieldset>
-                    ) : null}
                     {visibleWorkers.length > 0 ? (
                       <fieldset
                         aria-label={t("Agent Workers")}
@@ -4181,8 +4648,11 @@ export function Composer({
                 aria-expanded={modelOpen}
                 className={cn(
                   CONTEXT_BUTTON,
-                  "h-7 max-w-80 gap-1.5 px-1.5 font-medium text-foreground",
-                  modelOpen && "bg-surface-muted",
+                  "h-7 max-w-80 gap-1.5 px-1.5 font-medium",
+                  isOrchestrator
+                    ? "bg-accent/10 text-accent hover:bg-accent/15"
+                    : "text-foreground",
+                  modelOpen && !isOrchestrator && "bg-surface-muted",
                 )}
                 onClick={openModels}
                 onKeyDown={(event) => {
@@ -4192,21 +4662,43 @@ export function Composer({
                   }
                 }}
               >
-                <AgentLogo
-                  providerId={providerId}
-                  labeled
-                  className="size-4 shrink-0"
-                />
-                <span className="truncate">{selectedModelLabel}</span>
-                {showEffort ? (
-                  <span
-                    data-composer-effort
-                    className="shrink-0 text-muted-foreground"
-                  >
-                    · {formatReasoningEffortLabel(reasoning, t)}
-                  </span>
-                ) : null}
-                <ChevronDown aria-hidden="true" className="size-3" />
+                {isOrchestrator ? (
+                  <>
+                    <AgentLogo
+                      providerId={
+                        orchestratorRole?.profile.provider || providerId
+                      }
+                      labeled
+                      className="size-4 shrink-0"
+                    />
+                    <span className="truncate">Orchestrator</span>
+                    <span className="shrink-0 font-normal text-muted-foreground">
+                      ·{" "}
+                      {shortAgentTeamModel(
+                        orchestratorRole?.profile.model || modelId,
+                      ) || "—"}{" "}
+                      ▾
+                    </span>
+                  </>
+                ) : (
+                  <>
+                    <AgentLogo
+                      providerId={providerId}
+                      labeled
+                      className="size-4 shrink-0"
+                    />
+                    <span className="truncate">{selectedModelLabel}</span>
+                    {showEffort ? (
+                      <span
+                        data-composer-effort
+                        className="shrink-0 text-muted-foreground"
+                      >
+                        · {formatReasoningEffortLabel(reasoning, t)}
+                      </span>
+                    ) : null}
+                    <ChevronDown aria-hidden="true" className="size-3" />
+                  </>
+                )}
               </button>
               {modelOpen ? (
                 <div className={PICKER_PANEL}>
@@ -4217,6 +4709,15 @@ export function Composer({
                       aria-label={t("Agents")}
                       className={PICKER_RAIL}
                     >
+                      {renderAgentOption({
+                        id: "team",
+                        label: t("Agent Team (Orchestrator)"),
+                        team: true,
+                      })}
+                      <span
+                        aria-hidden="true"
+                        className="my-0.5 h-px w-6 shrink-0 bg-border"
+                      />
                       {renderAgentOption({
                         id: "favorites",
                         label: t("Favorites"),
@@ -4234,134 +4735,140 @@ export function Composer({
                         }),
                       )}
                     </div>
-                    <div className="flex min-w-0 flex-1 flex-col">
-                      <div className="flex shrink-0 items-center gap-1.5 px-2.5 pt-2.5 pb-1.5">
-                        <label className="flex h-[34px] min-w-0 flex-1 items-center gap-1.5 rounded-lg border border-border bg-surface-muted/40 px-2 text-muted-foreground focus-within:border-accent focus-within:ring-2 focus-within:ring-accent/20">
-                          <Search
-                            aria-hidden="true"
-                            className="size-3.5 shrink-0"
-                          />
-                          <input
-                            ref={modelSearchRef}
-                            type="search"
-                            value={modelQuery}
-                            aria-label={t("Search models…")}
-                            placeholder={t("Search models…")}
-                            autoComplete="off"
-                            spellCheck={false}
-                            onChange={(event) =>
-                              setModelQuery(event.target.value)
-                            }
-                            onKeyDown={(event) => {
-                              if (event.key === "Enter") {
-                                event.preventDefault();
-                                const first = visibleRows[0];
-                                if (first) {
-                                  pickModel(first.agent, first.model);
-                                }
+                    {modelGroup === "team" ? (
+                      renderTeamPane()
+                    ) : (
+                      <div className="flex min-w-0 flex-1 flex-col">
+                        <div className="flex shrink-0 items-center gap-1.5 px-2.5 pt-2.5 pb-1.5">
+                          <label className="flex h-[34px] min-w-0 flex-1 items-center gap-1.5 rounded-lg border border-border bg-surface-muted/40 px-2 text-muted-foreground focus-within:border-accent focus-within:ring-2 focus-within:ring-accent/20">
+                            <Search
+                              aria-hidden="true"
+                              className="size-3.5 shrink-0"
+                            />
+                            <input
+                              ref={modelSearchRef}
+                              type="search"
+                              value={modelQuery}
+                              aria-label={t("Search models…")}
+                              placeholder={t("Search models…")}
+                              autoComplete="off"
+                              spellCheck={false}
+                              onChange={(event) =>
+                                setModelQuery(event.target.value)
                               }
-                            }}
-                            className="min-w-0 flex-1 bg-transparent text-xs text-foreground outline-none placeholder:text-muted-foreground/70"
-                          />
-                        </label>
-                        <button
-                          type="button"
-                          aria-label={t("Close")}
-                          title={t("Close")}
-                          onClick={closeModelPicker}
-                          className="flex h-[34px] w-[30px] shrink-0 items-center justify-center rounded-lg text-muted-foreground hover:bg-surface-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
-                        >
-                          <kbd className="rounded border border-border px-1 py-0.5 font-mono text-[9px] leading-none">
-                            Esc
-                          </kbd>
-                        </button>
-                      </div>
-                      <div className={PICKER_HEADING}>
-                        {modelGroup === "favorites" ? (
-                          <Star
-                            aria-hidden="true"
-                            className="size-3.5 shrink-0 text-amber-400"
-                            fill="currentColor"
-                          />
-                        ) : (
-                          <AgentLogo
-                            providerId={modelGroup}
-                            className="size-4 shrink-0 text-foreground"
-                          />
-                        )}
-                        <span className="truncate text-[11.5px] font-semibold text-foreground">
-                          {groupLabel}
-                        </span>
-                        <span className="shrink-0 text-[10px] text-muted-foreground">
-                          {groupRows.length === 1
-                            ? t("{count} model", { count: groupRows.length })
-                            : t("{count} models", { count: groupRows.length })}
-                          {normalizedQuery
-                            ? ` · ${t("Matching {count}", { count: visibleRows.length })}`
-                            : ""}
-                        </span>
-                        <span className="ml-auto min-w-0 truncate text-[10px] text-muted-foreground">
-                          {t("Current: {model}", {
-                            model: selectedModelLabel,
-                          })}
-                        </span>
-                      </div>
-                      <div className={PICKER_COLUMNS}>
-                        <div
-                          ref={modelsRef}
-                          role="listbox"
-                          aria-label={t("Models")}
-                          className={PICKER_MODEL_LIST}
-                        >
-                          {visibleRows.length === 0 ? (
-                            <p className="px-3 py-4 text-center text-[11px] leading-relaxed text-muted-foreground">
-                              {normalizedQuery
-                                ? t("No models match “{query}”.", {
-                                    query: modelQuery.trim(),
-                                  })
-                                : modelGroup === "favorites"
-                                  ? t(
-                                      "No favorite models yet. Click the star next to any model to pin it here.",
-                                    )
-                                  : t("This agent has no models yet.")}
-                            </p>
-                          ) : (
-                            visibleRows.map((row) =>
-                              renderModelRow(
-                                row.agent,
-                                row.model,
-                                modelGroup === "favorites",
-                              ),
-                            )
-                          )}
+                              onKeyDown={(event) => {
+                                if (event.key === "Enter") {
+                                  event.preventDefault();
+                                  const first = visibleRows[0];
+                                  if (first) {
+                                    pickModel(first.agent, first.model);
+                                  }
+                                }
+                              }}
+                              className="min-w-0 flex-1 bg-transparent text-xs text-foreground outline-none placeholder:text-muted-foreground/70"
+                            />
+                          </label>
+                          <button
+                            type="button"
+                            aria-label={t("Close")}
+                            title={t("Close")}
+                            onClick={closeModelPicker}
+                            className="flex h-[34px] w-[30px] shrink-0 items-center justify-center rounded-lg text-muted-foreground hover:bg-surface-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
+                          >
+                            <kbd className="rounded border border-border px-1 py-0.5 font-mono text-[9px] leading-none">
+                              Esc
+                            </kbd>
+                          </button>
                         </div>
-                        {compact ? null : (
-                          <div className="flex min-h-0 w-[164px] shrink-0 flex-col border-l border-border bg-surface-muted/30">
-                            <div className="flex shrink-0 items-baseline justify-between gap-1.5 px-2.5 pt-2.5 pb-1.5 text-[10.5px] font-semibold text-muted-foreground">
-                              <span>{t("Thinking effort")}</span>
-                              {effortModelRow ? (
-                                <span className="max-w-[88px] truncate text-[9.5px] font-normal text-muted-foreground/70">
-                                  {effortModelRow.label}
-                                </span>
-                              ) : null}
-                            </div>
-                            {effortAgent &&
-                            effortModelRow &&
-                            effortValues.length > 0 ? (
-                              renderEffortList(effortAgent, effortModelRow)
-                            ) : (
-                              <p className="min-h-0 flex-1 overflow-y-auto px-2.5 py-3 text-center text-[10.5px] leading-relaxed text-muted-foreground">
-                                {t(
-                                  "Click a model to choose its thinking effort.",
-                                )}
+                        <div className={PICKER_HEADING}>
+                          {modelGroup === "favorites" ? (
+                            <Star
+                              aria-hidden="true"
+                              className="size-3.5 shrink-0 text-amber-400"
+                              fill="currentColor"
+                            />
+                          ) : (
+                            <AgentLogo
+                              providerId={modelGroup}
+                              className="size-4 shrink-0 text-foreground"
+                            />
+                          )}
+                          <span className="truncate text-[11.5px] font-semibold text-foreground">
+                            {groupLabel}
+                          </span>
+                          <span className="shrink-0 text-[10px] text-muted-foreground">
+                            {groupRows.length === 1
+                              ? t("{count} model", { count: groupRows.length })
+                              : t("{count} models", {
+                                  count: groupRows.length,
+                                })}
+                            {normalizedQuery
+                              ? ` · ${t("Matching {count}", { count: visibleRows.length })}`
+                              : ""}
+                          </span>
+                          <span className="ml-auto min-w-0 truncate text-[10px] text-muted-foreground">
+                            {t("Current: {model}", {
+                              model: selectedModelLabel,
+                            })}
+                          </span>
+                        </div>
+                        <div className={PICKER_COLUMNS}>
+                          <div
+                            ref={modelsRef}
+                            role="listbox"
+                            aria-label={t("Models")}
+                            className={PICKER_MODEL_LIST}
+                          >
+                            {visibleRows.length === 0 ? (
+                              <p className="px-3 py-4 text-center text-[11px] leading-relaxed text-muted-foreground">
+                                {normalizedQuery
+                                  ? t("No models match “{query}”.", {
+                                      query: modelQuery.trim(),
+                                    })
+                                  : modelGroup === "favorites"
+                                    ? t(
+                                        "No favorite models yet. Click the star next to any model to pin it here.",
+                                      )
+                                    : t("This agent has no models yet.")}
                               </p>
+                            ) : (
+                              visibleRows.map((row) =>
+                                renderModelRow(
+                                  row.agent,
+                                  row.model,
+                                  modelGroup === "favorites",
+                                ),
+                              )
                             )}
                           </div>
-                        )}
+                          {compact ? null : (
+                            <div className="flex min-h-0 w-[164px] shrink-0 flex-col border-l border-border bg-surface-muted/30">
+                              <div className="flex shrink-0 items-baseline justify-between gap-1.5 px-2.5 pt-2.5 pb-1.5 text-[10.5px] font-semibold text-muted-foreground">
+                                <span>{t("Thinking effort")}</span>
+                                {effortModelRow ? (
+                                  <span className="max-w-[88px] truncate text-[9.5px] font-normal text-muted-foreground/70">
+                                    {effortModelRow.label}
+                                  </span>
+                                ) : null}
+                              </div>
+                              {effortAgent &&
+                              effortModelRow &&
+                              effortValues.length > 0 ? (
+                                renderEffortList(effortAgent, effortModelRow)
+                              ) : (
+                                <p className="min-h-0 flex-1 overflow-y-auto px-2.5 py-3 text-center text-[10.5px] leading-relaxed text-muted-foreground">
+                                  {t(
+                                    "Click a model to choose its thinking effort.",
+                                  )}
+                                </p>
+                              )}
+                            </div>
+                          )}
+                        </div>
                       </div>
-                    </div>
+                    )}
                   </div>
-                  {quotaActive ? (
+                  {quotaActive && modelGroup !== "team" ? (
                     <PickerQuotaFooter
                       quota={quota}
                       agent={
