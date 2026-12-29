@@ -26,6 +26,7 @@ export type BrowserApprovalCardProps = {
   onDecide: (decision: BrowserApprovalDecision) => void | Promise<void>;
   busy?: boolean;
   error?: string | null;
+  onOpenBrowser?: () => void;
 };
 
 type SummaryRecord = Record<string, unknown>;
@@ -281,6 +282,7 @@ export function BrowserApprovalCard({
   onDecide,
   busy = false,
   error = null,
+  onOpenBrowser,
 }: BrowserApprovalCardProps) {
   const meta = ACTION_META[approval.action_kind] ?? ACTION_META.unknown;
   const summary = asSummaryRecord(approval.payload_summary) ?? {};
@@ -469,6 +471,17 @@ export function BrowserApprovalCard({
           >
             会话允许
           </Button>
+          {onOpenBrowser ? (
+            <Button
+              size="sm"
+              variant="secondary"
+              disabled={busy}
+              onClick={onOpenBrowser}
+            >
+              <Globe aria-hidden="true" className="size-3.5" />
+              打开浏览器
+            </Button>
+          ) : null}
         </div>
       </CardContent>
     </Card>

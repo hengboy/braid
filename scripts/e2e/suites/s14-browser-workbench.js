@@ -2504,7 +2504,7 @@ export default defineSuite({
 
           await ctx.step(
             "S14-C05-S05",
-            "MCP browser_navigate on an existing human session records attention without stealing the active tab, and opens it from the notice",
+            "MCP browser_navigate on an existing session does not steal the active tab or leak a browser notice",
             async ({ check }) => {
               if (!runtime.ready) return;
               const opened = await api(ctx, "POST", "/api/browser/sessions", {
@@ -2533,45 +2533,41 @@ export default defineSuite({
                 navigated.isError !== true,
                 `browser_navigate failed on the existing session: ${toolFailureText(navigated)}`,
               );
-              // Another Browser tab is active, so the agent navigation must not
-              // steal the current tab; it surfaces an attention notice instead.
-              await page
-                .getByText("Agent is working in the browser")
-                .waitFor({ state: "visible", timeout: LONG_TIMEOUT });
-              check(
-                (await browserTabs.count()) === 1,
-                "Agent navigation over an active Browser tab stole focus or opened a tab before the user chose it.",
+              await waitForSession(
+                ctx,
+                existingSessionId,
+                (session) => session.url.includes("/page2"),
+                "The existing session did not navigate to page2.",
               );
-              await page
-                .getByRole("button", { name: "Open browser", exact: true })
-                .click();
-              const navigatedPanel = page.locator(ACTIVE_BROWSER_PANEL);
-              await navigatedPanel.waitFor({
-                state: "visible",
-                timeout: LONG_TIMEOUT,
-              });
-              await waitForBrowserSession(page);
+              // Another Browser tab is active, so the agent navigation must not
+              // steal the current tab, open another tab, or surface an old-style
+              // attention notice in this unrelated conversation.
               await waitForCondition(
                 async () =>
-                  (await currentSessionId(page)) === existingSessionId,
-                "Opening the attention notice did not focus the navigated session.",
+                  (await page.locator(ACTIVE_BROWSER_PANEL).count()) === 1 &&
+                  (await browserTabs.count()) === 1,
+                "Agent navigation over an active Browser tab stole focus or added a tab.",
               );
-              await waitForAddress(page, `${local.origin}/page2`);
               check(
-                (await browserTabs.count()) === 2,
-                "Opening the attention notice did not add exactly one dynamic Browser tab.",
+                (await currentSessionId(page)) === sessionId,
+                "Agent navigation switched the active Browser tab.",
               );
-              await waitForCondition(async () => {
-                const selected = page.locator(
-                  '[data-workbench-tab-kind="browser"] [role="tab"][aria-selected="true"]',
-                );
-                return (
-                  (await selected.count()) === 1 &&
-                  ((await selected.first().textContent()) ?? "").includes(
-                    "Braid Browser Page Two",
+              check(
+                (await page
+                  .getByText(
+                    /Agent is working in the browser|Agent 正在浏览器中工作/,
                   )
-                );
-              }, "The opened Browser tab was not selected with the page title.");
+                  .count()) === 0,
+                "The removed browser attention notice reappeared.",
+              );
+              check(
+                (await page.getByTestId("browser-inline-notice").count()) === 0,
+                "Agent navigation leaked an inline browser notice into an unrelated conversation.",
+              );
+              check(
+                (await browserTabs.count()) === 1,
+                "Agent navigation over an active Browser tab opened an extra tab.",
+              );
             },
             { page },
           );

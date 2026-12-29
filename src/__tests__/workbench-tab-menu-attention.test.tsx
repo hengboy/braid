@@ -1,6 +1,7 @@
 import { BrowserClient } from "@braid/client-runtime";
 import type {
   BrowserApproval,
+  BrowserHandoff,
   BrowserSession,
   BrowserSpace,
   EventEnvelope,
@@ -23,8 +24,12 @@ import {
 vi.mock("../features/browser", async () => {
   const { createElement } = await import("react");
   const { SiteFavicon } = await import("../features/browser/SiteFavicon");
+  const { BrowserInlineNotice } = await import(
+    "../features/browser/BrowserInlineNotice"
+  );
   return {
     SiteFavicon,
+    BrowserInlineNotice,
     BrowserPanel: ({
       sessionId,
       openUrlRequest,
@@ -151,6 +156,39 @@ function browserApproval(
     decided_at: null,
     ...overrides,
   };
+}
+
+function browserHandoff(
+  overrides: Partial<BrowserHandoff> = {},
+): BrowserHandoff {
+  return {
+    handoff_id: "handoff-1",
+    session_id: "session-1",
+    thread_id: "thread-1",
+    turn_id: null,
+    reason: "请在页面完成登录",
+    next_step: "继续提交表单",
+    status: "waiting",
+    requested_by: "agent-1",
+    created_at: 1,
+    updated_at: 1,
+    expires_at: 10000,
+    completed_at: null,
+    completed_by: null,
+    ...overrides,
+  };
+}
+
+function expectNoLegacyAttentionText() {
+  for (const text of [
+    "Agent is working in the browser",
+    "Browser is working in the background.",
+    "Browser approval needed",
+    "Browser needs you",
+    "Browser is waiting for you to sign in or take over.",
+  ]) {
+    expect(screen.queryByText(text)).toBeNull();
+  }
 }
 
 function eventEmitter(client: ReturnType<typeof createFakeClient>) {
@@ -350,7 +388,7 @@ describe("pending browser link requests", () => {
   });
 });
 
-describe("thread-scoped browser attention", () => {
+describe("inline browser notices and non-stealing opens", () => {
   beforeEach(() => {
     localStorage.clear();
   });
@@ -380,7 +418,23 @@ describe("thread-scoped browser attention", () => {
     return { client, emit: eventEmitter(client) };
   }
 
-  it("scopes approvals to the matching thread after a late session thread_id arrives", async () => {
+  function enableBrowserClient(
+    client: ReturnType<typeof createFakeClient>,
+  ): ReturnType<typeof vi.spyOn> {
+    const browserClient = client as unknown as {
+      baseUrl?: string;
+      wsUrl?: string;
+      ptyToken?: string;
+    };
+    browserClient.baseUrl = "http://127.0.0.1:9000";
+    browserClient.wsUrl = "ws://127.0.0.1:9000/ws/rpc";
+    browserClient.ptyToken = "test-token";
+    return vi
+      .spyOn(BrowserClient.prototype, "closeSession")
+      .mockResolvedValue(undefined);
+  }
+
+  it("scopes inline approvals to the matching thread after a late session thread_id arrives", async () => {
     const user = userEvent.setup();
     const { client, emit } = setupTwoThreads();
     renderApp(client);
@@ -395,7 +449,10 @@ describe("thread-scoped browser attention", () => {
         target_origin: "https://files.example.org",
       }),
     });
-    expect(screen.queryByText("Browser approval needed")).toBeNull();
+    expect(
+      screen.queryByTestId("browser-inline-notice"),
+    ).not.toBeInTheDocument();
+    expectNoLegacyAttentionText();
 
     // The later session update attaches the pending approval to Beta only.
     emit({
@@ -406,17 +463,24 @@ describe("thread-scoped browser attention", () => {
         title: "Files tab",
       }),
     });
-    expect(screen.queryByText("Browser approval needed")).toBeNull();
+    expect(
+      screen.queryByTestId("browser-inline-notice"),
+    ).not.toBeInTheDocument();
+    expectNoLegacyAttentionText();
 
     await openThread("Beta");
-    expect(screen.getByText("Browser approval needed")).toBeInTheDocument();
+    const notice = screen.getByTestId("browser-inline-notice");
+    expect(notice).toHaveAttribute("data-browser-inline-notice", "approval");
+    expect(notice).toHaveAttribute("data-session-id", "session-browser-2");
     expect(
-      screen.getByText(
-        "Browser wants to run download_file on https://files.example.org.",
-      ),
-    ).toBeInTheDocument();
+      notice.querySelector("[data-browser-approval-id='browser-approval-1']"),
+    ).not.toBeNull();
+    expect(screen.getByText("浏览器操作审批")).toBeInTheDocument();
+    expect(screen.getByText("文件下载")).toBeInTheDocument();
+    expect(screen.getByText("https://files.example.org")).toBeInTheDocument();
+    expectNoLegacyAttentionText();
 
-    await user.click(screen.getByRole("button", { name: "Open browser" }));
+    await user.click(screen.getByRole("button", { name: "打开浏览器" }));
     const browserStub = await screen.findByTestId("browser-panel-stub");
     await waitFor(() =>
       expect(browserStub).toHaveAttribute(
@@ -424,6 +488,10 @@ describe("thread-scoped browser attention", () => {
         "session-browser-2",
       ),
     );
+    const panel = screen.getByRole("region", { name: "Workbench panel" });
+    expect(
+      within(panel).getByTestId("browser-tab-attention"),
+    ).toBeInTheDocument();
 
     emit({
       type: "browser_approval_resolved",
@@ -433,10 +501,17 @@ describe("thread-scoped browser attention", () => {
         status: "approved",
       }),
     });
-    expect(screen.queryByText("Browser approval needed")).toBeNull();
+    expect(
+      screen.queryByTestId("browser-inline-notice"),
+    ).not.toBeInTheDocument();
+    await waitFor(() =>
+      expect(
+        within(panel).queryByTestId("browser-tab-attention"),
+      ).not.toBeInTheDocument(),
+    );
   });
 
-  it("shows waiting notices with the session title, focuses the session, and clears on close", async () => {
+  it("renders a waiting handoff inline, focuses the exact session, and clears it on close", async () => {
     const user = userEvent.setup();
     const { client, emit } = setupTwoThreads();
     renderApp(client);
@@ -450,15 +525,42 @@ describe("thread-scoped browser attention", () => {
         title: "Checkout login",
         url: "https://shop.example.org/login",
         status: "waiting_human",
+        handoff: browserHandoff({
+          session_id: "session-wait",
+          thread_id: "thread-1",
+        }),
       }),
     });
-    expect(screen.getByText("Browser needs you")).toBeInTheDocument();
+    const notice = await screen.findByTestId("browser-inline-notice");
+    expect(notice).toHaveAttribute("data-browser-inline-notice", "handoff");
+    expect(notice).toHaveAttribute("data-session-id", "session-wait");
+    const card = within(notice).getByTestId("browser-handoff-card");
+    expect(card).toHaveAttribute("data-handoff-status", "waiting");
+    expect(within(card).getByText("等待你处理")).toBeInTheDocument();
+    expect(within(card).getByText("请在页面完成登录")).toBeInTheDocument();
     expect(
-      screen.getByText("Browser is waiting for you to sign in or take over."),
+      within(card).getByText("完成后 Agent 将继续：继续提交表单"),
     ).toBeInTheDocument();
-    expect(screen.getByText("Checkout login")).toBeInTheDocument();
+    expect(
+      within(card).getByRole("button", { name: "打开浏览器处理" }),
+    ).toBeInTheDocument();
+    expect(
+      within(card).getByRole("button", { name: "已完成，交还 Agent 继续" }),
+    ).toBeInTheDocument();
+    expect(
+      within(card).getByRole("button", { name: "延长等待" }),
+    ).toBeInTheDocument();
+    expect(
+      within(card).getByRole("button", { name: "取消交接" }),
+    ).toBeInTheDocument();
+    expect(
+      within(card).queryByRole("button", { name: "在原生窗口完成" }),
+    ).not.toBeInTheDocument();
+    expectNoLegacyAttentionText();
 
-    await user.click(screen.getByRole("button", { name: "Open browser" }));
+    await user.click(
+      within(card).getByRole("button", { name: "打开浏览器处理" }),
+    );
     const waitingPanel = await screen.findByRole("region", {
       name: "Workbench panel",
     });
@@ -480,13 +582,17 @@ describe("thread-scoped browser attention", () => {
         status: "closed",
       }),
     });
-    expect(screen.queryByText("Browser needs you")).toBeNull();
+    expect(
+      screen.queryByTestId("browser-inline-notice"),
+    ).not.toBeInTheDocument();
     await waitFor(() =>
-      expect(screen.queryByTestId("browser-tab-attention")).toBeNull(),
+      expect(
+        within(waitingPanel).queryByTestId("browser-tab-attention"),
+      ).not.toBeInTheDocument(),
     );
   });
 
-  it("clears a waiting notice when the session leaves waiting_human", async () => {
+  it("clears an inline waiting notice when the session leaves waiting_human", async () => {
     const { client, emit } = setupTwoThreads();
     renderApp(client);
     await openThread("Alpha");
@@ -500,7 +606,18 @@ describe("thread-scoped browser attention", () => {
         status: "waiting_human",
       }),
     });
-    expect(screen.getByText("Browser needs you")).toBeInTheDocument();
+    const notice = await screen.findByTestId("browser-inline-notice");
+    expect(within(notice).getByTestId("browser-handoff-card")).toHaveAttribute(
+      "data-handoff-status",
+      "",
+    );
+    expect(
+      within(notice).getByText("需要人工完成验证或登录"),
+    ).toBeInTheDocument();
+    expect(
+      within(notice).queryByRole("button", { name: "取消交接" }),
+    ).not.toBeInTheDocument();
+    expectNoLegacyAttentionText();
 
     emit({
       type: "browser_session_updated",
@@ -512,7 +629,9 @@ describe("thread-scoped browser attention", () => {
         status: "active",
       }),
     });
-    expect(screen.queryByText("Browser needs you")).toBeNull();
+    expect(
+      screen.queryByTestId("browser-inline-notice"),
+    ).not.toBeInTheDocument();
   });
 
   it("keeps per-thread dynamic browser tabs bound to their own resolved session", async () => {
@@ -565,7 +684,7 @@ describe("thread-scoped browser attention", () => {
     );
   });
 
-  it("prefers an approval card over a waiting notice on the same thread", async () => {
+  it("orders approval before handoff inline notices and clears each independently", async () => {
     const { client, emit } = setupTwoThreads();
     renderApp(client);
     await openThread("Alpha");
@@ -577,9 +696,10 @@ describe("thread-scoped browser attention", () => {
         thread_id: "thread-1",
         title: "Checkout login",
         status: "waiting_human",
+        handoff: browserHandoff({ session_id: "session-wait" }),
       }),
     });
-    expect(screen.getByText("Browser needs you")).toBeInTheDocument();
+    await screen.findByTestId("browser-inline-notice");
 
     emit({
       type: "browser_approval_requested",
@@ -588,8 +708,16 @@ describe("thread-scoped browser attention", () => {
         thread_id: "thread-1",
       }),
     });
-    expect(screen.getByText("Browser approval needed")).toBeInTheDocument();
-    expect(screen.queryByText("Browser needs you")).toBeNull();
+    const notices = await screen.findAllByTestId("browser-inline-notice");
+    expect(notices).toHaveLength(2);
+    expect(notices[0]).toHaveAttribute(
+      "data-browser-inline-notice",
+      "approval",
+    );
+    expect(notices[0]).toHaveAttribute("data-session-id", "session-approval");
+    expect(notices[1]).toHaveAttribute("data-browser-inline-notice", "handoff");
+    expect(notices[1]).toHaveAttribute("data-session-id", "session-wait");
+    expectNoLegacyAttentionText();
 
     emit({
       type: "browser_approval_resolved",
@@ -599,8 +727,134 @@ describe("thread-scoped browser attention", () => {
         status: "denied",
       }),
     });
-    expect(screen.queryByText("Browser approval needed")).toBeNull();
-    expect(screen.getByText("Browser needs you")).toBeInTheDocument();
+    await waitFor(() =>
+      expect(screen.getAllByTestId("browser-inline-notice")).toHaveLength(1),
+    );
+    expect(screen.getByTestId("browser-inline-notice")).toHaveAttribute(
+      "data-session-id",
+      "session-wait",
+    );
+
+    emit({
+      type: "browser_session_updated",
+      session: browserSession({
+        session_id: "session-wait",
+        thread_id: "thread-1",
+        status: "active",
+        handoff: browserHandoff({
+          session_id: "session-wait",
+          status: "completed",
+        }),
+      }),
+    });
+    await waitFor(() =>
+      expect(
+        screen.queryByTestId("browser-inline-notice"),
+      ).not.toBeInTheDocument(),
+    );
+  });
+
+  it("never leaks another thread's agent browser activity into the current thread or a new draft", async () => {
+    const user = userEvent.setup();
+    const { client, emit } = setupTwoThreads();
+    renderApp(client);
+    await openThread("Alpha");
+
+    emit({
+      type: "browser_session_opened_by_agent",
+      session: browserSession({
+        session_id: "session-beta-agent",
+        thread_id: "thread-2",
+        title: "Beta page",
+      }),
+      project_id: "proj-1",
+    });
+    // The open stays queued for Beta and never becomes a notice in Alpha.
+    await waitFor(() =>
+      expect(
+        client.store.getState().hosts[client.hostId]?.browser.pendingAgentOpens,
+      ).toEqual([{ sessionId: "session-beta-agent", projectId: "proj-1" }]),
+    );
+    expect(
+      await screen.findByRole("heading", { name: "Alpha" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole("region", { name: "Workbench panel" }),
+    ).toBeNull();
+    expect(screen.queryByTestId("browser-panel-stub")).toBeNull();
+    expect(
+      screen.queryByTestId("browser-inline-notice"),
+    ).not.toBeInTheDocument();
+    expectNoLegacyAttentionText();
+
+    // The owning thread picks up its queued open when the user enters it.
+    await openThread("Beta");
+    const panel = await screen.findByRole("region", {
+      name: "Workbench panel",
+    });
+    expect(
+      panel.querySelectorAll('[data-workbench-tab-kind="browser"]'),
+    ).toHaveLength(1);
+    expect(
+      within(panel).getByRole("tab", { name: /Beta page/ }),
+    ).toHaveAttribute("aria-selected", "true");
+    await waitFor(() =>
+      expect(screen.getByTestId("browser-panel-stub")).toHaveAttribute(
+        "data-session-id",
+        "session-beta-agent",
+      ),
+    );
+    await waitFor(() =>
+      expect(
+        client.store.getState().hosts[client.hostId]?.browser.pendingAgentOpens,
+      ).toEqual([]),
+    );
+    expect(
+      screen.queryByTestId("browser-inline-notice"),
+    ).not.toBeInTheDocument();
+    expectNoLegacyAttentionText();
+
+    await openThread("Alpha");
+    expect(
+      screen.queryByRole("region", { name: "Workbench panel" }),
+    ).toBeNull();
+    expect(screen.queryByTestId("browser-panel-stub")).toBeNull();
+    expectNoLegacyAttentionText();
+
+    // A session from another project is also ignored while queued for its draft.
+    emit({
+      type: "browser_session_opened_by_agent",
+      session: browserSession({
+        session_id: "session-project-agent",
+        thread_id: null,
+        space_id: "space-unregistered",
+        title: "Project page",
+      }),
+      project_id: "proj-other",
+    });
+    await waitFor(() =>
+      expect(
+        client.store.getState().hosts[client.hostId]?.browser.pendingAgentOpens,
+      ).toEqual([
+        { sessionId: "session-project-agent", projectId: "proj-other" },
+      ]),
+    );
+    expect(
+      screen.queryByRole("region", { name: "Workbench panel" }),
+    ).toBeNull();
+    expect(screen.queryByTestId("browser-panel-stub")).toBeNull();
+    expect(
+      screen.queryByTestId("browser-inline-notice"),
+    ).not.toBeInTheDocument();
+    expectNoLegacyAttentionText();
+
+    // Creating/opening a fresh new thread never carries these notices either.
+    await user.click(screen.getByRole("button", { name: "New Thread" }));
+    expect(
+      screen.queryByTestId("browser-inline-notice"),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByTestId("browser-panel-stub")).not.toBeInTheDocument();
+    expectNoLegacyAttentionText();
   });
 
   it("auto-opens and focuses the Browser tab for an agent-opened session in the current thread", async () => {
@@ -633,6 +887,10 @@ describe("thread-scoped browser attention", () => {
     expect(
       within(panel).getByRole("tab", { name: /Agent page/ }),
     ).toHaveAttribute("aria-selected", "true");
+    // Agent activity alone is not an approval/waiting attention state.
+    expect(
+      within(panel).queryByTestId("browser-tab-attention"),
+    ).not.toBeInTheDocument();
     const browserStub = await screen.findByTestId("browser-panel-stub");
     await waitFor(() =>
       expect(browserStub).toHaveAttribute("data-session-id", "session-agent"),
@@ -642,6 +900,7 @@ describe("thread-scoped browser attention", () => {
         client.store.getState().hosts[client.hostId]?.browser.pendingAgentOpens,
       ).toEqual([]),
     );
+    expectNoLegacyAttentionText();
   });
 
   it("keeps another project's thread selectable after an agent browser session names an unknown thread", async () => {
@@ -687,8 +946,12 @@ describe("thread-scoped browser attention", () => {
     await waitFor(() =>
       expect(
         client.store.getState().hosts[client.hostId]?.browser.pendingAgentOpens,
-      ).toEqual([]),
+      ).toHaveLength(1),
     );
+    expect(
+      screen.queryByTestId("browser-inline-notice"),
+    ).not.toBeInTheDocument();
+    expectNoLegacyAttentionText();
 
     await user.click(screen.getByRole("button", { name: "Beta" }));
     expect(
@@ -697,107 +960,6 @@ describe("thread-scoped browser attention", () => {
     expect(
       document.querySelector('[data-thread-card][data-thread-id="thread-2"]'),
     ).toHaveAttribute("aria-current", "true");
-  });
-
-  it("keeps the current thread for an agent session in another thread and opens it from attention", async () => {
-    const user = userEvent.setup();
-    const { client, emit } = setupTwoThreads();
-    renderApp(client);
-    await openThread("Alpha");
-
-    emit({
-      type: "browser_session_opened_by_agent",
-      session: browserSession({
-        session_id: "session-beta-agent",
-        thread_id: "thread-2",
-        title: "Beta page",
-      }),
-      project_id: "proj-1",
-    });
-    await waitFor(() =>
-      expect(
-        client.store.getState().hosts[client.hostId]?.browser.pendingAgentOpens,
-      ).toEqual([]),
-    );
-    // The user's conversation and workbench stay untouched; only a lightweight
-    // cross-conversation hint appears.
-    expect(
-      await screen.findByRole("heading", { name: "Alpha" }),
-    ).toBeInTheDocument();
-    expect(
-      screen.queryByRole("region", { name: "Workbench panel" }),
-    ).toBeNull();
-    expect(screen.queryByTestId("browser-panel-stub")).toBeNull();
-    expect(
-      screen.getByText("Agent is working in the browser"),
-    ).toBeInTheDocument();
-    expect(
-      screen.getByText("Browser is working in the background."),
-    ).toBeInTheDocument();
-    expect(screen.getByText("Beta page")).toBeInTheDocument();
-    expect(screen.getByRole("heading", { name: "Alpha" })).toBeInTheDocument();
-
-    // Clicking the hint navigates to the owning conversation and opens it.
-    await user.click(screen.getByRole("button", { name: "Open browser" }));
-    await waitFor(() =>
-      expect(screen.getByRole("heading", { name: "Beta" })).toBeInTheDocument(),
-    );
-    const panel = await screen.findByRole("region", {
-      name: "Workbench panel",
-    });
-    expect(
-      panel.querySelectorAll('[data-workbench-tab-kind="browser"]'),
-    ).toHaveLength(1);
-    expect(
-      within(panel).getByRole("tab", { name: /Beta page/ }),
-    ).toHaveAttribute("aria-selected", "true");
-    await waitFor(() =>
-      expect(screen.getByTestId("browser-panel-stub")).toHaveAttribute(
-        "data-session-id",
-        "session-beta-agent",
-      ),
-    );
-    expect(screen.queryByText("Agent is working in the browser")).toBeNull();
-
-    await openThread("Alpha");
-    expect(
-      screen.queryByRole("region", { name: "Workbench panel" }),
-    ).toBeNull();
-    await openThread("Beta");
-    const reopened = await screen.findByRole("region", {
-      name: "Workbench panel",
-    });
-    expect(
-      reopened.querySelectorAll('[data-workbench-tab-kind="browser"]'),
-    ).toHaveLength(1);
-    await waitFor(() =>
-      expect(screen.getByTestId("browser-panel-stub")).toHaveAttribute(
-        "data-session-id",
-        "session-beta-agent",
-      ),
-    );
-
-    // An unbound session in another project draft stays out of this thread too.
-    await openThread("Alpha");
-    emit({
-      type: "browser_session_opened_by_agent",
-      session: browserSession({
-        session_id: "session-project-agent",
-        thread_id: null,
-        space_id: "space-unregistered",
-        title: "Project page",
-      }),
-      project_id: "proj-1",
-    });
-    await waitFor(() =>
-      expect(
-        client.store.getState().hosts[client.hostId]?.browser.pendingAgentOpens,
-      ).toEqual([]),
-    );
-    expect(
-      screen.queryByRole("region", { name: "Workbench panel" }),
-    ).toBeNull();
-    expect(screen.queryByTestId("browser-panel-stub")).toBeNull();
   });
 
   it("does not steal focus again when the same agent session navigates repeatedly", async () => {
@@ -825,7 +987,6 @@ describe("thread-scoped browser attention", () => {
       ),
     );
 
-    // The user moves to another workbench tab.
     await user.click(
       within(panel).getByRole("button", { name: "New workbench tab" }),
     );
@@ -837,7 +998,6 @@ describe("thread-scoped browser attention", () => {
       ),
     );
 
-    // A repeated navigation updates attention instead of stealing focus.
     emit({
       type: "browser_session_opened_by_agent",
       session: browserSession({
@@ -861,22 +1021,21 @@ describe("thread-scoped browser attention", () => {
       panel.querySelectorAll('[data-workbench-tab-kind="browser"]'),
     ).toHaveLength(1);
     expect(
-      screen.getByText("Agent is working in the browser"),
-    ).toBeInTheDocument();
+      within(panel).queryByTestId("browser-tab-attention"),
+    ).not.toBeInTheDocument();
     expect(
-      within(panel).getByTestId("browser-tab-attention"),
-    ).toBeInTheDocument();
+      screen.queryByTestId("browser-inline-notice"),
+    ).not.toBeInTheDocument();
+    expectNoLegacyAttentionText();
 
-    // Releasing agent ownership clears the background agent attention.
     emit({
       type: "browser_lease_changed",
       session_id: "session-agent",
       lease: null,
     });
-    expect(screen.queryByText("Agent is working in the browser")).toBeNull();
   });
 
-  it("does not auto-focus over an editable field and opens the session from attention", async () => {
+  it("does not auto-focus over an editable field and adds no notice", async () => {
     const user = userEvent.setup();
     const { client, emit } = setupTwoThreads();
     renderApp(client);
@@ -906,25 +1065,12 @@ describe("thread-scoped browser attention", () => {
     ).toBeNull();
     expect(screen.queryByTestId("browser-panel-stub")).toBeNull();
     expect(
-      screen.getByText("Agent is working in the browser"),
-    ).toBeInTheDocument();
-
-    await user.click(screen.getByRole("button", { name: "Open browser" }));
-    const panel = await screen.findByRole("region", {
-      name: "Workbench panel",
-    });
-    expect(
-      panel.querySelectorAll('[data-workbench-tab-kind="browser"]'),
-    ).toHaveLength(1);
-    await waitFor(() =>
-      expect(screen.getByTestId("browser-panel-stub")).toHaveAttribute(
-        "data-session-id",
-        "session-agent",
-      ),
-    );
+      screen.queryByTestId("browser-inline-notice"),
+    ).not.toBeInTheDocument();
+    expectNoLegacyAttentionText();
   });
 
-  it("keeps a visible host tool page while background agent activity waits in attention", async () => {
+  it("keeps a visible host tool page and adds no browser notice after returning", async () => {
     const user = userEvent.setup();
     const { client, emit } = setupTwoThreads();
     renderApp(client);
@@ -964,27 +1110,19 @@ describe("thread-scoped browser attention", () => {
       screen.queryByRole("region", { name: "Workbench panel" }),
     ).toBeNull();
     expect(screen.queryByTestId("browser-panel-stub")).toBeNull();
+    expectNoLegacyAttentionText();
 
     await user.click(within(usage).getByRole("button", { name: "Back" }));
     await waitFor(() =>
       expect(screen.queryByRole("region", { name: "Usage" })).toBeNull(),
     );
     expect(
-      screen.getByText("Agent is working in the browser"),
-    ).toBeInTheDocument();
-    await user.click(screen.getByRole("button", { name: "Open browser" }));
-    const panel = await screen.findByRole("region", {
-      name: "Workbench panel",
-    });
+      screen.queryByRole("region", { name: "Workbench panel" }),
+    ).toBeNull();
     expect(
-      within(panel).getByRole("tab", { name: /Agent page/ }),
-    ).toHaveAttribute("aria-selected", "true");
-    await waitFor(() =>
-      expect(screen.getByTestId("browser-panel-stub")).toHaveAttribute(
-        "data-session-id",
-        "session-agent-tool",
-      ),
-    );
+      screen.queryByTestId("browser-inline-notice"),
+    ).not.toBeInTheDocument();
+    expectNoLegacyAttentionText();
   });
 
   it("binds project-scoped agent sessions to their matching project draft when not editing", async () => {
@@ -1011,11 +1149,14 @@ describe("thread-scoped browser attention", () => {
     await waitFor(() =>
       expect(
         client.store.getState().hosts[client.hostId]?.browser.pendingAgentOpens,
-      ).toEqual([]),
+      ).toEqual([
+        { sessionId: "session-other-project", projectId: "proj-other" },
+      ]),
     );
     expect(
       screen.queryByRole("region", { name: "Workbench panel" }),
     ).toBeNull();
+    expectNoLegacyAttentionText();
 
     // The draft composer is focused by default; leave it before the navigation.
     act(() => {
@@ -1059,7 +1200,9 @@ describe("thread-scoped browser attention", () => {
     await waitFor(() =>
       expect(
         client.store.getState().hosts[client.hostId]?.browser.pendingAgentOpens,
-      ).toEqual([]),
+      ).toEqual([
+        { sessionId: "session-other-project", projectId: "proj-other" },
+      ]),
     );
     // A new session arriving while another tab is active does not steal focus.
     expect(
@@ -1101,9 +1244,9 @@ describe("thread-scoped browser attention", () => {
       ).toBeNull();
       expect(screen.queryByTestId("browser-panel-stub")).toBeNull();
       expect(
-        screen.getByText("Agent is working in the browser"),
-      ).toBeInTheDocument();
-      expect(screen.getByText("Follow off page")).toBeInTheDocument();
+        screen.queryByTestId("browser-inline-notice"),
+      ).not.toBeInTheDocument();
+      expectNoLegacyAttentionText();
 
       // Turning follow back on through the shared window event restores the
       // current-thread auto-focus behavior for later agent opens.
@@ -1137,7 +1280,7 @@ describe("thread-scoped browser attention", () => {
     }
   });
 
-  it("records attention without switching conversations for a desktop remount request in another thread", async () => {
+  it("does not switch conversations or show a notice for a desktop remount request in another thread", async () => {
     const bridge = installDesktopBrowserBridge();
     try {
       const { client, emit } = setupTwoThreads();
@@ -1160,7 +1303,7 @@ describe("thread-scoped browser attention", () => {
             ),
         ).toBe(true),
       );
-      expect(screen.queryByText("Agent is working in the browser")).toBeNull();
+      expectNoLegacyAttentionText();
 
       act(() => {
         bridge.emit({
@@ -1176,9 +1319,9 @@ describe("thread-scoped browser attention", () => {
       ).toBeNull();
       expect(screen.queryByTestId("browser-panel-stub")).toBeNull();
       expect(
-        screen.getByText("Agent is working in the browser"),
-      ).toBeInTheDocument();
-      expect(screen.getByText("Beta remount page")).toBeInTheDocument();
+        screen.queryByTestId("browser-inline-notice"),
+      ).not.toBeInTheDocument();
+      expectNoLegacyAttentionText();
     } finally {
       bridge.restore();
     }
@@ -1189,6 +1332,7 @@ describe("thread-scoped browser attention", () => {
     const bridge = installDesktopBrowserBridge();
     try {
       const { client, emit } = setupTwoThreads();
+      enableBrowserClient(client);
       renderApp(client);
       await openThread("Alpha");
       emit({
@@ -1220,8 +1364,9 @@ describe("thread-scoped browser attention", () => {
         ).toBeNull(),
       );
       expect(
-        await screen.findByText("Agent is working in the browser"),
-      ).toBeInTheDocument();
+        screen.queryByTestId("browser-inline-notice"),
+      ).not.toBeInTheDocument();
+      expectNoLegacyAttentionText();
 
       act(() => {
         bridge.emit({
@@ -1236,9 +1381,7 @@ describe("thread-scoped browser attention", () => {
       expect(
         screen.getByRole("heading", { name: "Alpha" }),
       ).toBeInTheDocument();
-      expect(
-        screen.getByText("Agent is working in the browser"),
-      ).toBeInTheDocument();
+      expectNoLegacyAttentionText();
     } finally {
       bridge.restore();
     }
@@ -1319,20 +1462,10 @@ describe("thread-scoped browser attention", () => {
     expect(screen.queryByTestId("browser-panel-stub")).toBeNull();
   });
 
-  it("closing an active agent tab detaches the view and keeps the session behind attention", async () => {
+  it("closing an active agent tab detaches the view without creating an attention notice", async () => {
     const user = userEvent.setup();
     const { client, emit } = setupTwoThreads();
-    const browserClient = client as unknown as {
-      baseUrl?: string;
-      wsUrl?: string;
-      ptyToken?: string;
-    };
-    browserClient.baseUrl = "http://127.0.0.1:9000";
-    browserClient.wsUrl = "ws://127.0.0.1:9000/ws/rpc";
-    browserClient.ptyToken = "test-token";
-    const closeSpy = vi
-      .spyOn(BrowserClient.prototype, "closeSession")
-      .mockResolvedValue(undefined);
+    const closeSpy = enableBrowserClient(client);
     renderApp(client);
     await openThread("Alpha");
 
@@ -1372,11 +1505,11 @@ describe("thread-scoped browser attention", () => {
         ),
     ).toBe(true);
     expect(
-      screen.getByText("Agent is working in the browser"),
-    ).toBeInTheDocument();
-    expect(screen.getByText("Agent page")).toBeInTheDocument();
+      screen.queryByTestId("browser-inline-notice"),
+    ).not.toBeInTheDocument();
+    expectNoLegacyAttentionText();
 
-    // Later session updates refresh the attention title without reopening.
+    // Later session updates do not reopen the tab or add a notice.
     emit({
       type: "browser_session_updated",
       session: browserSession({
@@ -1399,7 +1532,10 @@ describe("thread-scoped browser attention", () => {
       screen.queryByRole("region", { name: "Workbench panel" }),
     ).toBeNull();
     expect(screen.queryByTestId("browser-panel-stub")).toBeNull();
-    expect(screen.getByText("Cart")).toBeInTheDocument();
+    expect(
+      screen.queryByTestId("browser-inline-notice"),
+    ).not.toBeInTheDocument();
+    expectNoLegacyAttentionText();
 
     // A later agent navigation does not reopen the user-closed tab either.
     emit({
@@ -1421,39 +1557,14 @@ describe("thread-scoped browser attention", () => {
       screen.queryByRole("region", { name: "Workbench panel" }),
     ).toBeNull();
     expect(screen.queryByTestId("browser-panel-stub")).toBeNull();
-    expect(screen.getByText("Cart")).toBeInTheDocument();
-
-    await user.click(screen.getByRole("button", { name: "Open browser" }));
-    const reopened = await screen.findByRole("region", {
-      name: "Workbench panel",
-    });
-    expect(within(reopened).getByRole("tab", { name: /Cart/ })).toHaveAttribute(
-      "aria-selected",
-      "true",
-    );
-    await waitFor(() =>
-      expect(screen.getByTestId("browser-panel-stub")).toHaveAttribute(
-        "data-session-id",
-        "session-agent",
-      ),
-    );
+    expectNoLegacyAttentionText();
     expect(closeSpy).not.toHaveBeenCalled();
   });
 
   it("still closes the host session when closing an ordinary human browser tab", async () => {
     const user = userEvent.setup();
     const { client } = setupTwoThreads();
-    const browserClient = client as unknown as {
-      baseUrl?: string;
-      wsUrl?: string;
-      ptyToken?: string;
-    };
-    browserClient.baseUrl = "http://127.0.0.1:9000";
-    browserClient.wsUrl = "ws://127.0.0.1:9000/ws/rpc";
-    browserClient.ptyToken = "test-token";
-    const closeSpy = vi
-      .spyOn(BrowserClient.prototype, "closeSession")
-      .mockResolvedValue(undefined);
+    const closeSpy = enableBrowserClient(client);
     renderApp(client);
     await openThread("Alpha");
 

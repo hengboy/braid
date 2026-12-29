@@ -20,8 +20,12 @@ import {
 vi.mock("../features/browser", async () => {
   const { createElement } = await import("react");
   const { SiteFavicon } = await import("../features/browser/SiteFavicon");
+  const { BrowserInlineNotice } = await import(
+    "../features/browser/BrowserInlineNotice"
+  );
   return {
     SiteFavicon,
+    BrowserInlineNotice,
     BrowserPanel: () =>
       createElement("div", { "data-testid": "browser-panel-stub" }),
   };

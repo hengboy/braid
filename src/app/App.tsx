@@ -11,7 +11,6 @@ import {
   type BraidState,
   type BraidStoreApi,
   BrowserClient,
-  type BrowserState,
   type ComposerDefaultPreferences,
   checkpointKeys,
   DEFAULT_COMPOSER_UNDO_SHORTCUT,
@@ -142,7 +141,10 @@ import {
   type AgentSetupSummary,
   providerDisplayName,
 } from "../features/agent-setup";
-import type { BrowserOpenUrlRequest } from "../features/browser";
+import type {
+  BrowserOpenUrlRequest,
+  BrowserTimelineNotice,
+} from "../features/browser";
 import { useBrowserFollowAgent } from "../features/browser/follow-agent";
 import { buildPaletteItems } from "../features/command-palette/paletteItems";
 import { BrandMark } from "../features/host-status/BrandMark";
@@ -198,7 +200,6 @@ import type { ThreadErrorHint } from "../features/thread/ThreadErrorPeek";
 import { ThreadErrorHintsProvider } from "../features/thread/ThreadListColumn";
 import { ThreadSearchDialog } from "../features/thread/ThreadSearchDialog";
 import {
-  type BrowserAttention,
   ThreadWorkspace,
   type ThreadWorkspaceProps,
 } from "../features/thread/ThreadWorkspace";
@@ -947,6 +948,11 @@ const EMPTY_ACTIVITIES_BY_THREAD: Record<string, Activity[]> = {};
 const EMPTY_SUBAGENTS_BY_THREAD: Record<string, SubagentSummary[]> = {};
 const EMPTY_BACKGROUND_BY_THREAD: Record<string, BackgroundTaskSummary[]> = {};
 const EMPTY_PENDING_BROWSER_AGENT_OPENS: PendingBrowserAgentOpen[] = [];
+const EMPTY_BROWSER_SESSIONS: BraidState["hosts"][string]["browser"]["sessions"] =
+  [];
+const EMPTY_BROWSER_APPROVALS: BraidState["hosts"][string]["browser"]["approvalsById"] =
+  {};
+const EMPTY_BROWSER_NOTICES: BrowserTimelineNotice[] = [];
 
 /** Stable key for one browser session within its host. */
 function browserSessionKey(hostId: string, sessionId: string): string {
@@ -1000,28 +1006,6 @@ function isEditableElementFocused(): boolean {
     return false;
   }
   return (editable.textContent ?? "").trim().length > 0;
-}
-
-/** Whether an agent lease or a non-terminal subagent run still owns a session. */
-function browserSessionHasActiveAgentOwner(
-  browser: BrowserState | undefined,
-  sessionId: string,
-): boolean {
-  if (!browser) {
-    return false;
-  }
-  const lease = browser.leasesBySessionId[sessionId] ?? null;
-  if (lease && lease.status === "active" && lease.owner_kind === "agent") {
-    return true;
-  }
-  return Object.values(browser.subagentsById).some(
-    (run) =>
-      run.session_id === sessionId &&
-      run.status !== "completed" &&
-      run.status !== "failed" &&
-      run.status !== "cancelled" &&
-      run.status !== "unknown",
-  );
 }
 
 /** Projects only the per-host thread status lists completion tracking reads. */
@@ -1436,6 +1420,15 @@ function AppContent({
     (state) =>
       state.hosts[hostId]?.browser.pendingAgentOpens ??
       EMPTY_PENDING_BROWSER_AGENT_OPENS,
+  );
+  const browserSessions = useBraidSlice(
+    store,
+    (state) => state.hosts[hostId]?.browser.sessions ?? EMPTY_BROWSER_SESSIONS,
+  );
+  const browserApprovalsById = useBraidSlice(
+    store,
+    (state) =>
+      state.hosts[hostId]?.browser.approvalsById ?? EMPTY_BROWSER_APPROVALS,
   );
   const hostThreads = useBraidSlice(
     store,
@@ -1965,9 +1958,6 @@ function AppContent({
   const [selectedThreadSync, setSelectedThreadSync] =
     useState<SelectedThreadSync | null>(null);
   const [threadSyncNonce, setThreadSyncNonce] = useState(0);
-  const [browserAttentionBySession, setBrowserAttentionBySession] = useState<
-    Record<string, BrowserAttention>
-  >({});
   const [browserOpenRequestsByTabId, setBrowserOpenRequestsByTabId] = useState<
     Record<string, BrowserOpenUrlRequest>
   >({});
@@ -1977,53 +1967,6 @@ function AppContent({
   /** Agent sessions whose Browser tab the user closed or detached. */
   const agentDetachedSessionsRef = useRef<Set<string>>(new Set());
   const { followAgent: followBrowserAgent } = useBrowserFollowAgent();
-
-  const recordAgentActivityAttention = useCallback(
-    (sessionId: string, threadId: string | null, title?: string) => {
-      setBrowserAttentionBySession((current) => {
-        const existing = current[sessionId];
-        // Approval and waiting-human notices keep their higher priority.
-        if (existing && existing.kind !== "agent_activity") {
-          return current;
-        }
-        const nextThreadId = threadId ?? existing?.threadId ?? null;
-        const nextTitle = title?.trim() || existing?.title;
-        if (
-          existing &&
-          existing.kind === "agent_activity" &&
-          (existing.threadId ?? null) === nextThreadId &&
-          existing.title === nextTitle
-        ) {
-          return current;
-        }
-        return {
-          ...current,
-          [sessionId]: {
-            kind: "agent_activity",
-            sessionId,
-            threadId: nextThreadId,
-            ...(nextTitle ? { title: nextTitle } : {}),
-          },
-        };
-      });
-    },
-    [],
-  );
-
-  const clearBrowserAttentionEntry = useCallback(
-    (sessionId: string, kind?: BrowserAttention["kind"]) => {
-      setBrowserAttentionBySession((current) => {
-        const existing = current[sessionId];
-        if (!existing || (kind && existing.kind !== kind)) {
-          return current;
-        }
-        const next = { ...current };
-        delete next[sessionId];
-        return next;
-      });
-    },
-    [],
-  );
 
   const sidebarWidth = preferences.layout?.sidebarWidth;
   const sidebarPercent = preferences.layout?.sidebarPercent;
@@ -3052,10 +2995,8 @@ function AppContent({
         title: session?.title.trim() || session?.url.trim() || "Browser",
         agent,
       });
-      clearBrowserAttentionEntry(sessionId, "agent_activity");
     },
     [
-      clearBrowserAttentionEntry,
       client.hostId,
       client.store,
       drawerProjectId,
@@ -3067,7 +3008,7 @@ function AppContent({
   // The Electron browser hub can only drive a session whose sandboxed <webview>
   // guest is mounted by the renderer. A remount request must never switch the
   // user's conversation or reopen a tab the user detached: it follows the same
-  // non-stealing policy as agent opens, and otherwise only records attention.
+  // non-stealing policy as agent opens.
   const handleSessionRemountRequested = useCallback(
     (sessionId: string) => {
       const browser = client.store.getState().hosts[client.hostId]?.browser;
@@ -3113,28 +3054,24 @@ function AppContent({
         !isEditableElementFocused() &&
         toolPage === null &&
         !anotherTabActive;
-      if (canFocus) {
-        agentAutoOpenHandledRef.current.add(sessionKey);
-        openBrowserTab({
-          sessionId,
-          projectId,
-          threadId,
-          title,
-          agent: true,
-        });
-        clearBrowserAttentionEntry(sessionId, "agent_activity");
+      if (!canFocus) {
         return;
       }
-      recordAgentActivityAttention(sessionId, threadId, title);
+      agentAutoOpenHandledRef.current.add(sessionKey);
+      openBrowserTab({
+        sessionId,
+        projectId,
+        threadId,
+        title,
+        agent: true,
+      });
     },
     [
       activeWorkbenchTab,
-      clearBrowserAttentionEntry,
       client,
       drawerProjectId,
       followBrowserAgent,
       openBrowserTab,
-      recordAgentActivityAttention,
       selectedThreadId,
       toolPage,
     ],
@@ -3161,10 +3098,10 @@ function AppContent({
   }, [handleSessionRemountRequested]);
 
   // An agent-opened or agent-navigated session never steals the user's
-  // conversation. In the session's own visible scope it opens/focuses its
-  // Browser tab at most once while the user is not typing and no other tab or
-  // tool page is blocking; every other case only records lightweight
-  // agent_activity attention so the user can jump when ready.
+  // conversation. Its pending open stays queued until the user is in the
+  // session's own visible scope, where it opens/focuses the Browser tab at
+  // most once while the user is not typing and no other tab or tool page is
+  // blocking.
   useEffect(() => {
     if (pendingBrowserAgentOpens.length === 0) {
       return;
@@ -3172,6 +3109,7 @@ function AppContent({
     const browser = client.store.getState().hosts[client.hostId]?.browser;
     const sessions = browser?.sessions ?? [];
     const spaces = browser?.spaces ?? [];
+    const consumedIds: string[] = [];
     const targets: Array<{
       sessionId: string;
       threadId: string | null;
@@ -3187,6 +3125,7 @@ function AppContent({
         session.status === "closed" ||
         session.status === "crashed"
       ) {
+        consumedIds.push(entry.sessionId);
         continue;
       }
       const projectId =
@@ -3199,8 +3138,20 @@ function AppContent({
         threadId === null &&
         (projectId === null || projectId === NO_PROJECT_ID)
       ) {
+        consumedIds.push(entry.sessionId);
         continue;
       }
+      const sameScope =
+        threadId !== null
+          ? threadId === selectedThreadId
+          : selectedThreadId === null &&
+            projectId !== null &&
+            projectId !== NO_PROJECT_ID &&
+            projectId === drawerProjectId;
+      if (!sameScope) {
+        continue;
+      }
+      consumedIds.push(entry.sessionId);
       targets.push({
         sessionId: entry.sessionId,
         threadId,
@@ -3208,22 +3159,14 @@ function AppContent({
         title: session.title.trim() || session.url.trim() || "Browser",
       });
     }
-    client.store.consumeBrowserAgentOpens(
-      client.hostId,
-      pendingBrowserAgentOpens.map((entry) => entry.sessionId),
-    );
+    if (consumedIds.length > 0) {
+      client.store.consumeBrowserAgentOpens(client.hostId, consumedIds);
+    }
     for (const target of targets) {
       const sessionKey = browserSessionKey(client.hostId, target.sessionId);
       const alreadyHandled = agentAutoOpenHandledRef.current.has(sessionKey);
       const detached = agentDetachedSessionsRef.current.has(sessionKey);
       agentAutoOpenHandledRef.current.add(sessionKey);
-      const sameScope =
-        target.threadId !== null
-          ? target.threadId === selectedThreadId
-          : selectedThreadId === null &&
-            target.projectId !== null &&
-            target.projectId !== NO_PROJECT_ID &&
-            target.projectId === drawerProjectId;
       const activeTab = activeWorkbenchTab;
       const activeTabIsSession =
         activeTab?.kind === "browser" &&
@@ -3231,7 +3174,6 @@ function AppContent({
       const anotherTabActive = activeTab !== null && !activeTabIsSession;
       const canFocus =
         followBrowserAgent &&
-        sameScope &&
         !alreadyHandled &&
         !detached &&
         !isEditableElementFocused() &&
@@ -3245,82 +3187,76 @@ function AppContent({
           title: target.title,
           agent: true,
         });
-        clearBrowserAttentionEntry(target.sessionId, "agent_activity");
-        continue;
-      }
-      const sessionVisible =
-        sameScope && activeTabIsSession && toolPage === null;
-      if (!sessionVisible) {
-        recordAgentActivityAttention(
-          target.sessionId,
-          target.threadId,
-          target.title,
-        );
       }
     }
   }, [
     activeWorkbenchTab,
-    clearBrowserAttentionEntry,
     client,
     drawerProjectId,
     followBrowserAgent,
     openBrowserTab,
     pendingBrowserAgentOpens,
-    recordAgentActivityAttention,
     selectedThreadId,
     toolPage,
   ]);
 
-  const selectedThreadBrowserAttention =
-    useMemo<BrowserAttention | null>(() => {
-      let entries: BrowserAttention[] = [];
-      if (selectedThread) {
-        entries = Object.values(browserAttentionBySession).filter(
-          (entry) => entry.threadId === selectedThread.thread_id,
-        );
-      } else if (drawerProjectId !== null) {
-        const browser = client.store.getState().hosts[client.hostId]?.browser;
-        const projectBySpace = new Map(
-          (browser?.spaces ?? []).map((space) => [
-            space.space_id,
-            space.project_id ?? null,
-          ]),
-        );
-        entries = Object.values(browserAttentionBySession).filter((entry) => {
-          if (entry.threadId !== null) {
-            return false;
-          }
-          const session = (browser?.sessions ?? []).find(
-            (candidate) => candidate.session_id === entry.sessionId,
-          );
-          if (!session) {
-            return false;
-          }
-          return projectBySpace.get(session.space_id) === drawerProjectId;
-        });
-      }
-      const sameScope =
-        entries.find((entry) => entry.kind === "approval") ??
-        entries.find((entry) => entry.kind === "waiting_human") ??
-        entries.find((entry) => entry.kind === "agent_activity") ??
-        null;
-      if (sameScope) {
-        return sameScope;
-      }
-      // A background agent in another conversation or project still surfaces
-      // a lightweight hint in the current view; clicking it navigates there.
-      return (
-        Object.values(browserAttentionBySession).find(
-          (entry) => entry.kind === "agent_activity",
-        ) ?? null
+  const selectedThreadBrowserNotices = useMemo<BrowserTimelineNotice[]>(() => {
+    if (!selectedThread) {
+      return EMPTY_BROWSER_NOTICES;
+    }
+    const threadId = selectedThread.thread_id;
+    const notices: BrowserTimelineNotice[] = [];
+    const pendingApprovals = Object.values(browserApprovalsById)
+      .filter((approval) => approval.status === "pending")
+      .sort(
+        (left, right) =>
+          left.created_at - right.created_at ||
+          left.approval_id.localeCompare(right.approval_id),
       );
-    }, [
-      browserAttentionBySession,
-      client.hostId,
-      client.store,
-      drawerProjectId,
-      selectedThread,
-    ]);
+    for (const approval of pendingApprovals) {
+      const session = browserSessions.find(
+        (candidate) => candidate.session_id === approval.session_id,
+      );
+      if (
+        session &&
+        (session.status === "closed" || session.status === "crashed")
+      ) {
+        continue;
+      }
+      const approvalThreadId = approval.thread_id ?? session?.thread_id ?? null;
+      if (approvalThreadId !== threadId) {
+        continue;
+      }
+      notices.push({
+        kind: "approval",
+        sessionId: approval.session_id,
+        approval,
+      });
+    }
+    for (const session of browserSessions) {
+      if (session.status === "closed" || session.status === "crashed") {
+        continue;
+      }
+      const handoff = session.handoff ?? null;
+      if ((session.thread_id ?? handoff?.thread_id ?? null) !== threadId) {
+        continue;
+      }
+      const activeHandoff =
+        handoff?.status === "waiting" || handoff?.status === "human_processing";
+      const legacyWaiting = !handoff && session.status === "waiting_human";
+      if (!activeHandoff && !legacyWaiting) {
+        continue;
+      }
+      notices.push({
+        kind: "handoff",
+        sessionId: session.session_id,
+        handoff,
+        legacyWaiting,
+        session,
+      });
+    }
+    return notices;
+  }, [browserApprovalsById, browserSessions, selectedThread]);
 
   const handleBrowserOpenUrlHandled = useCallback(
     (id: number, tabId?: string) => {
@@ -3348,10 +3284,36 @@ function AppContent({
     [],
   );
 
-  const browserAttentionSessionIds = useMemo(
-    () => new Set(Object.keys(browserAttentionBySession)),
-    [browserAttentionBySession],
-  );
+  const browserAttentionSessionIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const session of browserSessions) {
+      if (session.status === "closed" || session.status === "crashed") {
+        continue;
+      }
+      const handoff = session.handoff ?? null;
+      const activeHandoff =
+        handoff?.status === "waiting" || handoff?.status === "human_processing";
+      if (activeHandoff || session.status === "waiting_human") {
+        ids.add(session.session_id);
+      }
+    }
+    for (const approval of Object.values(browserApprovalsById)) {
+      if (approval.status !== "pending") {
+        continue;
+      }
+      const session = browserSessions.find(
+        (candidate) => candidate.session_id === approval.session_id,
+      );
+      if (
+        session &&
+        (session.status === "closed" || session.status === "crashed")
+      ) {
+        continue;
+      }
+      ids.add(approval.session_id);
+    }
+    return ids;
+  }, [browserApprovalsById, browserSessions]);
 
   const closeBrowserSessionsForTabs = useCallback(
     (tabsToClose: WorkbenchTab[]) => {
@@ -3374,7 +3336,7 @@ function AppContent({
         const sessionClosed =
           session?.status === "closed" || session?.status === "crashed";
         // Closing a tab only detaches the view while an agent still owns the
-        // session; the host session and its work stay alive behind attention.
+        // session; the host session and its work stay alive.
         const agentOwned =
           !sessionClosed &&
           ((lease?.status === "active" && lease.owner_kind === "agent") ||
@@ -3384,17 +3346,11 @@ function AppContent({
           const sessionKey = browserSessionKey(client.hostId, sessionId);
           agentAutoOpenHandledRef.current.add(sessionKey);
           agentDetachedSessionsRef.current.add(sessionKey);
-          recordAgentActivityAttention(
-            sessionId,
-            session?.thread_id ?? tab.threadId ?? null,
-            session?.title.trim() || session?.url.trim() || tab.title,
-          );
           continue;
         }
         if (browserClient) {
           void browserClient.closeSession(sessionId).catch(() => {});
         }
-        clearBrowserAttentionEntry(sessionId);
         if (typeof client.store.removeBrowserSession === "function") {
           try {
             client.store.removeBrowserSession(client.hostId, sessionId);
@@ -3404,13 +3360,7 @@ function AppContent({
         }
       }
     },
-    [
-      browserClient,
-      clearBrowserAttentionEntry,
-      client.hostId,
-      client.store,
-      recordAgentActivityAttention,
-    ],
+    [browserClient, client.hostId, client.store],
   );
 
   const clearBrowserOpenRequestsForClosedTabs = useCallback(
@@ -3706,135 +3656,8 @@ function AppContent({
     }
     return client.onEvent((envelope) => {
       client.store.applyEvent(client.hostId, envelope);
-      const event = envelope.event;
-      if (
-        event.type === "browser_approval_requested" &&
-        event.approval.status === "pending"
-      ) {
-        const sessionId = event.approval.session_id;
-        const session = client.store
-          .getState()
-          .hosts[client.hostId]?.browser.sessions.find(
-            (candidate) => candidate.session_id === sessionId,
-          );
-        setBrowserAttentionBySession((current) => {
-          const existing = current[sessionId];
-          return {
-            ...current,
-            [sessionId]: {
-              kind: "approval",
-              sessionId,
-              threadId:
-                event.approval.thread_id ??
-                session?.thread_id ??
-                existing?.threadId ??
-                null,
-              action: event.approval.action_kind,
-              origin: event.approval.target_origin,
-              title: session?.title ?? existing?.title,
-            },
-          };
-        });
-      } else if (event.type === "browser_approval_resolved") {
-        const sessionId = event.approval.session_id;
-        setBrowserAttentionBySession((current) => {
-          if (current[sessionId]?.kind !== "approval") {
-            return current;
-          }
-          const next = { ...current };
-          delete next[sessionId];
-          return next;
-        });
-      } else if (event.type === "browser_session_updated") {
-        const session = event.session;
-        const sessionId = session.session_id;
-        setBrowserAttentionBySession((current) => {
-          const existing = current[sessionId];
-          if (!existing) {
-            if (session.status !== "waiting_human") {
-              return current;
-            }
-            return {
-              ...current,
-              [sessionId]: {
-                kind: "waiting_human",
-                sessionId,
-                threadId: session.thread_id ?? null,
-                title: session.title.trim() || session.url.trim() || sessionId,
-              },
-            };
-          }
-          if (session.status === "closed" || session.status === "crashed") {
-            const next = { ...current };
-            delete next[sessionId];
-            return next;
-          }
-          if (
-            existing.kind === "waiting_human" &&
-            session.status !== "waiting_human"
-          ) {
-            // The handoff resolved (takeover, release, or sensitive-page
-            // clearance); the waiting card must not outlive the wait state.
-            const next = { ...current };
-            delete next[sessionId];
-            return next;
-          }
-          const threadId = existing.threadId ?? session.thread_id ?? null;
-          const sessionTitle = session.title.trim() || session.url.trim();
-          const title =
-            existing.kind === "waiting_human" ||
-            existing.kind === "agent_activity"
-              ? sessionTitle || existing.title
-              : (existing.title ?? (sessionTitle || undefined));
-          if (
-            session.status === "waiting_human" &&
-            existing.kind !== "approval"
-          ) {
-            if (
-              existing.kind === "waiting_human" &&
-              threadId === existing.threadId &&
-              title === existing.title
-            ) {
-              return current;
-            }
-            return {
-              ...current,
-              [sessionId]: {
-                ...existing,
-                kind: "waiting_human",
-                threadId,
-                title,
-              },
-            };
-          }
-          if (threadId === existing.threadId && title === existing.title) {
-            return current;
-          }
-          return {
-            ...current,
-            [sessionId]: { ...existing, threadId, title },
-          };
-        });
-      } else if (event.type === "browser_lease_changed") {
-        const browser = client.store.getState().hosts[client.hostId]?.browser;
-        if (!browserSessionHasActiveAgentOwner(browser, event.session_id)) {
-          clearBrowserAttentionEntry(event.session_id, "agent_activity");
-        }
-      } else if (event.type === "browser_subagent_updated") {
-        const run = event.run;
-        if (
-          run.status === "completed" ||
-          run.status === "failed" ||
-          run.status === "cancelled"
-        ) {
-          const browser = client.store.getState().hosts[client.hostId]?.browser;
-          if (!browserSessionHasActiveAgentOwner(browser, run.session_id)) {
-            clearBrowserAttentionEntry(run.session_id, "agent_activity");
-          }
-        }
-      }
     });
-  }, [clearBrowserAttentionEntry, client]);
+  }, [client]);
 
   const measureGroup = (element: HTMLDivElement | null) => {
     groupElementRef.current = element;
@@ -5759,7 +5582,8 @@ function AppContent({
         canOpenBrowser={canOpenBrowser}
         onEditAnnotation={canOpenBrowser ? openAnnotationEditor : undefined}
         canOpenFiles={canOpenFiles}
-        browserAttention={selectedThreadBrowserAttention}
+        browserNotices={selectedThreadBrowserNotices}
+        browserClient={browserClient}
         onOpenBrowserSession={openBrowserSession}
         onOpenFile={openFile}
         onOpenSubagent={openSubagent}

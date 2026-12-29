@@ -2365,8 +2365,7 @@ describe("BrowserPanel", () => {
     await waitFor(() => expect(waitingPill).not.toBeDisabled());
   });
 
-  it("hydrates pending browser approvals and responds through the approval API", async () => {
-    const user = userEvent.setup();
+  it("hydrates pending browser approvals without rendering a page overlay", async () => {
     const approval: BrowserApproval = {
       approval_id: "approval-1",
       session_id: "session-1",
@@ -2390,40 +2389,23 @@ describe("BrowserPanel", () => {
     };
     const host = createHostFixture({ approvals: [approval] });
     const view = renderPanel(host);
-
-    await screen.findByText("浏览器操作审批");
-    expect(screen.getByText("文件上传")).toBeInTheDocument();
-    expect(
-      screen.getAllByText("https://files.example.com").length,
-    ).toBeGreaterThan(0);
-    expect(screen.getByText("secret.pdf")).toBeInTheDocument();
-    expect(screen.getByText("数据外发")).toBeInTheDocument();
-    expect(screen.getByText("https://app.example.com")).toBeInTheDocument();
-
-    await user.click(screen.getByRole("button", { name: "仅本次允许" }));
-    await waitFor(() => {
-      expect(
-        view.calls.some(
-          (call) =>
-            call.method === "POST" &&
-            call.path === "/api/browser/approvals/approval-1/respond",
-        ),
-      ).toBe(true);
-    });
-    const respondCall = view.calls.find(
-      (call) => call.path === "/api/browser/approvals/approval-1/respond",
+    await waitFor(() =>
+      expect(screen.getByRole("textbox", { name: "Address bar" })).toHaveValue(
+        "https://example.com",
+      ),
     );
-    expect(respondCall?.body).toEqual({
-      approved: true,
-      decided_by: "human",
-    });
     await waitFor(() =>
       expect(
         view.store.getState().hosts[HOST_ID]?.browser.approvalsById[
           "approval-1"
         ]?.status,
-      ).toBe("approved"),
+      ).toBe("pending"),
     );
+    expect(document.querySelector("[data-browser-approval-id]")).toBeNull();
+    expect(screen.queryByText("浏览器操作审批")).toBeNull();
+    expect(
+      screen.queryByRole("button", { name: "仅本次允许" }),
+    ).not.toBeInTheDocument();
   });
 
   it("renders risk details and exposes all three decisions on BrowserApprovalCard", async () => {
@@ -2587,7 +2569,7 @@ describe("BrowserPanel", () => {
     });
   });
 
-  it("shows the waiting-human agent-team card and returns control when done", async () => {
+  it("returns control from the waiting toolbar without a page overlay", async () => {
     const user = userEvent.setup();
     const host = createHostFixture({
       sessions: [sessionFixture({ status: "waiting_human" })],
@@ -2600,15 +2582,17 @@ describe("BrowserPanel", () => {
       ),
     );
     expect(
-      screen.getByRole("region", { name: "等待人工协作" }),
-    ).toBeInTheDocument();
+      screen.queryByRole("region", { name: "等待人工协作" }),
+    ).not.toBeInTheDocument();
     expect(
-      screen.getByRole("button", { name: "在原生窗口完成" }),
-    ).toBeInTheDocument();
-
-    await user.click(
-      screen.getByRole("button", { name: "已完成，交还 Agent 继续" }),
-    );
+      screen.queryByTestId("browser-handoff-card"),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "在原生窗口完成" }),
+    ).not.toBeInTheDocument();
+    const pill = screen.getByRole("button", { name: "Done, resume Agent" });
+    expect(pill).toHaveAttribute("data-control-mode", "waiting_human");
+    await user.click(pill);
     await waitFor(() => {
       expect(
         view.calls.some(
@@ -2620,7 +2604,7 @@ describe("BrowserPanel", () => {
     });
   });
 
-  it("completes an active browser handoff in one click and updates session control", async () => {
+  it("completes an active browser handoff from the toolbar without a page overlay", async () => {
     const user = userEvent.setup();
     const host = createHostFixture({
       sessions: [
@@ -2637,19 +2621,15 @@ describe("BrowserPanel", () => {
         "https://example.com",
       ),
     );
-    const card = await screen.findByTestId("browser-handoff-card");
-    expect(card).toHaveAttribute("data-handoff-status", "waiting");
-    expect(within(card).getByText("等待你处理")).toBeInTheDocument();
-    expect(within(card).getByText("请在页面完成登录")).toBeInTheDocument();
     expect(
-      within(card).getByText("完成后 Agent 将继续：继续提交表单"),
-    ).toBeInTheDocument();
+      screen.queryByTestId("browser-handoff-card"),
+    ).not.toBeInTheDocument();
     const panel = document.querySelector("[data-browser-panel]");
     expect(panel).toHaveAttribute("data-browser-control-mode", "waiting_human");
+    const pill = screen.getByRole("button", { name: "Done, resume Agent" });
+    expect(pill).toHaveAttribute("data-control-mode", "waiting_human");
 
-    await user.click(
-      within(card).getByRole("button", { name: "已完成，交还 Agent 继续" }),
-    );
+    await user.click(pill);
     await waitFor(() => {
       expect(
         view.calls.some(
@@ -2671,11 +2651,6 @@ describe("BrowserPanel", () => {
       ),
     ).toBe(false);
     await waitFor(() =>
-      expect(
-        screen.queryByTestId("browser-handoff-card"),
-      ).not.toBeInTheDocument(),
-    );
-    await waitFor(() =>
       expect(panel).toHaveAttribute("data-browser-control-mode", "agent"),
     );
     expect(
@@ -2687,7 +2662,7 @@ describe("BrowserPanel", () => {
     ).toBe("active");
   });
 
-  it("shows the human processing handoff state and completes it in one click", async () => {
+  it("completes a human-processing handoff from the toolbar without a page overlay", async () => {
     const user = userEvent.setup();
     const host = createHostFixture({
       sessions: [
@@ -2707,15 +2682,15 @@ describe("BrowserPanel", () => {
         "https://example.com",
       ),
     );
-    const card = await screen.findByTestId("browser-handoff-card");
-    expect(card).toHaveAttribute("data-handoff-status", "human_processing");
     expect(
-      within(card).getByText("你正在处理，完成后交还 Agent"),
-    ).toBeInTheDocument();
-    expect(within(card).getByText("请输入验证码")).toBeInTheDocument();
+      screen.queryByTestId("browser-handoff-card"),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByText("你正在处理，完成后交还 Agent")).toBeNull();
+    const panel = document.querySelector("[data-browser-panel]");
+    expect(panel).toHaveAttribute("data-browser-control-mode", "waiting_human");
 
     await user.click(
-      within(card).getByRole("button", { name: "已完成，交还 Agent 继续" }),
+      screen.getByRole("button", { name: "Done, resume Agent" }),
     );
     await waitFor(() => {
       expect(
@@ -2727,14 +2702,14 @@ describe("BrowserPanel", () => {
       ).toBe(true);
     });
     await waitFor(() =>
-      expect(
-        screen.queryByTestId("browser-handoff-card"),
-      ).not.toBeInTheDocument(),
+      expect(panel).toHaveAttribute("data-browser-control-mode", "agent"),
     );
+    expect(
+      screen.queryByTestId("browser-handoff-card"),
+    ).not.toBeInTheDocument();
   });
 
-  it("cancels an active browser handoff without claiming the agent resumed", async () => {
-    const user = userEvent.setup();
+  it("keeps handoff cancel and extend actions out of the browser page", async () => {
     const host = createHostFixture({
       sessions: [
         sessionFixture({
@@ -2750,75 +2725,57 @@ describe("BrowserPanel", () => {
         "https://example.com",
       ),
     );
-    const card = await screen.findByTestId("browser-handoff-card");
-    await user.click(within(card).getByRole("button", { name: "取消交接" }));
-    await waitFor(() => {
-      expect(
-        view.calls.some(
-          (call) =>
-            call.method === "POST" &&
-            call.path === "/api/browser/sessions/session-1/handoff/cancel",
-        ),
-      ).toBe(true);
-    });
-    const cancelCall = view.calls.find(
-      (call) => call.path === "/api/browser/sessions/session-1/handoff/cancel",
-    );
-    expect(cancelCall?.body).toEqual({ by: "human" });
     expect(
-      view.calls.some(
-        (call) =>
-          call.path === "/api/browser/sessions/session-1/release-control",
+      screen.queryByTestId("browser-handoff-card"),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "取消交接" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "延长等待" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "已完成，交还 Agent 继续" }),
+    ).not.toBeInTheDocument();
+    expect(document.querySelector("[data-browser-panel]")).toHaveAttribute(
+      "data-browser-control-mode",
+      "waiting_human",
+    );
+    expect(
+      view.calls.some((call) =>
+        [
+          "/api/browser/sessions/session-1/handoff/cancel",
+          "/api/browser/sessions/session-1/handoff/extend",
+          "/api/browser/sessions/session-1/release-control",
+        ].includes(call.path),
       ),
     ).toBe(false);
-    await waitFor(() =>
-      expect(
-        screen.queryByTestId("browser-handoff-card"),
-      ).not.toBeInTheDocument(),
-    );
-    await waitFor(() =>
-      expect(document.querySelector("[data-browser-panel]")).toHaveAttribute(
-        "data-browser-control-mode",
-        "idle",
-      ),
-    );
   });
 
-  it("extends an active browser handoff deadline and keeps the waiting card", async () => {
-    const user = userEvent.setup();
+  it("keeps the waiting toolbar control available without a handoff overlay", async () => {
     const host = createHostFixture({
       sessions: [
         sessionFixture({
           status: "waiting_human",
-          handoff: handoffFixture(),
+          handoff: handoffFixture({ status: "human_processing" }),
         }),
       ],
     });
-    const view = renderPanel(host);
+    renderPanel(host);
 
     await waitFor(() =>
       expect(screen.getByRole("textbox", { name: "Address bar" })).toHaveValue(
         "https://example.com",
       ),
     );
-    const card = await screen.findByTestId("browser-handoff-card");
-    await user.click(within(card).getByRole("button", { name: "延长等待" }));
-    await waitFor(() => {
-      expect(
-        view.calls.some(
-          (call) =>
-            call.method === "POST" &&
-            call.path === "/api/browser/sessions/session-1/handoff/extend",
-        ),
-      ).toBe(true);
-    });
-    const extendCall = view.calls.find(
-      (call) => call.path === "/api/browser/sessions/session-1/handoff/extend",
-    );
-    expect(extendCall?.body).toEqual({});
-    expect(screen.getByTestId("browser-handoff-card")).toHaveAttribute(
-      "data-handoff-status",
-      "waiting",
+    expect(
+      screen.queryByTestId("browser-handoff-card"),
+    ).not.toBeInTheDocument();
+    const pill = screen.getByRole("button", { name: "Done, resume Agent" });
+    expect(pill).toHaveAttribute("data-control-mode", "waiting_human");
+    expect(document.querySelector("[data-browser-panel]")).toHaveAttribute(
+      "data-browser-control-mode",
+      "waiting_human",
     );
   });
 
@@ -7017,7 +6974,7 @@ describe("BrowserPanel", () => {
     ).toBe(false);
   });
 
-  it("renders the handoff card on the desktop native surface and completes it in one click", async () => {
+  it("completes a handoff from the desktop native surface toolbar without a page overlay", async () => {
     const user = userEvent.setup();
     const originalBridge = window.braidDesktop;
     const originalCreateElement = document.createElement.bind(document);
@@ -7072,16 +7029,13 @@ describe("BrowserPanel", () => {
       expect(
         view.container.querySelector("[data-browser-desktop-surface]"),
       ).not.toBeNull();
-      const card = await screen.findByTestId("browser-handoff-card");
-      expect(card).toHaveAttribute("data-handoff-status", "waiting");
-      expect(within(card).getByText("等待你处理")).toBeInTheDocument();
-      expect(within(card).getByText("请在页面完成登录")).toBeInTheDocument();
       expect(
-        within(card).getByText("完成后 Agent 将继续：继续提交表单"),
-      ).toBeInTheDocument();
+        screen.queryByTestId("browser-handoff-card"),
+      ).not.toBeInTheDocument();
+      expect(screen.queryByText("等待你处理")).toBeNull();
 
       await user.click(
-        within(card).getByRole("button", { name: "已完成，交还 Agent 继续" }),
+        screen.getByRole("button", { name: "Done, resume Agent" }),
       );
       await waitFor(() =>
         expect(
@@ -7092,11 +7046,9 @@ describe("BrowserPanel", () => {
           ),
         ).toBe(true),
       );
-      await waitFor(() =>
-        expect(
-          screen.queryByTestId("browser-handoff-card"),
-        ).not.toBeInTheDocument(),
-      );
+      expect(
+        screen.queryByTestId("browser-handoff-card"),
+      ).not.toBeInTheDocument();
     } finally {
       window.braidDesktop = originalBridge;
     }

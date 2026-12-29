@@ -1,4 +1,4 @@
-import type { BrowserGrabRect, BrowserHandoff } from "@braid/protocol-ts";
+import type { BrowserGrabRect } from "@braid/protocol-ts";
 import {
   type CSSProperties,
   type MouseEvent as ReactMouseEvent,
@@ -27,7 +27,6 @@ import {
   GRAB_HOVER_THROTTLE_MS,
   percentBoxStyle,
 } from "./BrowserCanvas";
-import { BrowserHandoffCard } from "./BrowserHandoffCard";
 import type { BrowserAiMode } from "./BrowserToolbar";
 
 type WebviewElement = HTMLElement & {
@@ -42,15 +41,6 @@ export type DesktopBrowserSurfaceProps = {
   visible?: boolean;
   inputLocked?: boolean;
   onTakeControl?: () => void;
-  handoff?: BrowserHandoff | null;
-  legacyWaiting?: boolean;
-  handoffBusy?: boolean;
-  handoffError?: string | null;
-  nativeWindowSupported?: boolean;
-  onOpenNativeWindow?: () => void;
-  onReturnControl?: () => void;
-  onCancelHandoff?: () => void;
-  onExtendHandoff?: () => void;
   className?: string;
   interactMode?: BrowserAiMode | null;
   grabHoverStore?: BrowserGrabHoverStore | null;
@@ -123,15 +113,6 @@ export function DesktopBrowserSurface({
   visible = true,
   inputLocked = false,
   onTakeControl,
-  handoff = null,
-  legacyWaiting = false,
-  handoffBusy = false,
-  handoffError = null,
-  nativeWindowSupported = true,
-  onOpenNativeWindow,
-  onReturnControl,
-  onCancelHandoff,
-  onExtendHandoff,
   className,
   interactMode = null,
   grabHoverStore = null,
@@ -569,17 +550,6 @@ export function DesktopBrowserSurface({
           {error}
         </div>
       ) : null}
-      <BrowserHandoffCard
-        handoff={handoff}
-        legacyWaiting={legacyWaiting}
-        handoffBusy={handoffBusy}
-        handoffError={handoffError}
-        nativeWindowSupported={nativeWindowSupported}
-        onOpenNativeWindow={onOpenNativeWindow}
-        onReturnControl={onReturnControl}
-        onCancelHandoff={onCancelHandoff}
-        onExtendHandoff={onExtendHandoff}
-      />
     </div>
   );
 }

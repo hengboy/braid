@@ -1,3 +1,4 @@
+import type { BraidStoreApi, BrowserClient } from "@braid/client-runtime";
 import type {
   Activity,
   AgentTeamWorkerSummary,
@@ -44,6 +45,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { type Translate, useI18n, useT } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
+import { BrowserInlineNotice, type BrowserTimelineNotice } from "../browser";
 import {
   type AgentTeamWorkerRelayRequest,
   AgentTeamWorkerRow,
@@ -148,6 +150,16 @@ export type VirtualTimelineProps = {
   projectRootPath?: string | null;
   /** Resends the original prompt of a failed turn as a new turn. */
   onRetryTurn?: (turn: Turn) => void;
+  /** Active browser notices owned by this thread, appended after the live row. */
+  browserNotices?: readonly BrowserTimelineNotice[];
+  /** Browser client used by inline notice approval and handoff actions. */
+  browserClient?: BrowserClient | null;
+  /** Store updated after inline notice actions succeed. */
+  browserStore?: BraidStoreApi;
+  /** Host id used by inline notice actions and store updates. */
+  browserHostId?: string;
+  /** Opens the built-in browser focused on one browser session. */
+  onOpenBrowserSession?: (sessionId: string, agent?: boolean) => void;
 };
 
 /** Estimated row height used before a row reports its measured size. */
@@ -177,6 +189,7 @@ const EMPTY_ATTACHMENTS: AttachmentInfo[] = [];
 const EMPTY_ACTIVITIES: Activity[] = [];
 const EMPTY_SUBAGENTS: SubagentSummary[] = [];
 const EMPTY_AGENT_TEAM_WORKERS: readonly AgentTeamWorkerSummary[] = [];
+const EMPTY_BROWSER_NOTICES: readonly BrowserTimelineNotice[] = [];
 
 type RolledBackGroup = { type: "rolled-back"; turns: Turn[] };
 type TurnRow = {
@@ -201,6 +214,7 @@ type TimelineRow =
       questionActivities: Activity[];
       pendingQuestions: Approval[];
     }
+  | { type: "browser_notice"; notice: BrowserTimelineNotice }
   | RolledBackGroup;
 
 function turnKey(row: TimelineRow): string {
@@ -224,6 +238,11 @@ function turnKey(row: TimelineRow): string {
   }
   if (row.type === "hot") {
     return "hot";
+  }
+  if (row.type === "browser_notice") {
+    return row.notice.kind === "approval"
+      ? `browser-notice-approval-${row.notice.approval.approval_id}`
+      : `browser-notice-handoff-${row.notice.sessionId}`;
   }
   return `rolled-${row.turns[0]?.turn_id ?? "empty"}`;
 }
@@ -859,6 +878,11 @@ export function VirtualTimeline({
   onWatchTail,
   onOpenFork,
   onRetryTurn,
+  browserNotices = EMPTY_BROWSER_NOTICES,
+  browserClient = null,
+  browserStore,
+  browserHostId,
+  onOpenBrowserSession,
 }: VirtualTimelineProps) {
   "use no memo";
   const { language, t } = useI18n();
@@ -978,6 +1002,14 @@ export function VirtualTimeline({
         .map((worker) => ({ type: "agent_team" as const, worker })),
     [agentTeamWorkers],
   );
+  const browserNoticeRows = useMemo<TimelineRow[]>(
+    () =>
+      browserNotices.map((notice) => ({
+        type: "browser_notice" as const,
+        notice,
+      })),
+    [browserNotices],
+  );
   const rows = useMemo(() => {
     const hotRow = buildHotRow(
       hot,
@@ -985,12 +1017,16 @@ export function VirtualTimeline({
       liveQuestionActivities,
       livePendingQuestions,
     );
-    return hotRow
-      ? [...historyRows, ...agentTeamRows, hotRow]
-      : [...historyRows, ...agentTeamRows];
+    return [
+      ...historyRows,
+      ...agentTeamRows,
+      ...(hotRow ? [hotRow] : []),
+      ...browserNoticeRows,
+    ];
   }, [
     historyRows,
     agentTeamRows,
+    browserNoticeRows,
     hot,
     runningTurn,
     liveQuestionActivities,
@@ -1704,6 +1740,30 @@ export function VirtualTimeline({
       return (
         <div className="py-1">
           <ModelSwitchDivider previous={row.previous} next={row.next} />
+        </div>
+      );
+    }
+    if (row.type === "browser_notice") {
+      if (!browserStore || !browserHostId) {
+        return null;
+      }
+      return (
+        <div className="py-1">
+          <BrowserInlineNotice
+            notice={row.notice}
+            browserClient={browserClient}
+            hostId={browserHostId}
+            store={browserStore}
+            onOpenBrowser={
+              onOpenBrowserSession
+                ? () =>
+                    onOpenBrowserSession(
+                      row.notice.sessionId,
+                      row.notice.kind !== "approval",
+                    )
+                : undefined
+            }
+          />
         </div>
       );
     }

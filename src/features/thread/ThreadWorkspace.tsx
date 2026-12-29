@@ -1,5 +1,6 @@
 import {
   type BraidStoreApi,
+  type BrowserClient,
   type ComposerDefaultPreferences,
   type ContextPanelItem,
   type FavoriteModelPreference,
@@ -61,6 +62,7 @@ import {
 import { useT } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import type { AgentSetupSummary } from "../agent-setup";
+import type { BrowserTimelineNotice } from "../browser";
 import type { HostConnectionStatus } from "../hosts";
 import type { ActivePluginCommand } from "../plugins";
 import type { ProviderQuotaHttp } from "../provider-quota";
@@ -110,6 +112,7 @@ import { VirtualTimeline, type VirtualTimelineProps } from "./VirtualTimeline";
 const MAX_COMPOSER_INPUTS = 24;
 /** Maximum retained resolved approvals for the active thread's timeline. */
 const MAX_RESOLVED_APPROVALS = 200;
+const EMPTY_BROWSER_NOTICES: readonly BrowserTimelineNotice[] = [];
 
 /** Stores one composer input and evicts the least recently written thread. */
 function rememberComposerInputEntry(
@@ -206,71 +209,6 @@ function OfflineReadOnlyBanner() {
         {t("Host is offline. You are viewing cached conversations read-only.")}
       </p>
     </div>
-  );
-}
-
-/** One thread-scoped browser notice rendered above the conversation timeline. */
-export type BrowserAttention = {
-  kind: "approval" | "waiting_human" | "agent_activity";
-  sessionId: string;
-  threadId?: string | null;
-  action?: string;
-  origin?: string;
-  title?: string;
-};
-
-/** One thread- or draft-scoped browser notice shared by conversation and draft views. */
-function BrowserAttentionCard({
-  attention,
-  onOpenBrowserSession,
-}: {
-  attention: BrowserAttention;
-  onOpenBrowserSession?: (sessionId: string, agent?: boolean) => void;
-}) {
-  const t = useT();
-  return (
-    <Card className="mx-4 mt-2 border-warning/60 bg-warning-surface">
-      <CardHeader>
-        <CardTitle>
-          {attention.kind === "approval"
-            ? t("Browser approval needed")
-            : attention.kind === "waiting_human"
-              ? t("Browser needs you")
-              : t("Agent is working in the browser")}
-        </CardTitle>
-        {onOpenBrowserSession ? (
-          <Button
-            size="sm"
-            variant="outline"
-            onClick={() =>
-              onOpenBrowserSession(
-                attention.sessionId,
-                attention.kind !== "approval",
-              )
-            }
-          >
-            {t("Open browser")}
-          </Button>
-        ) : null}
-      </CardHeader>
-      <CardContent>
-        <p>
-          {attention.kind === "approval"
-            ? t("Browser wants to run {action} on {origin}.", {
-                action: attention.action ?? "",
-                origin: attention.origin ?? "",
-              })
-            : attention.kind === "waiting_human"
-              ? t("Browser is waiting for you to sign in or take over.")
-              : t("Browser is working in the background.")}
-        </p>
-        {attention.kind !== "approval" && attention.title ? (
-          <p className="mt-1 text-xs text-muted-foreground">
-            {attention.title}
-          </p>
-        ) : null}
-      </CardContent>
-    </Card>
   );
 }
 
@@ -418,8 +356,10 @@ export type ThreadWorkspaceProps = {
   onOpenBrowser?: () => void;
   /** Opens or focuses the Files tab from the closed-panel workbench menu. */
   onOpenFiles?: () => void;
-  /** Thread-scoped browser approval or waiting notice shown above the timeline. */
-  browserAttention?: BrowserAttention | null;
+  /** Active browser notices for this thread, rendered inline in the timeline. */
+  browserNotices?: readonly BrowserTimelineNotice[];
+  /** Browser client used by inline timeline browser notices. */
+  browserClient?: BrowserClient | null;
   /** Opens the built-in browser focused on one browser session. */
   onOpenBrowserSession?: (sessionId: string, agent?: boolean) => void;
   /** Display name of the thread's project, shown in the workspace breadcrumb. */
@@ -737,7 +677,8 @@ export function ThreadWorkspace({
   canOpenFiles,
   onOpenBrowser,
   onOpenFiles,
-  browserAttention,
+  browserNotices = EMPTY_BROWSER_NOTICES,
+  browserClient = null,
   onOpenBrowserSession,
   projectName,
   projectId,
@@ -1469,14 +1410,6 @@ export function ThreadWorkspace({
               </div>
             )}
           </div>
-          {browserAttention ? (
-            <div className="shrink-0 pb-1">
-              <BrowserAttentionCard
-                attention={browserAttention}
-                onOpenBrowserSession={onOpenBrowserSession}
-              />
-            </div>
-          ) : null}
           {showDraftComposer ? (
             <div
               className={cn(
@@ -1826,6 +1759,11 @@ export function ThreadWorkspace({
     onWatchTail: onWatchSetupTail,
     onOpenFork,
     onRetryTurn: offlineReadOnly ? undefined : retryTurn,
+    browserNotices,
+    browserClient,
+    browserStore: store,
+    browserHostId: hostId,
+    onOpenBrowserSession,
   };
   const timelineContent =
     store && hostId ? (
@@ -2041,13 +1979,6 @@ export function ThreadWorkspace({
                 </div>
               ) : null}
 
-              {browserAttention ? (
-                <BrowserAttentionCard
-                  attention={browserAttention}
-                  onOpenBrowserSession={onOpenBrowserSession}
-                />
-              ) : null}
-
               {!onOpenAgentTeamWorker && openAgentTeamWorkerId ? (
                 <AgentTeamWorkerPanel
                   threadId={thread.thread_id}
@@ -2107,7 +2038,8 @@ export function ThreadWorkspace({
                 !hasHot &&
                 approvals.length === 0 &&
                 (activities ?? []).length === 0 &&
-                visibleAgentTeamWorkers.length === 0 ? (
+                visibleAgentTeamWorkers.length === 0 &&
+                browserNotices.length === 0 ? (
                 <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-4 px-6 text-center">
                   <img
                     src="/favicon.svg"
