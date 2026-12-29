@@ -14,16 +14,23 @@ use axum::http::{HeaderMap, HeaderValue, Request, StatusCode};
 use braid_core::auth::{PairingStore, TokenService};
 use braid_core::blob_store::BlobStore;
 use braid_core::host_identity::HostIdentity;
-use braid_core::ports::ProviderRegistry;
+use braid_core::ports::{
+    AdapterError, NormalizedAgentEvent, ProviderAdapter, ProviderRegistry, SteerAck, SteerInput,
+    TurnContext, TurnHandle, UserInputAnswers,
+};
 use braid_core::runtime::{Runtime, RuntimeConfig, RuntimeHandle, RuntimePorts};
 use braid_core::storage::{Storage, StorageConfig};
 use braid_core::testing::{MockProvider, MockRegistry};
 use braid_git::{GitWorkspace, GitWorkspaceConfig};
 use braid_protocol::domain::{
-    InteractionMode, PermissionMode, WorkspaceCommitResult, WorkspaceKind, WorkspaceMode,
-    WorkspacePushResult, WorkspaceStatus,
+    ApprovalDecision, InteractionMode, PermissionMode, WorkspaceCommitResult, WorkspaceKind,
+    WorkspaceMode, WorkspacePushResult, WorkspaceStatus,
 };
 use braid_protocol::error::ErrorCode;
+use braid_protocol::host::{
+    ModelDescriptor, ProviderCapabilities, ProviderHealth, ProviderHealthStatus, ProviderSummary,
+};
+use braid_protocol::http::{AgentExtensionEntry, AgentExtensionKind, AgentExtensionSource};
 use braid_protocol::rpc::{Command, CommandEnvelope, CommandStatus, ThreadCreateParams};
 use braid_server::{ServerCollaborators, ServerConfig, ServerState, build_router};
 use serde_json::{Value, json};
@@ -76,6 +83,109 @@ struct Rig {
     workspace_root: PathBuf,
     project_root: PathBuf,
     data_dir: PathBuf,
+}
+
+/// A test provider that delegates to a mock and exposes protocol-discovered extensions.
+struct ProtocolExtensionProvider {
+    inner: MockProvider,
+    extensions: Vec<AgentExtensionEntry>,
+}
+
+#[async_trait::async_trait]
+impl ProviderAdapter for ProtocolExtensionProvider {
+    fn provider_id(&self) -> &'static str {
+        self.inner.provider_id()
+    }
+
+    fn capabilities(&self) -> ProviderCapabilities {
+        self.inner.capabilities()
+    }
+
+    fn agent_extensions(&self) -> Vec<AgentExtensionEntry> {
+        self.extensions.clone()
+    }
+
+    async fn probe_health(&self) -> ProviderHealth {
+        self.inner.probe_health().await
+    }
+
+    async fn list_models(&self) -> Result<Vec<ModelDescriptor>, AdapterError> {
+        self.inner.list_models().await
+    }
+
+    async fn start_turn(
+        &self,
+        ctx: TurnContext,
+        tx: tokio::sync::mpsc::Sender<NormalizedAgentEvent>,
+    ) -> Result<TurnHandle, AdapterError> {
+        self.inner.start_turn(ctx, tx).await
+    }
+
+    async fn steer_turn(
+        &self,
+        handle: &TurnHandle,
+        input: SteerInput,
+    ) -> Result<SteerAck, AdapterError> {
+        self.inner.steer_turn(handle, input).await
+    }
+
+    async fn cancel(&self, handle: &TurnHandle) -> Result<(), AdapterError> {
+        self.inner.cancel(handle).await
+    }
+
+    async fn respond_approval(
+        &self,
+        handle: &TurnHandle,
+        request_id: &str,
+        decision: ApprovalDecision,
+    ) -> Result<(), AdapterError> {
+        self.inner
+            .respond_approval(handle, request_id, decision)
+            .await
+    }
+
+    async fn respond_user_input(
+        &self,
+        handle: &TurnHandle,
+        request_id: &str,
+        answers: UserInputAnswers,
+    ) -> Result<(), AdapterError> {
+        self.inner
+            .respond_user_input(handle, request_id, answers)
+            .await
+    }
+}
+
+/// A registry over arbitrary test provider adapters.
+struct TestProviderRegistry {
+    providers: Vec<Arc<dyn ProviderAdapter>>,
+}
+
+impl ProviderRegistry for TestProviderRegistry {
+    fn get(&self, provider_id: &str) -> Option<Arc<dyn ProviderAdapter>> {
+        self.providers
+            .iter()
+            .find(|provider| provider.provider_id() == provider_id)
+            .cloned()
+    }
+
+    fn summaries(&self) -> Vec<ProviderSummary> {
+        self.providers
+            .iter()
+            .map(|provider| ProviderSummary {
+                provider_id: provider.provider_id().to_owned(),
+                display_name: provider.provider_id().to_owned(),
+                version: None,
+                health: ProviderHealth {
+                    status: ProviderHealthStatus::Ready,
+                    detail: None,
+                },
+                capabilities: provider.capabilities(),
+                models: Vec::new(),
+                catalog_is_authoritative: true,
+            })
+            .collect()
+    }
 }
 
 fn write_file(root: &Path, relative: &str, bytes: &[u8]) -> PathBuf {
@@ -142,6 +252,10 @@ async fn create_thread_with_mode(
 }
 
 async fn new_rig() -> Rig {
+    new_rig_with_providers(Vec::new()).await
+}
+
+async fn new_rig_with_providers(extra: Vec<Arc<dyn ProviderAdapter>>) -> Rig {
     let data_dir = TempDir::new().expect("temp data dir");
     let outer_dir = TempDir::new().expect("temp workspace parent");
     let project_root = outer_dir.path().join("workspace");
@@ -158,9 +272,19 @@ async fn new_rig() -> Rig {
     let pairing = PairingStore::new(data_dir.path().join("pairing_codes.json"));
     let identity =
         HostIdentity::load_or_create(&data_dir.path().join("host.json")).expect("host identity");
-    let providers: Arc<dyn ProviderRegistry> = Arc::new(MockRegistry::new(vec![Arc::new(
-        MockProvider::new("codex", Default::default()),
-    )]));
+    let providers: Arc<dyn ProviderRegistry> = if extra.is_empty() {
+        Arc::new(MockRegistry::new(vec![Arc::new(MockProvider::new(
+            "codex",
+            Default::default(),
+        ))]))
+    } else {
+        let mut registered: Vec<Arc<dyn ProviderAdapter>> =
+            vec![Arc::new(MockProvider::new("codex", Default::default()))];
+        registered.extend(extra);
+        Arc::new(TestProviderRegistry {
+            providers: registered,
+        })
+    };
     let trust_store_path = data_dir.path().join("trusted_actions.json");
     let runtime = Runtime::spawn_with_ports(
         storage.clone(),
@@ -1800,6 +1924,19 @@ async fn agent_extensions_route_lists_project_scope_and_degrades_unsupported_pro
         json!("Project skill for the route test.")
     );
 
+    let sdk = agent_extensions_get(&rig.state, &rig.project_id, "claude_sdk").await;
+    assert_eq!(sdk.status, StatusCode::OK);
+    assert_eq!(sdk.json["supported"], json!(true));
+    let sdk_entry = sdk.json["extensions"]
+        .as_array()
+        .expect("extensions array")
+        .iter()
+        .find(|entry| entry["name"] == json!("braid-only"))
+        .expect("project skill is listed for claude_sdk")
+        .clone();
+    assert_eq!(sdk_entry["kind"], json!("skill"));
+    assert_eq!(sdk_entry["invocation"], json!("/braid-only"));
+
     let unsupported = agent_extensions_get(&rig.state, &rig.project_id, "acp:custom").await;
     assert_eq!(unsupported.status, StatusCode::OK);
     assert_eq!(unsupported.json["supported"], json!(false));
@@ -1807,6 +1944,116 @@ async fn agent_extensions_route_lists_project_scope_and_degrades_unsupported_pro
 
     let missing = agent_extensions_get(&rig.state, "missing-project", "claude").await;
     assert_eq!(missing.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn agent_extensions_route_merges_protocol_commands_and_overrides_disk_duplicates() {
+    let provider: Arc<dyn ProviderAdapter> = Arc::new(ProtocolExtensionProvider {
+        inner: MockProvider::new("claude", Default::default()),
+        extensions: vec![
+            AgentExtensionEntry {
+                kind: AgentExtensionKind::Command,
+                name: "deploy".to_owned(),
+                description: "Protocol deploy.".to_owned(),
+                source: AgentExtensionSource::Unknown,
+                invocation: "/deploy".to_owned(),
+            },
+            AgentExtensionEntry {
+                kind: AgentExtensionKind::Command,
+                name: "explain".to_owned(),
+                description: "Explain the code.".to_owned(),
+                source: AgentExtensionSource::Unknown,
+                invocation: "/explain".to_owned(),
+            },
+        ],
+    });
+    let acp_provider: Arc<dyn ProviderAdapter> = Arc::new(ProtocolExtensionProvider {
+        inner: MockProvider::new("acp:custom", Default::default()),
+        extensions: vec![AgentExtensionEntry {
+            kind: AgentExtensionKind::Command,
+            name: "custom".to_owned(),
+            description: "Custom ACP command.".to_owned(),
+            source: AgentExtensionSource::Unknown,
+            invocation: "/custom".to_owned(),
+        }],
+    });
+    let rig = new_rig_with_providers(vec![provider, acp_provider]).await;
+    write_file(
+        &rig.project_root,
+        ".claude/skills/braid-only/SKILL.md",
+        b"---\nname: braid-only\ndescription: Project skill.\n---\n",
+    );
+    write_file(
+        &rig.project_root,
+        ".claude/commands/deploy.md",
+        b"---\ndescription: Disk deploy.\n---\n",
+    );
+
+    let listed = agent_extensions_get(&rig.state, &rig.project_id, "claude").await;
+    assert_eq!(listed.status, StatusCode::OK);
+    assert_eq!(listed.json["supported"], json!(true));
+    let extensions = listed.json["extensions"]
+        .as_array()
+        .expect("extensions array");
+
+    let deploys: Vec<Value> = extensions
+        .iter()
+        .filter(|entry| entry["name"] == json!("deploy"))
+        .cloned()
+        .collect();
+    assert_eq!(
+        deploys.len(),
+        1,
+        "protocol command overrides disk duplicate"
+    );
+    assert_eq!(deploys[0]["kind"], json!("command"));
+    assert_eq!(deploys[0]["description"], json!("Protocol deploy."));
+    assert_eq!(deploys[0]["source"], json!("unknown"));
+    assert_eq!(deploys[0]["invocation"], json!("/deploy"));
+
+    let explain = extensions
+        .iter()
+        .position(|entry| entry["name"] == json!("explain"))
+        .expect("protocol command is merged");
+    let explain = &extensions[explain];
+    assert_eq!(explain["kind"], json!("command"));
+    assert_eq!(explain["description"], json!("Explain the code."));
+    assert_eq!(explain["source"], json!("unknown"));
+    assert_eq!(explain["invocation"], json!("/explain"));
+
+    let skill_index = extensions
+        .iter()
+        .position(|entry| entry["name"] == json!("braid-only"))
+        .expect("disk skill remains listed");
+    let deploy_index = extensions
+        .iter()
+        .position(|entry| entry["name"] == json!("deploy"))
+        .expect("protocol command present");
+    let explain_index = extensions
+        .iter()
+        .position(|entry| entry["name"] == json!("explain"))
+        .expect("protocol command present");
+    assert_eq!(extensions[skill_index]["kind"], json!("skill"));
+    assert!(skill_index < explain_index, "skills sort before commands");
+    assert!(
+        deploy_index < explain_index,
+        "commands keep disk name ordering"
+    );
+
+    let acp = agent_extensions_get(&rig.state, &rig.project_id, "acp:custom").await;
+    assert_eq!(acp.status, StatusCode::OK);
+    assert_eq!(acp.json["supported"], json!(true));
+    assert_eq!(
+        acp.json["extensions"],
+        json!([{
+            "kind": "command",
+            "name": "custom",
+            "description": "Custom ACP command.",
+            "source": "unknown",
+            "invocation": "/custom",
+        }]),
+        "protocol commands make an otherwise unsupported provider supported"
+    );
 }
 
 /// Oneshot GET against one already-built router so per-router rate-limit buckets accumulate.

@@ -9,11 +9,11 @@ import {
 } from "@/features/thread/ComposerInput";
 
 const review: AgentExtensionEntry = {
-  kind: "command",
+  kind: "skill",
   name: "review",
   description: "Review code for correctness and missing tests.",
   source: "project",
-  invocation: "/prompts:review",
+  invocation: "$review",
 };
 
 type HarnessProps = {
@@ -54,7 +54,7 @@ function Harness({
 
   const insertToken = () => {
     const offset = insertAt ?? caretRef.current;
-    const token = "@command:review ";
+    const token = "/review ";
     const next = `${value.slice(0, offset)}${token}${value.slice(offset)}`;
     nonceRef.current += 1;
     caretRef.current = offset + token.length;
@@ -70,7 +70,7 @@ function Harness({
         tokens={[review]}
         revision={revision}
         caret={caret}
-        placeholder="Ask anything, @ for skills and commands"
+        placeholder="Ask anything, @ to mention, / for skills and commands"
         onChange={handleChange}
         onCaretChange={handleCaretChange}
         onKeyDown={onKeyDown}
@@ -106,12 +106,12 @@ describe("ComposerInput inline pills", () => {
     expect(pills).toHaveLength(1);
 
     const pill = pills[0] as HTMLElement;
-    expect(pill).toHaveAttribute("data-extension-kind", "command");
-    expect(pill).toHaveAttribute("data-token", "@command:review");
+    expect(pill).toHaveAttribute("data-extension-kind", "skill");
+    expect(pill).toHaveAttribute("data-token", "/review");
     expect(pill.querySelector("svg")).not.toBeNull();
-    expect(within(pill).getByText("review")).toBeInTheDocument();
-    expect(field.textContent).not.toContain("@command:review");
-    expect(currentValue()).toContain("@command:review");
+    expect(within(pill).getByText("/review")).toBeInTheDocument();
+    expect(field.textContent).toBe("Please review /review  now");
+    expect(currentValue()).toContain("/review");
   });
 
   it("appends typed text after a programmatic pill", async () => {
@@ -123,7 +123,7 @@ describe("ComposerInput inline pills", () => {
     await user.click(screen.getByRole("button", { name: "insert token" }));
     await user.keyboard("please");
 
-    expect(currentValue()).toContain("@command:review please");
+    expect(currentValue()).toContain("/review please");
     expect(container.querySelectorAll("[data-extension-kind]")).toHaveLength(1);
   });
 
@@ -132,11 +132,11 @@ describe("ComposerInput inline pills", () => {
     const { container } = render(<Harness initial="" insertAt={0} />);
 
     await user.click(screen.getByRole("button", { name: "insert token" }));
-    expect(currentValue()).toBe("@command:review ");
+    expect(currentValue()).toBe("/review ");
     expect(container.querySelector("[data-extension-kind]")).not.toBeNull();
 
     await user.keyboard("{Backspace}");
-    expect(currentValue()).toBe("@command:review");
+    expect(currentValue()).toBe("/review");
     expect(container.querySelector("[data-extension-kind]")).not.toBeNull();
 
     await user.keyboard("{Backspace}");
@@ -147,7 +147,7 @@ describe("ComposerInput inline pills", () => {
   it("removes a pill atomically with Delete before it", async () => {
     const user = userEvent.setup();
     const { container } = render(
-      <Harness initial="@command:review" initialCaret={0} />,
+      <Harness initial="/review" initialCaret={0} />,
     );
 
     expect(container.querySelector("[data-extension-kind]")).not.toBeNull();
@@ -156,6 +156,81 @@ describe("ComposerInput inline pills", () => {
 
     expect(currentValue()).toBe("");
     expect(container.querySelector("[data-extension-kind]")).toBeNull();
+  });
+
+  it("renders the first token as the pill label when both kinds share /name", () => {
+    const skill: AgentExtensionEntry = {
+      kind: "skill",
+      name: "same",
+      description: "Skill copy.",
+      source: "user",
+      invocation: "$same",
+    };
+    const command: AgentExtensionEntry = {
+      kind: "command",
+      name: "same",
+      description: "Command copy.",
+      source: "project",
+      invocation: "/prompts:same",
+    };
+    const { container } = render(
+      <ComposerInput
+        value="/same now"
+        tokens={[skill, command]}
+        revision={0}
+        caret={null}
+        placeholder="Ask anything, @ to mention, / for skills and commands"
+        onChange={vi.fn()}
+        onCaretChange={vi.fn()}
+      />,
+    );
+    const pills = container.querySelectorAll("[data-extension-kind]");
+    expect(pills).toHaveLength(1);
+    const pill = pills[0] as HTMLElement;
+    expect(pill).toHaveAttribute("data-token", "/same");
+    expect(pill).toHaveAttribute("data-extension-kind", "skill");
+    expect(within(pill).getByText("/same")).toBeInTheDocument();
+  });
+
+  it("renders a command pill only at line start", () => {
+    const command: AgentExtensionEntry = {
+      kind: "command",
+      name: "deploy",
+      description: "Deploy the app.",
+      source: "project",
+      invocation: "/prompts:deploy",
+    };
+    const inline = render(
+      <ComposerInput
+        value="please /deploy now"
+        tokens={[command]}
+        revision={0}
+        caret={null}
+        placeholder="Ask anything, @ to mention, / for skills and commands"
+        onChange={vi.fn()}
+        onCaretChange={vi.fn()}
+      />,
+    );
+    expect(
+      inline.container.querySelectorAll("[data-extension-kind]"),
+    ).toHaveLength(0);
+    inline.unmount();
+
+    const lineStart = render(
+      <ComposerInput
+        value="  /deploy now"
+        tokens={[command]}
+        revision={0}
+        caret={null}
+        placeholder="Ask anything, @ to mention, / for skills and commands"
+        onChange={vi.fn()}
+        onCaretChange={vi.fn()}
+      />,
+    );
+    const pills = lineStart.container.querySelectorAll("[data-extension-kind]");
+    expect(pills).toHaveLength(1);
+    expect(pills[0]).toHaveAttribute("data-extension-kind", "command");
+    expect(pills[0]).toHaveAttribute("data-token", "/deploy");
   });
 
   it("serializes Shift+Enter as a newline", async () => {
@@ -269,7 +344,7 @@ describe("ComposerInput inline pills", () => {
         tokens={[review]}
         revision={0}
         caret={null}
-        placeholder="Ask anything, @ for skills and commands"
+        placeholder="Ask anything, @ to mention, / for skills and commands"
         disabled
         onChange={onChange}
         onCaretChange={vi.fn()}
@@ -299,7 +374,7 @@ describe("ComposerInput inline pills", () => {
     expect(field).toHaveAttribute("data-empty", "true");
     expect(field.textContent).toBe("");
     const placeholder = screen.getByText(
-      "Ask anything, @ for skills and commands",
+      "Ask anything, @ to mention, / for skills and commands",
     );
     expect(field).not.toContainElement(placeholder);
     expect(placeholder).toHaveAttribute("aria-hidden", "true");

@@ -262,7 +262,11 @@ compatibility shim; migration `0042_agent_team_v5.sql` renames the profile/worke
 `proj_thread_artifacts` table.
 
 - **Composer mentions and quick dispatch.** The `@` menu groups Team Agents, Playbooks, Agent
-  Workers, Artifacts & Files, and a divider-isolated Skills & Commands group. A line-start
+  Workers, Artifacts & Files and Plugin Mentions, while skills and commands are invoked as bare
+  `/name` tokens from a `/` slash menu (line-start commands, inline skills, path-like slash text
+  excluded, the chosen kind executes and a manually typed `/name` defaults to the skill, each
+  entry expanded to its provider-native invocation on send, dynamic ACP protocol commands
+  included). A line-start
   `@<agent>` quick-dispatches an Agent Worker with the edited Task Packet (context checkboxes,
   engine override, isolation mode, read/write scope, verify commands), keeps draft attachments and
   records a lightweight Main Session delegation turn; a line-start `@<playbook>` starts a playbook;

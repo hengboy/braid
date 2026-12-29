@@ -48,7 +48,7 @@ describe("Braid workbench app flow — part 4", () => {
     expect(screen.getByRole("button", { name: "Stop" })).toBeVisible();
 
     const composer = screen.getByPlaceholderText(
-      "Ask anything, @ for skills and commands",
+      "Ask anything, @ to mention, / for skills and commands",
     );
     await user.type(composer, "queue this follow up");
     fireEvent.keyDown(composer, { key: "Enter" });
@@ -86,7 +86,7 @@ describe("Braid workbench app flow — part 4", () => {
 
     await openThread("Auth refactor");
     const composer = screen.getByPlaceholderText(
-      "Ask anything, @ for skills and commands",
+      "Ask anything, @ to mention, / for skills and commands",
     );
     await user.type(composer, "fallback submission");
     fireEvent.keyDown(composer, { key: "Enter" });
@@ -177,7 +177,9 @@ describe("Braid workbench app flow — part 4", () => {
     expect(screen.getByText("Stopped by user")).toBeInTheDocument();
 
     await user.type(
-      screen.getByPlaceholderText("Ask anything, @ for skills and commands"),
+      screen.getByPlaceholderText(
+        "Ask anything, @ to mention, / for skills and commands",
+      ),
       "carry on",
     );
     await user.click(screen.getByRole("button", { name: "Send" }));
@@ -740,7 +742,7 @@ describe("Braid workbench app flow — part 4", () => {
 
     renderApp(client);
     const composer = await screen.findByPlaceholderText(
-      "Ask anything, @ for skills and commands",
+      "Ask anything, @ to mention, / for skills and commands",
     );
     await user.type(composer, "this will fail");
     fireEvent.keyDown(composer, { key: "Enter" });

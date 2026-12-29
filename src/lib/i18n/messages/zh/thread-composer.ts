@@ -10,7 +10,8 @@ export const zhThreadComposer: Record<string, string> = {
   Archive: "归档",
   "Archive thread": "归档对话",
   Archived: "已归档",
-  "Ask anything, @ for skills and commands": "输入任何内容，@ 调用技能和命令",
+  "Ask anything, @ to mention, / for skills and commands":
+    "输入任何内容，@ 提及，/ 调用技能和命令",
   "Ask before every tool action.": "每次工具操作前询问。",
   Attach: "附件",
   "Attach file to message": "向消息添加附件",
@@ -255,10 +256,12 @@ export const zhThreadComposer: Record<string, string> = {
   Playbooks: "Playbooks",
   "Agent Workers": "Agent Workers",
   "Artifacts & Files": "产物与文件",
+  "Plugin Mentions": "插件提及",
   "Skills & Commands": "技能与命令",
+  Skill: "技能",
+  Command: "命令",
   "Line-start direct · inline orchestrates": "行首直派 · 句中主会话编排",
   "Line-start follow-up · inline upstream": "行首 Follow-up · 句中作为上游引用",
-  "Temporary; moves to / later": "暂留 @，后续迁至 /",
   "Dispatch to {target}": "派发至 {target}",
   "Read-only mount @worker:{id}": "只读直连 @worker:{id} 隔离 Worktree",
   "Read-only direct mount of @worker:{id} isolated worktree":

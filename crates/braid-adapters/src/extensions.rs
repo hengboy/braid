@@ -61,10 +61,11 @@ pub fn list_agent_extensions(
 ) -> AgentExtensionList {
     let mut found = Found::default();
     match provider_id {
-        "claude" => {
+        "claude" | "claude_sdk" => {
             // Precedence is personal over project and a skill over a same-named
             // command file, so every command source is scanned before every
-            // skill source.
+            // skill source. The SDK bridge runs Claude Code, so it loads the
+            // exact same skill and command directories.
             if let Some(root) = project_root {
                 found.commands(
                     &root.join(".claude/commands"),
@@ -116,15 +117,6 @@ pub fn list_agent_extensions(
                     AgentExtensionSource::User,
                     SkillShape::Directory,
                     codex_skill_invocation,
-                );
-                // Custom prompts are deprecated but still exposed as slash
-                // commands, and Codex only scans the top level.
-                found.commands(
-                    &home.join(".codex/prompts"),
-                    AgentExtensionSource::User,
-                    |name| name.to_owned(),
-                    "/prompts:",
-                    0,
                 );
             }
         }

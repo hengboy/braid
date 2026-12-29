@@ -15,7 +15,7 @@ use axum::http::StatusCode;
 use braid_adapters::extensions::list_agent_extensions;
 use braid_core::storage::default_home_directory;
 use braid_protocol::error::ErrorCode;
-use braid_protocol::http::AgentExtensionList;
+use braid_protocol::http::{AgentExtensionEntry, AgentExtensionKind, AgentExtensionList};
 
 use crate::router::ApiError;
 use crate::state::ServerState;
@@ -42,8 +42,9 @@ pub(crate) async fn list(
         .ok_or_else(|| ApiError::not_found("project not found"))?;
     let root = PathBuf::from(project.root_path);
     let home = default_home_directory();
+    let disk_provider = provider.clone();
     let list = tokio::task::spawn_blocking(move || {
-        list_agent_extensions(&provider, Some(&root), home.as_deref())
+        list_agent_extensions(&disk_provider, Some(&root), home.as_deref())
     })
     .await
     .map_err(|_| {
@@ -53,5 +54,51 @@ pub(crate) async fn list(
             "agent extension listing failed",
         )
     })?;
-    Ok(Json(list))
+    let protocol_extensions = state
+        .providers
+        .get(&provider)
+        .map(|adapter| adapter.agent_extensions())
+        .unwrap_or_default();
+    Ok(Json(merge_extensions(list, protocol_extensions)))
+}
+
+/// Merges protocol-discovered extensions over the disk-scanned list.
+///
+/// A protocol entry replaces a same-kind, same-name disk entry so dynamic commands stay visible,
+/// and either source makes the result supported. Ordering matches disk discovery: skills first,
+/// then by name.
+fn merge_extensions(
+    disk: AgentExtensionList,
+    protocol: Vec<AgentExtensionEntry>,
+) -> AgentExtensionList {
+    if protocol.is_empty() {
+        return disk;
+    }
+    let mut entries: HashMap<(AgentExtensionKind, String), AgentExtensionEntry> = disk
+        .extensions
+        .into_iter()
+        .map(|entry| ((entry.kind, entry.name.clone()), entry))
+        .collect();
+    for entry in protocol {
+        entries.insert((entry.kind, entry.name.clone()), entry);
+    }
+    let mut extensions: Vec<AgentExtensionEntry> = entries.into_values().collect();
+    extensions.sort_by(|left, right| {
+        kind_rank(left.kind)
+            .cmp(&kind_rank(right.kind))
+            .then_with(|| left.name.to_lowercase().cmp(&right.name.to_lowercase()))
+            .then_with(|| left.name.cmp(&right.name))
+    });
+    AgentExtensionList {
+        extensions,
+        supported: true,
+    }
+}
+
+/// Sort key that keeps skills ahead of commands.
+fn kind_rank(kind: AgentExtensionKind) -> u8 {
+    match kind {
+        AgentExtensionKind::Skill => 0,
+        _ => 1,
+    }
 }

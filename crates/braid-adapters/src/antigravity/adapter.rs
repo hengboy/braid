@@ -20,6 +20,7 @@ use braid_protocol::domain::{ApprovalDecision, PermissionMode};
 use braid_protocol::host::{
     ModelDescriptor, ProviderCapabilities, ProviderHealth, ProviderHealthStatus,
 };
+use braid_protocol::http::AgentExtensionEntry;
 use tokio::sync::mpsc;
 
 use crate::acp::client::{AcpClientEngine, AcpTurnLaunch};
@@ -234,6 +235,10 @@ impl ProviderAdapter for AntigravityAdapter {
             ],
             ..ProviderCapabilities::default()
         }
+    }
+
+    fn agent_extensions(&self) -> Vec<AgentExtensionEntry> {
+        self.engine.cached_agent_extensions()
     }
 
     async fn probe_health(&self) -> ProviderHealth {
