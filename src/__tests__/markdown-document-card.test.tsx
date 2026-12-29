@@ -3,13 +3,13 @@ import { describe, expect, it, vi } from "vitest";
 import { MessageBubble } from "../components/agentic/message-bubble";
 
 const DOC_TEXT = [
-  "# Deployment checklist",
+  "# 部署实施方案",
   "",
   "## Steps",
   "",
   "This deployment checklist walks through the release window, starting with the pre-flight checks and ending with the rollback verification step for the workbench.",
   "",
-  "Every owner should read the section that applies before the maintenance window opens so the handoff stays clean and no step is missed during the cutover, and each reviewer records the verification result beside their name before the checklist closes.",
+  "Every owner should read the section that applies before the maintenance window opens so the handoff stays clean and no step is missed during the cutover, and each reviewer records the verification result beside their name before the checklist closes. All owners confirm the rollback path before sign-off.",
   "",
   "```ts",
   "const release = true;",
@@ -49,7 +49,7 @@ describe("Markdown document card in MessageBubble", () => {
     ) as HTMLElement | null;
     expect(card).not.toBeNull();
     expect(
-      within(card as HTMLElement).getByText("Deployment checklist"),
+      within(card as HTMLElement).getByText("部署实施方案"),
     ).toHaveAttribute("data-markdown-document-title");
 
     const meta = card?.querySelector(
@@ -71,10 +71,10 @@ describe("Markdown document card in MessageBubble", () => {
     expect(preview).not.toBeNull();
     expect(
       within(preview as HTMLElement).queryByRole("heading", {
-        name: "Deployment checklist",
+        name: "部署实施方案",
       }),
     ).not.toBeInTheDocument();
-    expect(preview?.textContent).not.toContain("# Deployment checklist");
+    expect(preview?.textContent).not.toContain("# 部署实施方案");
     expect(
       within(preview as HTMLElement).getByRole("heading", { name: "Steps" }),
     ).toBeInTheDocument();
@@ -102,7 +102,7 @@ describe("Markdown document card in MessageBubble", () => {
     ) as HTMLElement | null;
     expect(raw).not.toBeNull();
     expect(raw?.textContent).toBe(DOC_TEXT);
-    expect(raw?.textContent).toContain("# Deployment checklist");
+    expect(raw?.textContent).toContain("# 部署实施方案");
     expect(raw?.textContent).toContain("```ts");
     expect(card.querySelector("[data-markdown-document-preview]")).toBeNull();
 
@@ -257,7 +257,7 @@ describe("Markdown document card in MessageBubble", () => {
 
   it("keeps the structured completion report for an enhanced report reply", () => {
     const reportText = [
-      "# Release report",
+      "# 发布报告",
       "",
       "Lead paragraph describing the completed change set for the workbench.",
       "",
@@ -282,6 +282,18 @@ describe("Markdown document card in MessageBubble", () => {
 
     expect(container.querySelector("[data-markdown-document-card]")).toBeNull();
     expect(container.querySelector("[data-completion-report]")).not.toBeNull();
+  });
+
+  it("keeps a long exploration or research summary outside the card", () => {
+    const exploration = DOC_TEXT.replace("# 部署实施方案", "# 调研总结");
+    const { container } = render(
+      <MessageBubble author="assistant" text={exploration} />,
+    );
+
+    expect(container.querySelector("[data-markdown-document-card]")).toBeNull();
+    expect(
+      screen.getByRole("button", { name: "Copy message" }),
+    ).toBeInTheDocument();
   });
 
   it("never renders a card for a long user message with a heading", () => {

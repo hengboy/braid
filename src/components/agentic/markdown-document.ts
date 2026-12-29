@@ -1,12 +1,39 @@
 /**
- * Detects completed assistant replies that read as a Markdown document: an ATX
- * `#`/`##` heading outside fenced code blocks plus enough non-whitespace
- * content to justify a card. Keeps the original text intact for Raw/copy and
- * offers a Preview with only the first heading line removed.
+ * Detects completed assistant replies that read as a formal Markdown document:
+ * an ATX `#`/`##` heading outside fenced code blocks, a document-type keyword
+ * in the first heading without an exploratory/summary/QA exclusion keyword,
+ * and enough non-whitespace content to justify a card. Keeps the original text
+ * intact for Raw/copy and offers a Preview with only the first heading removed.
  */
 
 /** Minimum non-whitespace characters a reply needs to qualify as a document. */
 export const MARKDOWN_DOCUMENT_MIN_CHARS = 400;
+
+/** Title keywords that identify a formal document deliverable. */
+const DOCUMENT_TITLE_KEYWORDS = [
+  "方案",
+  "报告",
+  "计划",
+  "规范",
+  "手册",
+  "指南",
+  "设计文档",
+  "技术文档",
+];
+
+/**
+ * Title keywords for research, exploration, troubleshooting and Q&A summaries.
+ * Exclusions take precedence over the document keywords.
+ */
+const EXCLUDED_TITLE_KEYWORDS = [
+  "总结",
+  "排查",
+  "探索",
+  "说明",
+  "记录",
+  "结果",
+  "问答",
+];
 
 export type MarkdownDocumentModel = {
   title: string;
@@ -63,10 +90,19 @@ function cleanHeadingText(raw: string): string {
     .trim();
 }
 
+/** Whether a heading names a formal document rather than a summary or Q&A. */
+function isFormalDocumentTitle(title: string): boolean {
+  if (EXCLUDED_TITLE_KEYWORDS.some((word) => title.includes(word))) {
+    return false;
+  }
+  return DOCUMENT_TITLE_KEYWORDS.some((word) => title.includes(word));
+}
+
 /**
  * Parses a reply as a Markdown document when it has an ATX `#`/`##` heading
- * outside fenced code and at least `MARKDOWN_DOCUMENT_MIN_CHARS` non-whitespace
- * characters. Returns null when the reply does not qualify.
+ * outside fenced code whose text names a formal document (allow list without
+ * any exclusion keyword), and at least `MARKDOWN_DOCUMENT_MIN_CHARS`
+ * non-whitespace characters. Returns null when the reply does not qualify.
  */
 export function parseMarkdownDocument(
   text: string,
@@ -98,6 +134,9 @@ export function parseMarkdownDocument(
     break;
   }
   if (headingIndex < 0) {
+    return null;
+  }
+  if (!isFormalDocumentTitle(title)) {
     return null;
   }
   const previewLines = lines.filter((_, index) => index !== headingIndex);
