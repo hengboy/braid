@@ -17,7 +17,8 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use braid_protocol::domain::{
-    ApprovalKind, BackgroundTaskStatus, ServerEvent, ThreadStatus, TurnStatus, WorkspaceStatus,
+    ApprovalKind, BackgroundTaskStatus, ServerEvent, ThreadStatus, TurnOrigin, TurnStatus,
+    WorkspaceStatus,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -1070,7 +1071,9 @@ impl HookRegistry {
                 ));
             }
             ServerEvent::TurnCompleted { turn } => {
-                if tracker.terminal_turns.insert(&turn.turn_id) {
+                if turn.origin != Some(TurnOrigin::DelegationRecord)
+                    && tracker.terminal_turns.insert(&turn.turn_id)
+                {
                     derived.push(self.event(
                         HookEventKind::TurnEnded,
                         event_id,
@@ -1085,7 +1088,10 @@ impl HookRegistry {
                 }
             }
             ServerEvent::TurnUpdated { turn } => {
-                if is_terminal_turn(turn.status) && tracker.terminal_turns.insert(&turn.turn_id) {
+                if turn.origin != Some(TurnOrigin::DelegationRecord)
+                    && is_terminal_turn(turn.status)
+                    && tracker.terminal_turns.insert(&turn.turn_id)
+                {
                     derived.push(self.event(
                         HookEventKind::TurnEnded,
                         event_id,
@@ -2605,18 +2611,27 @@ pub fn notification_hook_event_id(event: &ServerEvent, seq: i64) -> Option<Strin
             provider,
             ..
         } => Some(format!("auth.required:{thread_id}:{provider}:{seq}")),
-        ServerEvent::TurnCompleted { turn } => Some(format!(
-            "turn.ended:{}:{}:{}",
-            turn.thread_id,
-            turn.turn_id,
-            turn.status.as_str()
-        )),
-        ServerEvent::TurnUpdated { turn } if is_terminal_turn(turn.status) => Some(format!(
-            "turn.ended:{}:{}:{}",
-            turn.thread_id,
-            turn.turn_id,
-            turn.status.as_str()
-        )),
+        ServerEvent::TurnCompleted { turn }
+            if turn.origin != Some(TurnOrigin::DelegationRecord) =>
+        {
+            Some(format!(
+                "turn.ended:{}:{}:{}",
+                turn.thread_id,
+                turn.turn_id,
+                turn.status.as_str()
+            ))
+        }
+        ServerEvent::TurnUpdated { turn }
+            if turn.origin != Some(TurnOrigin::DelegationRecord)
+                && is_terminal_turn(turn.status) =>
+        {
+            Some(format!(
+                "turn.ended:{}:{}:{}",
+                turn.thread_id,
+                turn.turn_id,
+                turn.status.as_str()
+            ))
+        }
         ServerEvent::TurnInterrupted { thread_id, turn_id } => {
             Some(format!("turn.ended:{thread_id}:{turn_id}:interrupted"))
         }
@@ -3125,6 +3140,43 @@ mod tests {
         let duplicate =
             registry.derive_events("t1:4", &ServerEvent::TurnUpdated { turn: completed }, 40);
         assert!(duplicate.is_empty());
+    }
+
+    #[test]
+    fn delegation_record_turn_derives_no_turn_ended_or_notification() {
+        let registry = registry();
+        let turn = Turn {
+            turn_id: "turn-delegation".to_owned(),
+            thread_id: "t1".to_owned(),
+            ordinal: 1,
+            status: TurnStatus::Completed,
+            origin: Some(TurnOrigin::DelegationRecord),
+            ..Turn::default()
+        };
+        let completed = registry.derive_events(
+            "t1:1",
+            &ServerEvent::TurnCompleted { turn: turn.clone() },
+            10,
+        );
+        assert!(
+            completed.is_empty(),
+            "a delegation record must not derive turn.ended: {completed:?}"
+        );
+        let updated =
+            registry.derive_events("t1:2", &ServerEvent::TurnUpdated { turn: turn.clone() }, 20);
+        assert!(
+            updated.is_empty(),
+            "a delegation record update must not derive turn.ended: {updated:?}"
+        );
+        assert!(
+            notification_hook_event_id(&ServerEvent::TurnCompleted { turn: turn.clone() }, 1,)
+                .is_none(),
+            "a delegation record must not carry a notification identity"
+        );
+        assert!(
+            notification_hook_event_id(&ServerEvent::TurnUpdated { turn }, 2).is_none(),
+            "a delegation record update must not carry a notification identity"
+        );
     }
 
     #[test]

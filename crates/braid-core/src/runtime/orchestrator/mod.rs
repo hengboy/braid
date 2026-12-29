@@ -3625,6 +3625,9 @@ impl Actor {
         let ServerEvent::TurnCompleted { turn } = event else {
             return Ok(());
         };
+        if turn.origin == Some(TurnOrigin::DelegationRecord) {
+            return Ok(());
+        }
         if turn.ordinal == 1 {
             self.outbox
                 .enqueue_in_tx(

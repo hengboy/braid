@@ -1099,6 +1099,7 @@ type HostSidebarSlice = {
   archivedThreads: Record<string, Thread>;
   workspacesByProject: Record<string, Workspace[]>;
   backgroundRunningThreadIds: ReadonlySet<string>;
+  agentTeamWorkersByThread: Record<string, AgentTeamWorkerSummary[]>;
 };
 
 const EMPTY_HOST_SIDEBAR_SLICE: HostSidebarSlice = {
@@ -1107,6 +1108,7 @@ const EMPTY_HOST_SIDEBAR_SLICE: HostSidebarSlice = {
   archivedThreads: EMPTY_ARCHIVED_THREADS,
   workspacesByProject: EMPTY_WORKSPACES_BY_PROJECT,
   backgroundRunningThreadIds: EMPTY_BACKGROUND_RUNNING_THREAD_IDS,
+  agentTeamWorkersByThread: EMPTY_AGENT_TEAM_WORKERS_BY_THREAD,
 };
 
 /** Localized catalog keys for each pooled host status label. */
@@ -1136,6 +1138,8 @@ function selectHostSidebarSlices(
           backgroundRunningThreadIds: runningBackgroundThreadIds(
             host.backgroundTasksByThread ?? EMPTY_BACKGROUND_BY_THREAD,
           ),
+          agentTeamWorkersByThread:
+            host.agentTeamWorkers ?? EMPTY_AGENT_TEAM_WORKERS_BY_THREAD,
         }
       : EMPTY_HOST_SIDEBAR_SLICE;
   }
@@ -1166,7 +1170,8 @@ function sameHostSidebarSlices(
       !sameStringSets(
         leftSlice.backgroundRunningThreadIds,
         rightSlice.backgroundRunningThreadIds,
-      )
+      ) ||
+      leftSlice.agentTeamWorkersByThread !== rightSlice.agentTeamWorkersByThread
     ) {
       return false;
     }
@@ -2336,6 +2341,9 @@ function AppContent({
         backgroundRunningThreadIds: isActive
           ? backgroundRunningThreadIds
           : slice.backgroundRunningThreadIds,
+        agentTeamWorkersByThread: isActive
+          ? agentTeamWorkersByThread
+          : slice.agentTeamWorkersByThread,
         draftThreadIds,
       };
     };
@@ -2369,6 +2377,7 @@ function AppContent({
     activitiesByThread,
     activeHostName,
     activeHostStatus,
+    agentTeamWorkersByThread,
     backgroundRunningThreadIds,
     client.hostId,
     descriptor?.kind,
@@ -5209,6 +5218,23 @@ function AppContent({
             selectedThreadId={selectedThreadId}
             threadsByProject={sidebarThreadsByProject}
             turnsByThread={turnsByThread}
+            agentTeamWorkersByThread={agentTeamWorkersByThread}
+            onOpenAgentTeamRun={(threadId, workerId, title, targetHostId) => {
+              if (!hostActionAllowed(targetHostId)) {
+                return;
+              }
+              const target = knownThreadRows.find(
+                (row) => row.thread_id === threadId,
+              );
+              if (target && threadId !== selectedThreadId) {
+                selectSidebarThread(
+                  target.thread_id,
+                  target.project_id,
+                  targetHostId,
+                );
+              }
+              openAgentTeamWorker(workerId, title, threadId);
+            }}
             onSelectProject={(projectId, targetHostId) => {
               if (!hostActionAllowed(targetHostId)) {
                 return;

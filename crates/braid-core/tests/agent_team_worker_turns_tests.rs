@@ -22,8 +22,8 @@ use braid_protocol::agent_team::{
     ThreadArtifactKind, ThreadArtifactSource,
 };
 use braid_protocol::domain::{
-    ApprovalKind, ApprovalOutcome, InteractionMode, PermissionMode, ToolCallMetadata,
-    ToolCallStatus, ToolFileChange, TurnStatus, UserMessage,
+    ApprovalKind, ApprovalOutcome, InteractionMode, PermissionMode, ServerEvent, ToolCallMetadata,
+    ToolCallStatus, ToolFileChange, TurnOrigin, TurnStatus, UserMessage,
 };
 use braid_protocol::error::ErrorCode;
 use braid_protocol::host::ProviderCapabilities;
@@ -224,6 +224,7 @@ struct Rig {
     storage: Storage,
     handle: RuntimeHandle,
     thread_id: String,
+    project_id: String,
     git: Arc<FakeGit>,
 }
 
@@ -265,7 +266,7 @@ impl Rig {
             .submit(envelope(
                 "thread-create",
                 Command::ThreadCreate(ThreadCreateParams {
-                    project_id,
+                    project_id: project_id.clone(),
                     title: "Turns Parent".to_owned(),
                     provider: provider_id,
                     model: "m".to_owned(),
@@ -301,6 +302,7 @@ impl Rig {
             storage,
             handle,
             thread_id,
+            project_id,
             git,
         }
     }
@@ -1132,6 +1134,7 @@ async fn handoff_digest_delegation_record_and_heterogeneous_avoidance() {
         .find(|turn| turn.user_message.text.contains("[Agent Team delegation]"))
         .expect("delegation record");
     assert_eq!(delegation.status, TurnStatus::Completed);
+    assert_eq!(delegation.origin, Some(TurnOrigin::DelegationRecord));
     assert!(delegation.user_message.text.contains("@reviewer"));
     assert!(
         delegation
@@ -1166,6 +1169,105 @@ async fn handoff_digest_delegation_record_and_heterogeneous_avoidance() {
             if worker.worker_id == reviewer.worker_id
                 && worker.routing_note.as_deref() == Some(routing_note.as_str())
     )));
+    rig.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn direct_delegation_record_derives_title_and_skips_completion_effects() {
+    let alpha = provider("alpha");
+    alpha.queue_turn(MockTurnScript::default());
+    let rig = Rig::new(vec![alpha.clone()]).await;
+    let created = rig
+        .submit(
+            "direct-thread-create",
+            Command::ThreadCreate(ThreadCreateParams {
+                project_id: rig.project_id.clone(),
+                title: "New Thread".to_owned(),
+                provider: "alpha".to_owned(),
+                model: "m".to_owned(),
+                reasoning_effort: None,
+                permission_mode: PermissionMode::Supervised,
+                interaction_mode: InteractionMode::Normal,
+                workspace_mode: None,
+                worktree_base_branch: None,
+            }),
+        )
+        .await;
+    assert_eq!(created.status, CommandStatus::Accepted);
+    let thread_id = created.data["thread_id"]
+        .as_str()
+        .expect("thread id")
+        .to_owned();
+    let response = rig
+        .submit(
+            "direct-delegation-spawn",
+            Command::AgentTeamWorkerSpawn(AgentTeamWorkerSpawnParams {
+                thread_id: thread_id.clone(),
+                parent_turn_id: None,
+                trigger_source: braid_protocol::agent_team::AgentTeamTriggerSource::UserMention,
+                permission_mode: None,
+                targets: vec![target(
+                    Some("scout"),
+                    Some("alpha"),
+                    "Inspect repository layout",
+                    None,
+                )],
+            }),
+        )
+        .await;
+    assert_eq!(response.status, CommandStatus::Accepted);
+
+    let turns = rig.storage.list_turns(&thread_id).await.expect("turns");
+    let delegation = turns
+        .iter()
+        .find(|turn| turn.user_message.text.contains("[Agent Team delegation]"))
+        .expect("delegation record");
+    assert_eq!(delegation.status, TurnStatus::Completed);
+    assert_eq!(delegation.origin, Some(TurnOrigin::DelegationRecord));
+
+    let thread = rig
+        .storage
+        .get_thread(&thread_id)
+        .await
+        .expect("thread lookup")
+        .expect("thread");
+    assert_eq!(thread.title, "Inspect repository layout");
+    let events = rig
+        .storage
+        .events_after(&format!("thread:{thread_id}"), 0, i64::MAX)
+        .await
+        .expect("events");
+    assert!(events.iter().any(|entry| matches!(
+        &entry.event,
+        ServerEvent::ThreadUpdated { thread } if thread.title == "Inspect repository layout"
+    )));
+
+    let completion_effects: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM outbox_effects \
+         WHERE effect_type IN ('gen_title', 'create_checkpoint', 'sync_pr') \
+         AND payload_json LIKE ?",
+    )
+    .bind(format!("%{thread_id}%"))
+    .fetch_one(rig.storage.read_pool())
+    .await
+    .expect("completion effect count");
+    assert_eq!(
+        completion_effects, 0,
+        "a delegation record must not enqueue gen_title, create_checkpoint or sync_pr"
+    );
+
+    let worker = spawn_workers(&response).workers.remove(0);
+    let finished = rig
+        .handle
+        .wait_agent_team_workers(
+            &thread_id,
+            std::slice::from_ref(&worker.worker_id),
+            Duration::from_secs(10),
+        )
+        .await
+        .expect("worker terminal")
+        .remove(0);
+    assert_eq!(finished.status, AgentTeamWorkerStatus::Completed);
     rig.handle.shutdown().await;
 }
 

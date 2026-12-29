@@ -262,7 +262,7 @@ export type ThreadRowProps = {
   errorHint?: ThreadErrorHint | null;
   /** Whether the thread's finished run has not been opened yet. */
   done?: boolean;
-  /** Whether the thread still has a running background task after its turn ended. */
+  /** Whether the thread still has a running background task or Agent Team Worker after its turn ended. */
   backgroundRunning?: boolean;
   /** Whether the conversation holds browser-local unsent text. */
   hasDraft?: boolean;
@@ -398,9 +398,9 @@ export function ThreadRow({
   const effectiveSourceBranch = sourceBranchName?.trim() || null;
   const effectiveReasoningEffort = reasoningEffortLabel?.trim() || null;
   const queuedCount = thread.queued_count ?? 0;
-  // A turn that went idle while its background tasks keep running stays
-  // presented as working on the card, without changing its host status or
-  // sidebar group, until the last task ends.
+  // A turn that went idle while its background tasks or Agent Team Workers keep
+  // running stays presented as working on the card, without changing its host
+  // status or sidebar group, until the last task or active Worker ends.
   const runningBackground = backgroundRunning && thread.status === "idle";
   const displayStatus: Thread["status"] = runningBackground
     ? "working"

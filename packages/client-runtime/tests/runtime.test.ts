@@ -530,6 +530,43 @@ describe("client runtime", () => {
     ).toBe("completed");
   });
 
+  it("delegation_record_turn_completion_keeps_thread_status_and_hot_snapshot", () => {
+    const store = createBraidStore();
+    const seen: AttentionEvent[] = [];
+    const offAttention = store.onAttention((event) => seen.push(event));
+    store.applySnapshot("hostA", "t1", {
+      thread: { ...thread("t1"), status: "working" },
+      turns: [],
+      queued_turns: [],
+      approvals: [],
+      committed_seq: 1,
+      hot: hotSnapshot("parent-turn", 1, "streaming"),
+    });
+
+    store.applyEvents("hostA", [
+      envelope(2, "thread:t1", {
+        type: "turn_completed",
+        turn: {
+          ...turn("delegated-turn", "t1", 2, "completed"),
+          origin: "delegation_record",
+        },
+      }),
+    ]);
+
+    const host = hostState(store);
+    expect(host?.threads.find((row) => row.thread_id === "t1")?.status).toBe(
+      "working",
+    );
+    expect(host?.hotByThread.t1?.text).toBe("streaming");
+    expect(
+      host?.turnsByThread.t1?.find((row) => row.turn_id === "delegated-turn")
+        ?.status,
+    ).toBe("completed");
+    expect(seen).toEqual([]);
+    expect(store.getState().attention.events).toEqual([]);
+    offAttention();
+  });
+
   it("apply_snapshot_merges_persisted_activities_by_id", () => {
     const store = createBraidStore();
     const activity = (activityId: string, createdAt: number): Activity => ({
