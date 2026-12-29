@@ -369,7 +369,6 @@ const ACTIVE_PANEL =
   '[data-browser-tab-slot][data-browser-tab-active="true"] [data-browser-panel]';
 const ATTENTION_PATTERN =
   /Agent is working in the browser|Agent 正在浏览器中工作/;
-const OPEN_BROWSER_PATTERN = /^(Open browser|打开浏览器)$/;
 
 async function hostApi(host, token, method, urlPath, body) {
   const headers = {
@@ -828,18 +827,11 @@ async function main() {
       await submitViaForm(page, prompt);
     }
 
-    async function waitForAttention(page, timeout = options.timeoutMs) {
-      const notice = page.getByText(ATTENTION_PATTERN).first();
-      await notice.waitFor({ state: "visible", timeout });
-      return notice;
-    }
-
-    async function clickOpenBrowserFromAttention(page) {
-      const button = page
-        .getByRole("button", { name: OPEN_BROWSER_PATTERN })
-        .first();
-      await button.waitFor({ state: "visible", timeout: options.timeoutMs });
-      await button.click();
+    async function browserNoticeCounts(page) {
+      return {
+        legacy: await page.getByText(ATTENTION_PATTERN).count(),
+        inline: await page.getByTestId("browser-inline-notice").count(),
+      };
     }
 
     const prompts = {
@@ -894,7 +886,7 @@ async function main() {
             },
           );
           const sessionId = response.session.session_id;
-          await step("页面显示交接卡片与原因", async () => {
+          await step("会话详情显示交接卡片与原因", async () => {
             const card = page.getByTestId("browser-handoff-card");
             await card.waitFor({ state: "visible", timeout: options.timeoutMs });
             const text = ((await card.textContent()) ?? "").trim();
@@ -1074,7 +1066,7 @@ async function main() {
           await sendPrompt(page, prompts.delayed);
           await delay(150);
           await textbox.fill("我正在输入，不要抢走焦点");
-          await step("等待 Agent 创建浏览器会话但只出现活动提示", async () => {
+          await step("等待 Agent 创建浏览器会话但不抢焦点且不出现提示", async () => {
             const session = await waitForNewSession(
               knownSessions,
               () => true,
@@ -1084,7 +1076,12 @@ async function main() {
               Boolean(session.session_id),
               "Agent did not create a browser session",
             );
-            await waitForAttention(page, 30_000);
+            await delay(1200);
+            const counts = await browserNoticeCounts(page);
+            check(
+              counts.legacy === 0 && counts.inline === 0,
+              "A browser notice appeared while the user was typing",
+            );
             const activePanelCount = await page.locator(ACTIVE_PANEL).count();
             check(
               activePanelCount === 0,
@@ -1097,15 +1094,8 @@ async function main() {
               "Composer draft text was lost while agent browser opened",
             );
             await page.screenshot({
-              path: path.join(activeShotDir, "focus-input-attention.png"),
+              path: path.join(activeShotDir, "focus-input-clean.png"),
             });
-            await clickOpenBrowserFromAttention(page);
-            await waitForActiveBrowserPanel(page);
-            const activeSession = await currentActiveBrowserSessionId(page);
-            check(
-              activeSession === session.session_id,
-              `Opened browser session ${activeSession} did not match ${session.session_id}`,
-            );
           });
         },
       },
@@ -1146,7 +1136,7 @@ async function main() {
                 .click();
             }
           });
-          await step("确认宿主会话仍存活且出现活动提示", async () => {
+          await step("确认宿主会话仍存活且不产生旧提示", async () => {
             await waitForCondition(async () => {
               const current = await api(
                 "GET",
@@ -1157,15 +1147,27 @@ async function main() {
                   item.session_id === sessionId && item.status !== "closed",
               );
             }, "Closing the UI tab closed the host browser session");
-            await waitForAttention(page, 30_000);
-          });
-          await step("Agent 继续完成并可从提示重新打开同一会话", async () => {
-            await waitForThreadIdle(page, options.timeoutMs);
-            await clickOpenBrowserFromAttention(page);
-            await waitForActiveBrowserPanel(page);
+            await delay(800);
+            const counts = await browserNoticeCounts(page);
             check(
-              (await currentActiveBrowserSessionId(page)) === sessionId,
-              "Reopening from attention did not restore the same session",
+              counts.legacy === 0 && counts.inline === 0,
+              "Closing the active agent tab created a browser notice",
+            );
+            check(
+              (await page.locator(ACTIVE_PANEL).count()) === 0,
+              "Closing the active agent tab reopened the browser without a notice",
+            );
+          });
+          await step("Agent 继续完成且标签页保持关闭", async () => {
+            await waitForThreadIdle(page, options.timeoutMs);
+            check(
+              (await page.locator(ACTIVE_PANEL).count()) === 0,
+              "The detached agent tab reopened itself after the task finished",
+            );
+            const counts = await browserNoticeCounts(page);
+            check(
+              counts.legacy === 0 && counts.inline === 0,
+              "A browser notice appeared after the detached task finished",
             );
           });
         },
@@ -1179,7 +1181,7 @@ async function main() {
           await openBrowserPanelManually(page);
           const toggle = page.getByTestId("browser-follow-agent-toggle");
           await toggle.waitFor({ state: "visible", timeout: options.timeoutMs });
-          await step("关闭 Follow Agent 后新会话只出现提示", async () => {
+          await step("关闭 Follow Agent 后新会话不自动打开也不出现提示", async () => {
             if ((await toggle.getAttribute("aria-pressed")) !== "false") {
               await toggle.click();
             }
@@ -1202,13 +1204,18 @@ async function main() {
               Boolean(session.session_id),
               "Agent did not create a browser session with Follow off",
             );
-            await waitForAttention(page, 30_000);
+            await delay(1200);
+            const counts = await browserNoticeCounts(page);
+            check(
+              counts.legacy === 0 && counts.inline === 0,
+              "Follow off created a browser notice in the new thread",
+            );
             check(
               (await page.locator(ACTIVE_PANEL).count()) === 0,
               "Follow off still auto-opened/focused the browser",
             );
             await page.screenshot({
-              path: path.join(activeShotDir, "follow-off-attention.png"),
+              path: path.join(activeShotDir, "follow-off-clean.png"),
             });
           });
           await step("重新开启 Follow Agent 后新会话自动打开一次", async () => {
@@ -1247,7 +1254,7 @@ async function main() {
       },
       makeTwoThreadScenario(
         "cross_thread_hint",
-        "跨对话 Agent 活动提示",
+        "跨对话 Agent 活动不提示、不抢焦点",
         prompts.background,
       ),
       makeTwoThreadScenario(
@@ -1297,34 +1304,42 @@ async function main() {
               return created;
             },
           );
-          await step("对话 A 始终保持选中并出现可点击提示", async () => {
+          await step("对话 A 始终保持选中且不出现任何浏览器提示", async () => {
             await delay(2500);
             check(
               (await currentSelectedThreadId(page)) === threadA,
               "Agent browser activity switched the selected conversation",
             );
-            await waitForAttention(page, 30_000);
+            const counts = await browserNoticeCounts(page);
             check(
-              (await currentSelectedThreadId(page)) === threadA,
-              "Attention notice appeared after an unexpected conversation switch",
+              counts.legacy === 0 && counts.inline === 0,
+              "Thread B browser activity leaked a notice into thread A",
+            );
+            check(
+              (await page.locator(ACTIVE_PANEL).count()) === 0,
+              "Thread B browser activity auto-opened a panel in thread A",
             );
             await page.screenshot({
-              path: path.join(activeShotDir, `${id}-attention.png`),
+              path: path.join(activeShotDir, `${id}-clean.png`),
             });
           });
-          await step("点击提示进入对话 B 并绑定准确会话", async () => {
-            await clickOpenBrowserFromAttention(page);
+          await step("手动进入对话 B 后自动打开并绑定其准确会话", async () => {
+            const cardB = page.locator(
+              `[data-thread-card][data-thread-id="${threadB}"] > button`,
+            );
+            await cardB.waitFor({ state: "visible", timeout: LONG_TIMEOUT });
+            await cardB.click();
             await waitForCondition(
               async () =>
                 (await currentSelectedThreadId(page)) === threadB,
-              "Open browser did not switch to thread B",
+              "Selecting thread B did not switch to it",
             );
-            await waitForActiveBrowserPanel(page);
+            await waitForActiveBrowserPanel(page, options.timeoutMs);
             await waitForCondition(
               async () =>
                 (await currentActiveBrowserSessionId(page)) ===
                 session.session_id,
-              "Opened browser tab was not bound to thread B's session",
+              "Entering thread B did not open its queued browser session",
             );
             await waitForThreadIdle(page, options.timeoutMs);
           });

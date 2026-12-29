@@ -53,6 +53,11 @@ export { BrowserDownloadsDrawer } from "./BrowserDownloadsDrawer";
 export type { BrowserHandoffCardProps } from "./BrowserHandoffCard";
 export { BrowserHandoffCard } from "./BrowserHandoffCard";
 export type {
+  BrowserInlineNoticeProps,
+  BrowserTimelineNotice,
+} from "./BrowserInlineNotice";
+export { BrowserInlineNotice } from "./BrowserInlineNotice";
+export type {
   BrowserOpenUrlRequest,
   BrowserPanelClient,
   BrowserPanelProps,

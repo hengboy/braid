@@ -9,7 +9,6 @@ import {
 import type {
   AllowLocalServerRequest,
   AttachmentInfo,
-  BrowserApproval,
   BrowserDownload,
   BrowserGrabPayload,
   BrowserHandoff,
@@ -70,10 +69,6 @@ import {
   type BrowserGrabHoverStore,
   createBrowserGrabHoverStore,
 } from "./annotate/grab/grab-hover-store";
-import {
-  BrowserApprovalCard,
-  type BrowserApprovalDecision,
-} from "./BrowserApprovalCard";
 import { BrowserAuditDrawer } from "./BrowserAuditDrawer";
 import { BrowserCanvas } from "./BrowserCanvas";
 import { BrowserDownloadsDrawer } from "./BrowserDownloadsDrawer";
@@ -289,9 +284,6 @@ export function BrowserPanel({
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [controlBusy, setControlBusy] = useState(false);
-  const [handoffActionError, setHandoffActionError] = useState<string | null>(
-    null,
-  );
   const [localHumanSessionId, setLocalHumanSessionId] = useState<string | null>(
     null,
   );
@@ -309,11 +301,6 @@ export function BrowserPanel({
   const [restoringMemorySessionId, setRestoringMemorySessionId] = useState<
     string | null
   >(null);
-  const [approvalBusyId, setApprovalBusyId] = useState<string | null>(null);
-  const [approvalError, setApprovalError] = useState<{
-    id: string;
-    message: string;
-  } | null>(null);
   const [screencastActive, setScreencastActive] = useState(false);
   const [linkOpening, setLinkOpening] = useState<string | null>(null);
   const [linkOpenError, setLinkOpenError] = useState<{
@@ -865,10 +852,6 @@ export function BrowserPanel({
   const targetThreadId = threadId ?? activeSession?.thread_id ?? null;
   const activePageUrl = activeSession?.url ?? "";
 
-  useEffect(() => {
-    setHandoffActionError(null);
-  }, [effectiveSessionId]);
-
   // Hydrate subagent-owned sessions quietly so quick-link filtering and
   // agent ownership stay accurate after a fresh mount (the status UI is gone,
   // but backend browser subagent runs still own their exclusive sessions).
@@ -1147,9 +1130,6 @@ export function BrowserPanel({
         case "approval_requested":
         case "approval_resolved":
           store.setBrowserApproval(hostId, message.approval);
-          if (message.type === "approval_requested") {
-            setApprovalError(null);
-          }
           break;
         case "download_updated":
           store.upsertBrowserDownload(hostId, message.download);
@@ -1433,7 +1413,6 @@ export function BrowserPanel({
     }
     controlBusyRef.current = true;
     setControlBusy(true);
-    setHandoffActionError(null);
     try {
       const response = await action();
       store.upsertBrowserSession(hostId, response.session);
@@ -1442,9 +1421,7 @@ export function BrowserPanel({
       }
       return true;
     } catch (error) {
-      const message = errorMessage(error);
-      setHandoffActionError(message);
-      setActionError(message);
+      setActionError(errorMessage(error));
       return false;
     } finally {
       controlBusyRef.current = false;
@@ -1527,30 +1504,6 @@ export function BrowserPanel({
     }
   };
 
-  const cancelHandoff = async () => {
-    const sessionId = activeSession?.session_id;
-    if (!browser || !sessionId || controlBusyRef.current) {
-      return;
-    }
-    const ok = await runHandoffAction(sessionId, () =>
-      browser.cancelHandoff(sessionId, { by: "human" }),
-    );
-    if (ok) {
-      setLocalHumanSessionId((current) =>
-        current === sessionId ? null : current,
-      );
-      store.setBrowserAgentCursor(hostId, sessionId, null);
-    }
-  };
-
-  const extendHandoff = async () => {
-    const sessionId = activeSession?.session_id;
-    if (!browser || !sessionId || controlBusyRef.current) {
-      return;
-    }
-    await runHandoffAction(sessionId, () => browser.extendHandoff(sessionId));
-  };
-
   const resolveBounds =
     useCallback(async (): Promise<BrowserWindowBounds | null> => {
       try {
@@ -1602,31 +1555,6 @@ export function BrowserPanel({
         ? browser.reload(id, { ignoreCache: true })
         : browser.reload(id);
     });
-  };
-
-  const decideApproval = async (
-    approval: BrowserApproval,
-    decision: BrowserApprovalDecision,
-  ) => {
-    if (!browser) {
-      return;
-    }
-    setApprovalBusyId(approval.approval_id);
-    setApprovalError(null);
-    try {
-      const updated = await browser.respondApproval(approval.approval_id, {
-        approved: decision !== "deny",
-        decided_by: decision === "session" ? "human:session" : "human",
-      });
-      store.setBrowserApproval(hostId, updated);
-    } catch (error) {
-      setApprovalError({
-        id: approval.approval_id,
-        message: errorMessage(error),
-      });
-    } finally {
-      setApprovalBusyId(null);
-    }
   };
 
   const revealDownload = async (path: string) => {
@@ -3166,13 +3094,6 @@ export function BrowserPanel({
       void refreshUploads();
     }
   }, [refreshUploads, showDownloadShelf]);
-  const pendingApprovals = Object.values(browserState.approvalsById)
-    .filter(
-      (approval) =>
-        approval.status === "pending" &&
-        approval.session_id === effectiveSessionId,
-    )
-    .sort((left, right) => left.created_at - right.created_at);
   const runtime = browserState.runtimeStatus;
   const runtimeProgress =
     browserState.runtimeProgress ?? runtime?.progress ?? null;
@@ -3477,9 +3398,7 @@ export function BrowserPanel({
             runtimeProgress={runtimeProgress}
             runtimeBusy={runtimeBusy}
             onDownloadRuntime={() => void downloadRuntime()}
-            nativeWindowSupported={nativeWindowSupported}
             onOpenNativeWindow={() => void openNativeWindow()}
-            onReturnControl={() => void returnControl()}
             visible={visible}
           />
         ) : (
@@ -3507,15 +3426,6 @@ export function BrowserPanel({
                       ? () => void takeControl(effectiveSessionId)
                       : undefined
                   }
-                  handoff={activeHandoff}
-                  legacyWaiting={legacyWaiting}
-                  handoffBusy={controlBusy}
-                  handoffError={handoffActionError}
-                  nativeWindowSupported={nativeWindowSupported}
-                  onOpenNativeWindow={() => void openNativeWindow()}
-                  onReturnControl={() => void returnControl()}
-                  onCancelHandoff={() => void cancelHandoff()}
-                  onExtendHandoff={() => void extendHandoff()}
                   interactMode={interactMode}
                   grabHoverStore={grabHoverStore}
                   onGrabHover={(x, y) => handleGrabHover(x, y)}
@@ -3555,18 +3465,11 @@ export function BrowserPanel({
                   streamStatus={streamStatus}
                   controlMode={controlMode}
                   sessionStatus={activeSession?.status}
-                  handoff={activeHandoff}
-                  handoffBusy={controlBusy}
-                  handoffError={handoffActionError}
-                  onCancelHandoff={() => void cancelHandoff()}
-                  onExtendHandoff={() => void extendHandoff()}
                   runtime={runtime}
                   runtimeProgress={runtimeProgress}
                   runtimeBusy={runtimeBusy}
                   onDownloadRuntime={() => void downloadRuntime()}
-                  nativeWindowSupported={nativeWindowSupported}
                   onOpenNativeWindow={() => void openNativeWindow()}
-                  onReturnControl={() => void returnControl()}
                   onImplicitTakeover={
                     effectiveSessionId
                       ? () => void takeControl(effectiveSessionId)
@@ -3793,29 +3696,6 @@ export function BrowserPanel({
                       </div>
                     </CardContent>
                   </Card>
-                </div>
-              ) : null}
-              {pendingApprovals.length > 0 ? (
-                <div className="pointer-events-none absolute inset-x-3 bottom-3 z-20 mx-auto flex max-h-[72%] max-w-md flex-col gap-2 overflow-y-auto">
-                  {pendingApprovals.map((approval) => (
-                    <div
-                      key={approval.approval_id}
-                      className="pointer-events-auto"
-                    >
-                      <BrowserApprovalCard
-                        approval={approval}
-                        busy={approvalBusyId === approval.approval_id}
-                        error={
-                          approvalError?.id === approval.approval_id
-                            ? approvalError.message
-                            : null
-                        }
-                        onDecide={(decision) =>
-                          void decideApproval(approval, decision)
-                        }
-                      />
-                    </div>
-                  ))}
                 </div>
               ) : null}
             </div>

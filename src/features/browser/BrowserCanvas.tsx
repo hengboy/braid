@@ -7,7 +7,6 @@ import type {
 import type {
   BrowserDownloadProgress,
   BrowserGrabRect,
-  BrowserHandoff,
   BrowserRuntimeStatusResponse,
   BrowserSession,
 } from "@braid/protocol-ts";
@@ -46,7 +45,6 @@ import {
 } from "./annotate/annotations/BrowserPageAnnotationOverlay";
 import { BrowserDrawOverlay } from "./annotate/draw/BrowserDrawOverlay";
 import type { BrowserGrabHoverStore } from "./annotate/grab/grab-hover-store";
-import { BrowserHandoffCard } from "./BrowserHandoffCard";
 import type { BrowserAiMode, BrowserControlMode } from "./BrowserToolbar";
 import { formatByteSize } from "./downloads/BrowserDownloadShelf";
 
@@ -56,18 +54,11 @@ export type BrowserCanvasProps = {
   streamStatus?: BrowserStreamStatus;
   controlMode: BrowserControlMode;
   sessionStatus?: BrowserSession["status"];
-  handoff?: BrowserHandoff | null;
-  handoffBusy?: boolean;
-  handoffError?: string | null;
-  onCancelHandoff?: () => void;
-  onExtendHandoff?: () => void;
   runtime?: BrowserRuntimeStatusResponse | null;
   runtimeProgress?: BrowserDownloadProgress | null;
   runtimeBusy?: boolean;
   onDownloadRuntime?: () => void | Promise<void>;
-  nativeWindowSupported?: boolean;
   onOpenNativeWindow: () => void;
-  onReturnControl: () => void;
   onImplicitTakeover?: () => void;
   agentCursor?: BrowserAgentCursorState | null;
   fitWidth?: boolean;
@@ -398,18 +389,11 @@ export function BrowserCanvas({
   streamStatus = "connecting",
   controlMode,
   sessionStatus,
-  handoff = null,
-  handoffBusy = false,
-  handoffError = null,
-  onCancelHandoff,
-  onExtendHandoff,
   runtime = null,
   runtimeProgress = null,
   runtimeBusy = false,
   onDownloadRuntime,
-  nativeWindowSupported = true,
   onOpenNativeWindow,
-  onReturnControl,
   onImplicitTakeover,
   agentCursor = null,
   fitWidth = false,
@@ -907,7 +891,7 @@ export function BrowserCanvas({
 
   useEffect(() => {
     setImeBannerVisible(false);
-  }, [sessionStatus, handoff?.handoff_id, handoff?.status]);
+  }, [sessionStatus]);
 
   useEffect(() => {
     return () => {
@@ -1538,18 +1522,6 @@ export function BrowserCanvas({
           ) : null}
         </div>
       ) : null}
-
-      <BrowserHandoffCard
-        handoff={handoff}
-        legacyWaiting={sessionStatus === "waiting_human"}
-        handoffBusy={handoffBusy}
-        handoffError={handoffError}
-        nativeWindowSupported={nativeWindowSupported}
-        onOpenNativeWindow={onOpenNativeWindow}
-        onReturnControl={onReturnControl}
-        onCancelHandoff={onCancelHandoff}
-        onExtendHandoff={onExtendHandoff}
-      />
 
       {showRuntimeOnboarding ? (
         <div className="absolute inset-0 z-30 flex items-center justify-center overflow-auto bg-surface/95 p-4 backdrop-blur-sm">
