@@ -8,8 +8,8 @@
 use std::collections::HashMap;
 
 use braid_protocol::agent_team::{
-    AgentTeamWorkerDeltaKind, AgentTeamWorkerHotSnapshot, AgentTeamWorkerTurn,
-    AgentTeamWorkerTurnDelta,
+    AgentTeamToolExecutionSummary, AgentTeamToolFailure, AgentTeamWorkerDeltaKind,
+    AgentTeamWorkerHotSnapshot, AgentTeamWorkerTurn, AgentTeamWorkerTurnDelta,
 };
 use braid_protocol::domain::{
     ToolCallCategory, ToolCallMetadata, ToolCallProgress, ToolCallStatus, ToolFileChange, TurnItem,
@@ -29,6 +29,13 @@ const MAX_TOOL_OUTPUT_PREVIEW_BYTES: usize = 64 * 1024;
 const HOT_SNAPSHOT_EVERY_DELTAS: u64 = 8;
 /// Minimum wall-clock interval between streamed hot snapshot broadcasts.
 const HOT_SNAPSHOT_INTERVAL_MS: i64 = 50;
+/// Inline bound for one failed-tool error summary kept on the worker summary.
+const MAX_TOOL_FAILURE_ERROR_CHARS: usize = 512;
+/// Normalized lowercase tool-name tokens that mark an MCP or native evidence tool.
+const EVIDENCE_TOOL_NAME_TOKENS: [&str; 12] = [
+    "read", "search", "grep", "glob", "fetch", "web", "url", "command", "shell", "bash", "list",
+    "query",
+];
 
 /// One active worker turn paired with its in-memory streaming buffer.
 #[derive(Clone, Debug)]
@@ -179,7 +186,7 @@ impl WorkerTurnRuntime {
     ) -> AgentTeamWorkerTurnDelta {
         self.mark_first_token(now);
         self.delta_seq = self.delta_seq.saturating_add(1);
-        self.text.push_str(text);
+        self.append_assistant_text(text, segment_id);
         self.merge_segment_item(TurnItemKind::AssistantText, segment_id, text, now);
         self.recompute_approx_bytes();
         AgentTeamWorkerTurnDelta {
@@ -225,6 +232,23 @@ impl WorkerTurnRuntime {
             status: None,
             done: false,
         }
+    }
+
+    fn append_assistant_text(&mut self, text: &str, segment_id: Option<&str>) {
+        let previous_segment = self
+            .items
+            .iter()
+            .rev()
+            .find(|item| item.kind == TurnItemKind::AssistantText)
+            .and_then(|item| item.segment_id.as_deref());
+        let previous_exists = self
+            .items
+            .iter()
+            .any(|item| item.kind == TurnItemKind::AssistantText);
+        if previous_exists && previous_segment != segment_id {
+            push_message_boundary(&mut self.text);
+        }
+        self.text.push_str(text);
     }
 
     fn merge_segment_item(
@@ -597,6 +621,18 @@ fn placeholder_tool(tool_call_id: &str, now: i64) -> ToolCallProgress {
     }
 }
 
+/// Insert a blank-line message boundary when two assistant messages are joined into one text.
+fn push_message_boundary(text: &mut String) {
+    if text.is_empty() || text.ends_with("\n\n") {
+        return;
+    }
+    if text.ends_with('\n') {
+        text.push('\n');
+    } else {
+        text.push_str("\n\n");
+    }
+}
+
 /// Keep only the newest `max_bytes` of a string on a character boundary.
 fn tail_window(value: &str, max_bytes: usize) -> String {
     if value.len() <= max_bytes {
@@ -607,6 +643,81 @@ fn tail_window(value: &str, max_bytes: usize) -> String {
         start += 1;
     }
     value[start..].to_owned()
+}
+
+/// Summarize failed tool calls and successful evidence tool calls of one worker turn.
+///
+/// Failed calls keep their actual tool name and a bounded inline error summary. Evidence calls are
+/// completed tools whose classified category or normalized lowercase name identifies a read,
+/// search, web, fetch, command or query operation; failed calls never count as evidence.
+pub(crate) fn summarize_tool_execution(
+    tool_calls: &[ToolCallProgress],
+) -> AgentTeamToolExecutionSummary {
+    let mut failed_calls = Vec::new();
+    let mut evidence_count = 0u32;
+    for tool in tool_calls {
+        if tool.status == ToolCallStatus::Failed {
+            failed_calls.push(AgentTeamToolFailure {
+                tool_call_id: tool.tool_call_id.clone(),
+                name: tool.name.clone(),
+                error: failure_error_summary(tool),
+            });
+            continue;
+        }
+        if tool.status == ToolCallStatus::Completed && is_evidence_tool(tool) {
+            evidence_count = evidence_count.saturating_add(1);
+        }
+    }
+    AgentTeamToolExecutionSummary {
+        failed_calls,
+        evidence_count,
+    }
+}
+
+fn is_evidence_tool(tool: &ToolCallProgress) -> bool {
+    if tool.category.is_some_and(|category| {
+        matches!(
+            category,
+            ToolCallCategory::Command
+                | ToolCallCategory::FileRead
+                | ToolCallCategory::FileSearch
+                | ToolCallCategory::WebSearch
+                | ToolCallCategory::WebFetch
+        )
+    }) {
+        return true;
+    }
+    let normalized = tool.name.to_ascii_lowercase();
+    EVIDENCE_TOOL_NAME_TOKENS
+        .iter()
+        .any(|token| normalized.contains(token))
+}
+
+fn failure_error_summary(tool: &ToolCallProgress) -> String {
+    let summary = tool
+        .output_preview
+        .as_deref()
+        .map(str::trim)
+        .filter(|preview| !preview.is_empty())
+        .map(str::to_owned)
+        .or_else(|| tool.exit_code.map(|code| format!("exit code {code}")))
+        .or_else(|| {
+            tool.title
+                .as_deref()
+                .map(str::trim)
+                .filter(|title| !title.is_empty())
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| "tool call failed".to_owned());
+    if summary.chars().count() <= MAX_TOOL_FAILURE_ERROR_CHARS {
+        return summary;
+    }
+    let mut bounded: String = summary
+        .chars()
+        .take(MAX_TOOL_FAILURE_ERROR_CHARS.saturating_sub(1))
+        .collect();
+    bounded.push('…');
+    bounded
 }
 
 /// Collect every changed file reported by completed file-change tool calls, deduplicated by path.
@@ -758,5 +869,173 @@ mod tests {
         assert_eq!(classified.category, ToolCallCategory::FileRead);
         let progress = tool(Some(classified.category), Vec::new());
         assert!(collect_tool_changed_files(&[progress]).is_empty());
+    }
+
+    fn progress(
+        tool_call_id: &str,
+        name: &str,
+        status: ToolCallStatus,
+        category: Option<ToolCallCategory>,
+        output_preview: Option<&str>,
+        exit_code: Option<i32>,
+        title: Option<&str>,
+    ) -> ToolCallProgress {
+        ToolCallProgress {
+            tool_call_id: tool_call_id.to_owned(),
+            name: name.to_owned(),
+            status,
+            output_preview: output_preview.map(str::to_owned),
+            category,
+            exit_code,
+            title: title.map(str::to_owned),
+            ..ToolCallProgress::default()
+        }
+    }
+
+    #[test]
+    fn summarize_tool_execution_records_failed_calls_and_successful_evidence() {
+        let long_error = "错误".repeat(400);
+        let tool_calls = vec![
+            progress(
+                "call-fail-mcp",
+                "mcp__braid-browser__web_search",
+                ToolCallStatus::Failed,
+                None,
+                Some(&long_error),
+                Some(1),
+                None,
+            ),
+            progress(
+                "call-fail-exit",
+                "custom_tool",
+                ToolCallStatus::Failed,
+                None,
+                None,
+                Some(7),
+                Some("Custom failure title"),
+            ),
+            progress(
+                "call-fail-title",
+                "other_tool",
+                ToolCallStatus::Failed,
+                None,
+                None,
+                None,
+                Some("Other failure title"),
+            ),
+            progress(
+                "call-cmd",
+                "bash",
+                ToolCallStatus::Completed,
+                Some(ToolCallCategory::Command),
+                Some("ok"),
+                Some(0),
+                None,
+            ),
+            progress(
+                "call-read",
+                "read",
+                ToolCallStatus::Completed,
+                Some(ToolCallCategory::FileRead),
+                Some("contents"),
+                None,
+                None,
+            ),
+            progress(
+                "call-search",
+                "grep",
+                ToolCallStatus::Completed,
+                Some(ToolCallCategory::FileSearch),
+                Some("matches"),
+                None,
+                None,
+            ),
+            progress(
+                "call-web-search",
+                "web_search",
+                ToolCallStatus::Completed,
+                Some(ToolCallCategory::WebSearch),
+                Some("results"),
+                None,
+                None,
+            ),
+            progress(
+                "call-web-fetch",
+                "web_fetch",
+                ToolCallStatus::Completed,
+                Some(ToolCallCategory::WebFetch),
+                Some("page"),
+                None,
+                None,
+            ),
+            progress(
+                "call-mcp",
+                "mcp__docs__read_file",
+                ToolCallStatus::Completed,
+                None,
+                Some("docs"),
+                None,
+                None,
+            ),
+            progress(
+                "call-edit",
+                "edit",
+                ToolCallStatus::Completed,
+                Some(ToolCallCategory::FileChange),
+                Some("edited"),
+                Some(0),
+                None,
+            ),
+            progress(
+                "call-failed-evidence",
+                "mcp__braid-browser__web_search",
+                ToolCallStatus::Failed,
+                Some(ToolCallCategory::WebSearch),
+                Some("timed out"),
+                None,
+                None,
+            ),
+            progress(
+                "call-cancelled",
+                "read",
+                ToolCallStatus::Cancelled,
+                Some(ToolCallCategory::FileRead),
+                None,
+                None,
+                None,
+            ),
+        ];
+        let summary = summarize_tool_execution(&tool_calls);
+        assert_eq!(summary.failed_calls.len(), 4);
+        assert_eq!(summary.failed_calls[0].tool_call_id, "call-fail-mcp");
+        assert_eq!(
+            summary.failed_calls[0].name,
+            "mcp__braid-browser__web_search"
+        );
+        assert!(summary.failed_calls[0].error.chars().count() <= 512);
+        assert!(summary.failed_calls[0].error.ends_with('…'));
+        assert_eq!(summary.failed_calls[1].error, "exit code 7");
+        assert_eq!(summary.failed_calls[2].error, "Other failure title");
+        assert_eq!(summary.failed_calls[3].error, "timed out");
+        assert_eq!(summary.evidence_count, 6);
+    }
+
+    #[test]
+    fn assistant_text_segment_boundary_separates_new_messages_only() {
+        let mut runtime = WorkerTurnRuntime::new("worker-1", "turn-1", 0);
+        runtime.push_text_delta("hello", Some("s1"), 1);
+        runtime.push_text_delta(" world", Some("s1"), 2);
+        assert_eq!(runtime.text, "hello world");
+        runtime.push_text_delta("next", Some("s2"), 3);
+        assert_eq!(runtime.text, "hello world\n\nnext");
+        runtime.push_text_delta(" more", Some("s2"), 4);
+        assert_eq!(runtime.text, "hello world\n\nnext more");
+        runtime.push_text_delta("tail", Some("s3"), 5);
+        assert_eq!(runtime.text, "hello world\n\nnext more\n\ntail");
+
+        let mut newline_runtime = WorkerTurnRuntime::new("worker-1", "turn-2", 0);
+        newline_runtime.push_text_delta("line\n", Some("a"), 1);
+        newline_runtime.push_text_delta("next", Some("b"), 2);
+        assert_eq!(newline_runtime.text, "line\n\nnext");
     }
 }

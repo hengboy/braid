@@ -10,22 +10,23 @@ use braid_core::blob_store::BlobStore;
 use braid_core::error::CoreError;
 use braid_core::ports::{
     CheckpointDeletion, CheckpointRequest, CheckpointRestoreOutcome, CheckpointRestoreRequest,
-    CheckpointSnapshot, GitWorkspacePort, PortError, ProviderAdapter, ProviderRegistry,
-    WorktreeCheckout, WorktreeFinishOutcome, WorktreeFinishRequest, WorktreeMergeOutcome,
-    WorktreeMergeRequest, WorktreeReopenOutcome, WorktreeReopenRequest, WorktreeRequest,
+    CheckpointSnapshot, GitWorkspacePort, NormalizedAgentEvent, PortError, ProviderAdapter,
+    ProviderRegistry, WorktreeCheckout, WorktreeFinishOutcome, WorktreeFinishRequest,
+    WorktreeMergeOutcome, WorktreeMergeRequest, WorktreeReopenOutcome, WorktreeReopenRequest,
+    WorktreeRequest,
 };
 use braid_core::runtime::{Runtime, RuntimeConfig, RuntimeHandle, RuntimePorts};
 use braid_core::storage::{Storage, StorageConfig};
 use braid_core::testing::{MockProvider, MockRegistry, MockTurnScript};
 use braid_protocol::agent_team::{
     AgentTeamIsolationMode, AgentTeamPermissionPolicy, AgentTeamTaskPacket, AgentTeamTriggerSource,
-    AgentTeamWorkerItemKind, AgentTeamWorkerStatus, AgentTeamWorkerSummary,
+    AgentTeamVerdict, AgentTeamWorkerItemKind, AgentTeamWorkerStatus, AgentTeamWorkerSummary,
     AgentTeamWorktreeMergeState,
 };
 use braid_protocol::domain::{
     ApprovalDecision, ApprovalKind, ApprovalOutcome, ApprovalRequest, ApprovalStatus,
-    DeliveryIntent, DispatchMode, InteractionMode, PermissionMode, ServerEvent, TurnOrigin,
-    TurnStatus, UserMessage,
+    DeliveryIntent, DispatchMode, InteractionMode, PermissionMode, ServerEvent, ToolCallStatus,
+    TurnOrigin, TurnStatus, UserMessage,
 };
 use braid_protocol::error::ErrorCode;
 use braid_protocol::host::ProviderCapabilities;
@@ -364,6 +365,28 @@ fn gated_script() -> MockTurnScript {
         gate_start: true,
         ..Default::default()
     }
+}
+
+fn report_script(report: &str) -> MockTurnScript {
+    MockTurnScript {
+        events: vec![
+            NormalizedAgentEvent::TextDelta {
+                text: report.to_owned(),
+                segment_id: None,
+            },
+            NormalizedAgentEvent::TurnCompleted { usage: None },
+        ],
+        ..Default::default()
+    }
+}
+
+fn complete_report(verdict: &str, summary: &str) -> String {
+    format!(
+        "**Status**: {verdict}\n**Summary**: {summary}\n**Evidence**: \
+         `cargo test -p braid-core --test agent_team_runtime_tests` passed at \
+         crates/braid-core/tests/agent_team_runtime_tests.rs:2300\n\
+         **Open items**: none\n\nVERDICT: {verdict}"
+    )
 }
 
 fn approval_decision(outcome: ApprovalOutcome) -> ApprovalDecision {
@@ -1322,6 +1345,7 @@ fn seeded_run(
         total_usage: None,
         changed_files: Vec::new(),
         verification_results: Vec::new(),
+        tool_execution: Default::default(),
         routing_note: None,
         review_round: 0,
         summarized_to_lead: false,
@@ -2264,7 +2288,8 @@ async fn root_completion_auto_feedback_starts_idle_directed_wake_turn() {
     let rig = Rig::new(tempfile::tempdir().expect("tempdir"), vec![alpha.clone()]).await;
     enable_auto_feedback(&rig).await;
     let mut events = rig.handle.events();
-    alpha.queue_turn(MockTurnScript::default());
+    let report = complete_report("done", "map the codebase");
+    alpha.queue_turn(report_script(&report));
     alpha.queue_turn(gated_script());
 
     let response = rig
@@ -2298,7 +2323,9 @@ async fn root_completion_auto_feedback_starts_idle_directed_wake_turn() {
         .await
         .expect("run completes");
     assert_eq!(finished[0].status, AgentTeamWorkerStatus::Completed);
-    assert_eq!(finished[0].result_summary.as_deref(), Some("ok"));
+    assert_eq!(finished[0].result_summary.as_deref(), Some(report.as_str()));
+    assert_eq!(finished[0].reported_verdict, Some(AgentTeamVerdict::Done));
+    assert_eq!(finished[0].verdict, Some(AgentTeamVerdict::Done));
 
     let stored = rig
         .storage
@@ -2331,14 +2358,46 @@ async fn root_completion_auto_feedback_starts_idle_directed_wake_turn() {
     assert!(wake_turn.user_message.text.contains("Agent: scout"));
     assert!(wake_turn.user_message.text.contains("Provider: alpha / m"));
     assert!(wake_turn.user_message.text.contains("Status: completed"));
-    assert!(wake_turn.user_message.text.contains("Verdict: done"));
+    assert!(
+        wake_turn
+            .user_message
+            .text
+            .contains("Reported verdict: done")
+    );
+    assert!(wake_turn.user_message.text.contains("Host verdict: done"));
     assert!(
         wake_turn
             .user_message
             .text
             .contains("Goal: map the codebase")
     );
-    assert!(wake_turn.user_message.text.contains("> ok"));
+    assert!(wake_turn.user_message.text.contains("> **Status**: done"));
+    assert!(
+        wake_turn
+            .user_message
+            .text
+            .contains("Verification results: none")
+    );
+    assert!(
+        wake_turn
+            .user_message
+            .text
+            .contains("Failed tool calls: none")
+    );
+    assert!(
+        wake_turn
+            .user_message
+            .text
+            .contains("Evidence present: yes")
+    );
+    assert!(
+        wake_turn
+            .user_message
+            .text
+            .contains("Successful evidence tool count: 0")
+    );
+    assert!(wake_turn.user_message.text.contains("unverified material"));
+    assert!(wake_turn.user_message.text.contains("read-only checks"));
     assert!(
         wake_turn
             .user_message
@@ -2401,6 +2460,424 @@ async fn root_completion_auto_feedback_starts_idle_directed_wake_turn() {
     .await;
 
     alpha.release_start();
+    rig.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn failed_mcp_tool_with_missing_evidence_feedback_reports_failure_and_verdicts() {
+    let alpha = provider();
+    let rig = Rig::new(tempfile::tempdir().expect("tempdir"), vec![alpha.clone()]).await;
+    enable_auto_feedback(&rig).await;
+    let report =
+        "**Status**: done\n**Summary**: searched the docs\n**Open items**: none\n\nVERDICT: done";
+    alpha.queue_turn(MockTurnScript {
+        events: vec![
+            NormalizedAgentEvent::ToolStarted {
+                tool_call_id: "call-fail-1".to_owned(),
+                name: "mcp__braid-browser__web_search".to_owned(),
+                input: json!({ "query": "worker results" }),
+            },
+            NormalizedAgentEvent::ToolCompleted {
+                tool_call_id: "call-fail-1".to_owned(),
+                status: ToolCallStatus::Failed,
+                output_preview: Some("Error: upstream timeout".to_owned()),
+                exit_code: None,
+                metadata: None,
+            },
+            NormalizedAgentEvent::TextDelta {
+                text: report.to_owned(),
+                segment_id: None,
+            },
+            NormalizedAgentEvent::TurnCompleted { usage: None },
+        ],
+        ..Default::default()
+    });
+    let response = rig
+        .submit(
+            "spawn-failed-mcp",
+            spawn_command(
+                &rig.thread_id,
+                vec![target(
+                    Some("scout"),
+                    Some("alpha"),
+                    Some("m"),
+                    None,
+                    "search docs",
+                )],
+            ),
+        )
+        .await;
+    assert_eq!(response.status, CommandStatus::Accepted);
+    let run = spawn_result(&response).workers.remove(0);
+    let finished = rig
+        .handle
+        .wait_agent_team_workers(
+            &rig.thread_id,
+            std::slice::from_ref(&run.worker_id),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("worker completes")
+        .remove(0);
+    assert_eq!(finished.status, AgentTeamWorkerStatus::Completed);
+    assert_eq!(finished.reported_verdict, Some(AgentTeamVerdict::Done));
+    assert_eq!(finished.verdict, Some(AgentTeamVerdict::Gap));
+    assert_eq!(finished.tool_execution.failed_calls.len(), 1);
+    assert_eq!(
+        finished.tool_execution.failed_calls[0].tool_call_id,
+        "call-fail-1"
+    );
+    assert_eq!(
+        finished.tool_execution.failed_calls[0].name,
+        "mcp__braid-browser__web_search"
+    );
+    assert!(
+        finished.tool_execution.failed_calls[0]
+            .error
+            .contains("upstream timeout")
+    );
+    assert_eq!(finished.tool_execution.evidence_count, 0);
+    let stored = rig
+        .storage
+        .get_agent_team_worker(&run.worker_id)
+        .await
+        .expect("lookup")
+        .expect("worker");
+    assert_eq!(stored.tool_execution, finished.tool_execution);
+
+    let wake_turn = directed_wake_turns(&rig)
+        .await
+        .into_iter()
+        .next()
+        .expect("directed wake");
+    let feedback = &wake_turn.user_message.text;
+    assert!(feedback.contains("Reported verdict: done"), "{feedback}");
+    assert!(feedback.contains("Host verdict: gap"), "{feedback}");
+    assert!(feedback.contains("Failed tool calls:"), "{feedback}");
+    assert!(
+        feedback.contains("`mcp__braid-browser__web_search` (call-fail-1)"),
+        "{feedback}"
+    );
+    assert!(feedback.contains("upstream timeout"), "{feedback}");
+    assert!(feedback.contains("Evidence present: no"), "{feedback}");
+    assert!(
+        feedback.contains("Successful evidence tool count: 0"),
+        "{feedback}"
+    );
+    assert!(
+        feedback.contains("Verification results: none"),
+        "{feedback}"
+    );
+    rig.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn manual_handoff_includes_trust_fields_failed_tool_and_unverified_instruction() {
+    let alpha = provider();
+    let rig = Rig::new(tempfile::tempdir().expect("tempdir"), vec![alpha.clone()]).await;
+    let report = "**Status**: done\n**Summary**: searched the docs\n**Evidence**: looks good 1\n\
+                  **Open items**: none\n\nVERDICT: done";
+    alpha.queue_turn(MockTurnScript {
+        events: vec![
+            NormalizedAgentEvent::ToolStarted {
+                tool_call_id: "call-fail-1".to_owned(),
+                name: "mcp__braid-browser__web_search".to_owned(),
+                input: json!({ "query": "worker results" }),
+            },
+            NormalizedAgentEvent::ToolCompleted {
+                tool_call_id: "call-fail-1".to_owned(),
+                status: ToolCallStatus::Failed,
+                output_preview: Some("Error: upstream timeout".to_owned()),
+                exit_code: None,
+                metadata: None,
+            },
+            NormalizedAgentEvent::TextDelta {
+                text: report.to_owned(),
+                segment_id: None,
+            },
+            NormalizedAgentEvent::TurnCompleted { usage: None },
+        ],
+        ..Default::default()
+    });
+    let mut worker_target = target(Some("scout"), Some("alpha"), Some("m"), None, "search docs");
+    worker_target.auto_feedback = Some(false);
+    let response = rig
+        .submit(
+            "spawn-handoff-failed-tool",
+            spawn_command(&rig.thread_id, vec![worker_target]),
+        )
+        .await;
+    assert_eq!(response.status, CommandStatus::Accepted);
+    let run = spawn_result(&response).workers.remove(0);
+    assert!(!run.auto_feedback);
+    let finished = rig
+        .handle
+        .wait_agent_team_workers(
+            &rig.thread_id,
+            std::slice::from_ref(&run.worker_id),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("worker completes")
+        .remove(0);
+    assert_eq!(finished.status, AgentTeamWorkerStatus::Completed);
+    assert_eq!(finished.reported_verdict, Some(AgentTeamVerdict::Done));
+    assert_eq!(finished.verdict, Some(AgentTeamVerdict::Gap));
+    assert_eq!(finished.tool_execution.failed_calls.len(), 1);
+    assert!(directed_wake_turns(&rig).await.is_empty());
+
+    let handoff = rig
+        .submit(
+            "handoff-failed-tool",
+            Command::AgentTeamWorkerHandoff(AgentTeamWorkerHandoffParams {
+                thread_id: rig.thread_id.clone(),
+                worker_id: run.worker_id.clone(),
+                note: Some("review failure".to_owned()),
+            }),
+        )
+        .await;
+    assert_eq!(handoff.status, CommandStatus::Accepted);
+    let turns = rig.storage.list_turns(&rig.thread_id).await.expect("turns");
+    let handoff_turn = turns
+        .iter()
+        .find(|turn| turn.user_message.text.contains("[Agent Team handoff:"))
+        .expect("handoff lead turn");
+    let message = &handoff_turn.user_message.text;
+    assert!(message.contains("Status: completed"), "{message}");
+    assert!(message.contains("Reported verdict: done"), "{message}");
+    assert!(message.contains("Host verdict: gap"), "{message}");
+    assert!(
+        message.contains("> **Summary**: searched the docs"),
+        "{message}"
+    );
+    assert!(message.contains("Note: review failure"), "{message}");
+    assert!(message.contains("Verification results: none"), "{message}");
+    assert!(message.contains("Failed tool calls:"), "{message}");
+    assert!(
+        message.contains("`mcp__braid-browser__web_search` (call-fail-1)"),
+        "{message}"
+    );
+    assert!(message.contains("upstream timeout"), "{message}");
+    assert!(message.contains("Evidence present: no"), "{message}");
+    assert!(
+        message.contains("Successful evidence tool count: 0"),
+        "{message}"
+    );
+    assert!(message.contains("unverified material"), "{message}");
+    assert!(message.contains("read-only checks"), "{message}");
+    assert!(message.contains("wait for user confirmation"), "{message}");
+    assert!(
+        message.contains("Do not") && message.contains("follow-up work"),
+        "{message}"
+    );
+    rig.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn failed_verification_feedback_shows_reported_and_host_blocked_verdicts() {
+    let alpha = provider();
+    let rig = Rig::new(tempfile::tempdir().expect("tempdir"), vec![alpha.clone()]).await;
+    enable_auto_feedback(&rig).await;
+    let report = complete_report("done", "verify failure");
+    alpha.queue_turn(report_script(&report));
+    let mut worker_target = target(
+        Some("scout"),
+        Some("alpha"),
+        Some("m"),
+        Some(AgentTeamPermissionPolicy::ReadOnly),
+        "verify failure feedback",
+    );
+    worker_target.task_packet.verify_commands = vec!["exit 3".to_owned()];
+    let response = rig
+        .submit(
+            "spawn-feedback-blocked",
+            spawn_command(&rig.thread_id, vec![worker_target]),
+        )
+        .await;
+    assert_eq!(response.status, CommandStatus::Accepted);
+    let run = spawn_result(&response).workers.remove(0);
+    let finished = rig
+        .handle
+        .wait_agent_team_workers(
+            &rig.thread_id,
+            std::slice::from_ref(&run.worker_id),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("worker completes")
+        .remove(0);
+    assert_eq!(finished.reported_verdict, Some(AgentTeamVerdict::Done));
+    assert_eq!(finished.verdict, Some(AgentTeamVerdict::Blocked));
+
+    let wake_turn = directed_wake_turns(&rig)
+        .await
+        .into_iter()
+        .next()
+        .expect("directed wake");
+    let feedback = &wake_turn.user_message.text;
+    assert!(feedback.contains("Reported verdict: done"), "{feedback}");
+    assert!(feedback.contains("Host verdict: blocked"), "{feedback}");
+    assert!(feedback.contains("Verification results:"), "{feedback}");
+    assert!(feedback.contains("`exit 3`: fail"), "{feedback}");
+    assert!(feedback.contains("exit 3"), "{feedback}");
+    assert!(feedback.contains("Evidence present: yes"), "{feedback}");
+    assert!(feedback.contains("Failed tool calls: none"), "{feedback}");
+    rig.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn complete_report_with_successful_evidence_tool_and_failed_tool_keeps_done() {
+    let alpha = provider();
+    let rig = Rig::new(tempfile::tempdir().expect("tempdir"), vec![alpha.clone()]).await;
+    enable_auto_feedback(&rig).await;
+    let report = complete_report("done", "read the spec and verified");
+    alpha.queue_turn(MockTurnScript {
+        events: vec![
+            NormalizedAgentEvent::ToolStarted {
+                tool_call_id: "call-fail".to_owned(),
+                name: "mcp__braid-browser__web_search".to_owned(),
+                input: json!({ "query": "spec" }),
+            },
+            NormalizedAgentEvent::ToolCompleted {
+                tool_call_id: "call-fail".to_owned(),
+                status: ToolCallStatus::Failed,
+                output_preview: Some("search timed out".to_owned()),
+                exit_code: None,
+                metadata: None,
+            },
+            NormalizedAgentEvent::ToolStarted {
+                tool_call_id: "call-read".to_owned(),
+                name: "read".to_owned(),
+                input: json!({ "path": "docs/spec.md" }),
+            },
+            NormalizedAgentEvent::ToolCompleted {
+                tool_call_id: "call-read".to_owned(),
+                status: ToolCallStatus::Completed,
+                output_preview: Some("spec contents".to_owned()),
+                exit_code: Some(0),
+                metadata: None,
+            },
+            NormalizedAgentEvent::TextDelta {
+                text: report.to_owned(),
+                segment_id: None,
+            },
+            NormalizedAgentEvent::TurnCompleted { usage: None },
+        ],
+        ..Default::default()
+    });
+    let response = rig
+        .submit(
+            "spawn-complete-report",
+            spawn_command(
+                &rig.thread_id,
+                vec![target(
+                    Some("scout"),
+                    Some("alpha"),
+                    Some("m"),
+                    None,
+                    "read spec",
+                )],
+            ),
+        )
+        .await;
+    assert_eq!(response.status, CommandStatus::Accepted);
+    let run = spawn_result(&response).workers.remove(0);
+    let finished = rig
+        .handle
+        .wait_agent_team_workers(
+            &rig.thread_id,
+            std::slice::from_ref(&run.worker_id),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("worker completes")
+        .remove(0);
+    assert_eq!(finished.reported_verdict, Some(AgentTeamVerdict::Done));
+    assert_eq!(finished.verdict, Some(AgentTeamVerdict::Done));
+    assert_eq!(finished.tool_execution.failed_calls.len(), 1);
+    assert_eq!(finished.tool_execution.evidence_count, 1);
+
+    let wake_turn = directed_wake_turns(&rig)
+        .await
+        .into_iter()
+        .next()
+        .expect("directed wake");
+    let feedback = &wake_turn.user_message.text;
+    assert!(feedback.contains("Reported verdict: done"), "{feedback}");
+    assert!(feedback.contains("Host verdict: done"), "{feedback}");
+    assert!(feedback.contains("Evidence present: yes"), "{feedback}");
+    assert!(
+        feedback.contains("Successful evidence tool count: 1"),
+        "{feedback}"
+    );
+    assert!(feedback.contains("Failed tool calls:"), "{feedback}");
+    assert!(feedback.contains("search timed out"), "{feedback}");
+    rig.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn failed_worker_feedback_keeps_error_fields_and_verdict_lines() {
+    let alpha = provider();
+    let rig = Rig::new(tempfile::tempdir().expect("tempdir"), vec![alpha.clone()]).await;
+    enable_auto_feedback(&rig).await;
+    alpha.queue_turn(MockTurnScript {
+        fail: Some(("provider_error".to_owned(), "provider exploded".to_owned())),
+        ..Default::default()
+    });
+    let response = rig
+        .submit(
+            "spawn-failed-worker",
+            spawn_command(
+                &rig.thread_id,
+                vec![target(
+                    Some("scout"),
+                    Some("alpha"),
+                    Some("m"),
+                    None,
+                    "failing goal",
+                )],
+            ),
+        )
+        .await;
+    assert_eq!(response.status, CommandStatus::Accepted);
+    let run = spawn_result(&response).workers.remove(0);
+    let finished = rig
+        .handle
+        .wait_agent_team_workers(
+            &rig.thread_id,
+            std::slice::from_ref(&run.worker_id),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("worker terminal")
+        .remove(0);
+    assert_eq!(finished.status, AgentTeamWorkerStatus::Failed);
+    assert_eq!(finished.error_code.as_deref(), Some("provider_error"));
+    assert_eq!(finished.error_message.as_deref(), Some("provider exploded"));
+
+    let wake_turn = directed_wake_turns(&rig)
+        .await
+        .into_iter()
+        .next()
+        .expect("directed wake");
+    let feedback = &wake_turn.user_message.text;
+    assert!(feedback.contains("Status: failed"), "{feedback}");
+    assert!(feedback.contains("Reported verdict: none"), "{feedback}");
+    assert!(feedback.contains("Host verdict: none"), "{feedback}");
+    assert!(
+        feedback.contains("Error code: provider_error"),
+        "{feedback}"
+    );
+    assert!(
+        feedback.contains("Error message: provider exploded"),
+        "{feedback}"
+    );
+    assert!(feedback.contains("Evidence present: no"), "{feedback}");
+    assert!(feedback.contains("Failed tool calls: none"), "{feedback}");
+    assert!(
+        feedback.contains("Verification results: none"),
+        "{feedback}"
+    );
     rig.handle.shutdown().await;
 }
 

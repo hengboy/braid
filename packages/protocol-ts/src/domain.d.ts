@@ -266,6 +266,16 @@ attachment_ids: Array<string>,
 workspace_from_worker_id?: string | null, };
 
 /**
+ * Deterministic summary of failed tool calls and successful evidence tool calls.
+ */
+export type AgentTeamToolExecutionSummary = { failed_calls: Array<AgentTeamToolFailure>, evidence_count: number, };
+
+/**
+ * One failed tool call recorded for an Agent Worker turn.
+ */
+export type AgentTeamToolFailure = { tool_call_id: string, name: string, error: string, };
+
+/**
  * Origin that initiated an Agent Worker.
  */
 export type AgentTeamTriggerSource = "lead_mcp" | "user_mention" | "cross_review" | "playbook" | "unknown";
@@ -329,6 +339,10 @@ total_usage?: TurnUsage | null, changed_files: Array<ToolFileChange>,
  * Deterministic verification gate results recorded by the host.
  */
 verification_results: Array<AgentTeamVerificationResult>, 
+/**
+ * Deterministic summary of failed tool calls and successful evidence tool calls.
+ */
+tool_execution?: AgentTeamToolExecutionSummary, 
 /**
  * Persisted heterogeneous routing explanation when a provider was switched.
  */

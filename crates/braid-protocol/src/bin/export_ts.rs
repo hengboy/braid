@@ -278,6 +278,8 @@ fn domain_module(cfg: &Config) -> String {
         chunk::<AgentTeamPlaybookStageStatus>(cfg),
         chunk::<AgentTeamPolicy>(cfg),
         chunk::<AgentTeamTaskPacket>(cfg),
+        chunk::<AgentTeamToolExecutionSummary>(cfg),
+        chunk::<AgentTeamToolFailure>(cfg),
         chunk::<AgentTeamTriggerSource>(cfg),
         chunk::<AgentTeamVerdict>(cfg),
         chunk::<AgentTeamVerificationResult>(cfg),

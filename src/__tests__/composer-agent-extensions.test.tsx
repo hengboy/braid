@@ -1762,6 +1762,9 @@ describe("composer quick dispatch drafts", () => {
     const composer = screen.getByLabelText("Message");
 
     await user.type(composer, "please ask @implementer to review");
+    expect(
+      await screen.findByTestId("composer-agent-team-inline-hint"),
+    ).toBeVisible();
     await user.keyboard("{Escape}");
     await user.keyboard("{Enter}");
 
@@ -1769,6 +1772,109 @@ describe("composer quick dispatch drafts", () => {
     const draft = onSubmit.mock.calls[0]?.[0] as ComposerDraft;
     expect(draft.text).toBe("please ask @implementer to review");
     expect(draft.agentTeamDispatch).toBeUndefined();
+  });
+
+  it("dispatches same-line multiple agent mentions as sibling targets with split goals", async () => {
+    const user = userEvent.setup();
+    const { onSubmit } = renderComposer({
+      agentTeamAgents: defaultAgents,
+      agentTeamPlaybooks: defaultPlaybooks,
+      agentTeamWorkers: [workerFixture()],
+    });
+    const composer = screen.getByLabelText("Message");
+
+    await user.click(composer);
+    await user.keyboard("@scout audit repo @implementer fix tests");
+    await user.keyboard("{Escape}{Enter}");
+
+    await waitFor(() => expect(onSubmit).toHaveBeenCalled());
+    const draft = onSubmit.mock.calls[0]?.[0] as ComposerDraft;
+    const dispatch = draft.agentTeamDispatch;
+    expect(dispatch?.kind).toBe("spawn");
+    if (dispatch?.kind !== "spawn") {
+      return;
+    }
+    expect(dispatch.targets).toHaveLength(2);
+    expect(dispatch.targets[0]).toMatchObject({
+      agent_id: "scout",
+      permission_policy: "read_only",
+      isolation_mode: "shared_read",
+      task_packet: expect.objectContaining({ goal: "audit repo" }),
+    });
+    expect(dispatch.targets[1]).toMatchObject({
+      agent_id: "implementer",
+      permission_policy: "isolated_write",
+      isolation_mode: "isolated_worktree",
+      task_packet: expect.objectContaining({ goal: "fix tests" }),
+    });
+    expect(dispatch.targets[0]?.task_packet.goal).not.toContain("@implementer");
+    expect(dispatch.targets[0]?.task_packet.goal).not.toContain("fix tests");
+    expect(draft.agentTeamTargets).toHaveLength(2);
+  });
+
+  it("dispatches multi-line agent mentions as sibling targets", async () => {
+    const user = userEvent.setup();
+    const { onSubmit } = renderComposer({
+      agentTeamAgents: defaultAgents,
+      agentTeamPlaybooks: defaultPlaybooks,
+    });
+    const composer = screen.getByLabelText("Message");
+
+    await user.click(composer);
+    await user.type(composer, "@scout audit repo");
+    await user.keyboard("{Shift>}{Enter}{/Shift}");
+    await user.type(composer, "@implementer fix tests");
+    await user.keyboard("{Escape}{Enter}");
+
+    await waitFor(() => expect(onSubmit).toHaveBeenCalled());
+    const draft = onSubmit.mock.calls[0]?.[0] as ComposerDraft;
+    const dispatch = draft.agentTeamDispatch;
+    expect(dispatch?.kind).toBe("spawn");
+    if (dispatch?.kind !== "spawn") {
+      return;
+    }
+    expect(dispatch.targets.map((target) => target.agent_id)).toEqual([
+      "scout",
+      "implementer",
+    ]);
+    expect(dispatch.targets.map((target) => target.task_packet.goal)).toEqual([
+      "audit repo",
+      "fix tests",
+    ]);
+  });
+
+  it("blocks mixed agent and playbook targets with a visible validation error", async () => {
+    const user = userEvent.setup();
+    const { onSubmit } = renderComposer({
+      agentTeamAgents: defaultAgents,
+      agentTeamPlaybooks: defaultPlaybooks,
+    });
+    const composer = screen.getByLabelText("Message");
+
+    await user.type(composer, "@scout audit repo @feature-flow ship it");
+    await user.keyboard("{Escape}");
+    expect(
+      await screen.findByTestId("composer-agent-team-dispatch-error"),
+    ).toBeVisible();
+    await user.keyboard("{Enter}");
+    expect(onSubmit).not.toHaveBeenCalled();
+  });
+
+  it("blocks a line-start worker mixed with agent targets", async () => {
+    const user = userEvent.setup();
+    const { onSubmit } = renderComposer({
+      agentTeamAgents: defaultAgents,
+      agentTeamWorkers: [workerFixture()],
+      initialInput: {
+        text: "@worker:impl-2 keep going\n@implementer fix tests",
+      },
+    });
+    expect(
+      await screen.findByTestId("composer-agent-team-dispatch-error"),
+    ).toBeVisible();
+    await user.click(screen.getByLabelText("Message"));
+    await user.keyboard("{Escape}{Enter}");
+    expect(onSubmit).not.toHaveBeenCalled();
   });
 
   it("routes line-start playbook and worker mentions directly", async () => {

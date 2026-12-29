@@ -1256,8 +1256,8 @@ async fn legacy_turn_outputs_decode_as_empty_and_migration_survives_reopen() {
         .await
         .expect("applied migration count");
     assert_eq!(
-        applied, 43,
-        "all forty-three migrations must be recorded once"
+        applied, 45,
+        "all forty-five migrations must be recorded once"
     );
     let versions = second
         .read_string_column("SELECT version FROM _sqlx_migrations ORDER BY version")
@@ -1308,9 +1308,11 @@ async fn legacy_turn_outputs_decode_as_empty_and_migration_survives_reopen() {
             "40".to_string(),
             "41".to_string(),
             "42".to_string(),
-            "43".to_string()
+            "43".to_string(),
+            "44".to_string(),
+            "45".to_string()
         ],
-        "all forty-three migrations must be recorded once"
+        "all forty-five migrations must be recorded once"
     );
 
     let decoded = second
@@ -1757,8 +1759,8 @@ async fn migration_0003_adds_all_phase2_schema_objects() {
             .read_scalar_i64("SELECT COUNT(*) FROM _sqlx_migrations WHERE success = 1")
             .await
             .expect("migration count"),
-        43,
-        "all forty-three migrations must be recorded"
+        45,
+        "all forty-five migrations must be recorded"
     );
 }
 
@@ -4062,6 +4064,7 @@ async fn migration_0043_renames_agent_team_storage_and_adds_v5_columns() {
         "total_usage_json",
         "routing_note",
         "verification_results_json",
+        "tool_execution_json",
         "playbook_run_id",
         "turn_count",
         "consumed_by_wait",

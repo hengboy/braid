@@ -174,6 +174,44 @@ function controlSuccess(requestId, response) {
 async function runFirstTurn() {
   emit({ type: "system", subtype: "init", session_id: SESSION, model: "claude-fake" });
 
+  if (process.env.FAKE_CLAUDE_MULTI_MESSAGE_DELTAS === "1") {
+    // Two assistant messages whose content block indexes both restart at zero, each announced by
+    // its own `message_start`; the adapter must scope segment ids to the message id.
+    for (const [messageId, text] of [
+      ["msg-1", "narration "],
+      ["msg-2", "final report"],
+    ]) {
+      emit({
+        type: "stream_event",
+        event: {
+          type: "message_start",
+          message: { id: messageId, role: "assistant", content: [] },
+        },
+        session_id: SESSION,
+      });
+      emit({
+        type: "stream_event",
+        event: {
+          type: "content_block_delta",
+          index: 0,
+          delta: { type: "text_delta", text },
+        },
+        session_id: SESSION,
+      });
+      emit({
+        type: "assistant",
+        message: {
+          id: messageId,
+          role: "assistant",
+          content: [{ type: "text", text }],
+        },
+        session_id: SESSION,
+      });
+    }
+    emit(successResult());
+    return;
+  }
+
   if (process.env.FAKE_CLAUDE_DELTAS === "1") {
     // Two partial thinking chunks are followed by a final assistant block with the exact same
     // thinking text. A correct adapter must stream each distinct chunk once, not repeat the

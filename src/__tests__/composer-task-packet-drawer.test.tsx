@@ -342,6 +342,7 @@ describe("ComposerTaskPacketDrawer", () => {
 
     const capsule = await screen.findByTestId("task-packet-capsule");
     expect(capsule).toHaveTextContent("Dispatch to @reviewer");
+    expect(screen.queryByTestId("task-packet-shared-note")).toBeNull();
     expect(screen.queryByTestId("task-packet-drawer")).toBeNull();
 
     await user.click(capsule);
@@ -478,8 +479,56 @@ describe("ComposerTaskPacketDrawer", () => {
       />,
     );
     expect(screen.queryByTestId("composer-task-packet")).toBeNull();
+    expect(
+      await screen.findByTestId("composer-agent-team-inline-hint"),
+    ).toBeVisible();
     await user.click(screen.getByLabelText("Message"));
     expect(screen.queryByTestId("composer-task-packet")).toBeNull();
+  });
+
+  it("marks multi-target task packet settings as shared and resolves each target isolation", async () => {
+    const user = userEvent.setup();
+    const { onSubmit } = renderDrawerComposer({
+      text: "@scout audit repo @implementer fix tests",
+    });
+    const capsule = await screen.findByTestId("task-packet-capsule");
+    expect(capsule).toHaveTextContent("Dispatch to @scout, @implementer");
+    const sharedNote = screen.getByTestId("task-packet-shared-note");
+    expect(sharedNote).toBeVisible();
+    expect(sharedNote).toHaveTextContent(
+      "Shared settings apply to all 2 targets",
+    );
+    expect(sharedNote).toHaveTextContent("@scout");
+    expect(sharedNote).toHaveTextContent("@implementer");
+
+    await user.click(capsule);
+    const drawer = await screen.findByRole("dialog", { name: "Task Packet" });
+    expect(within(drawer).getByLabelText("Isolation mode")).toHaveValue("");
+    expect(sharedNote).toBeVisible();
+
+    const composer = screen.getByLabelText("Message");
+    await user.click(composer);
+    await user.keyboard("{Escape}{Enter}");
+    await waitFor(() => expect(onSubmit).toHaveBeenCalled());
+    const draft = onSubmit.mock.calls[0]?.[0] as ComposerDraft;
+    const dispatch = draft.agentTeamDispatch;
+    expect(dispatch?.kind).toBe("spawn");
+    if (dispatch?.kind !== "spawn") {
+      return;
+    }
+    expect(dispatch.targets).toHaveLength(2);
+    expect(dispatch.targets[0]).toMatchObject({
+      agent_id: "scout",
+      permission_policy: "read_only",
+      isolation_mode: "shared_read",
+      task_packet: expect.objectContaining({ goal: "audit repo" }),
+    });
+    expect(dispatch.targets[1]).toMatchObject({
+      agent_id: "implementer",
+      permission_policy: "isolated_write",
+      isolation_mode: "isolated_worktree",
+      task_packet: expect.objectContaining({ goal: "fix tests" }),
+    });
   });
 
   it("dismisses an uncontrolled drawer panel through the shared Escape layer", async () => {
@@ -764,6 +813,124 @@ describe("Agent Team dual-semantic routing in useProjectActions", () => {
         thread_id: "thread-1",
       }),
     );
+  });
+
+  it("dispatches multiple fallback agent mentions in one sibling spawn", async () => {
+    const setup = setupActions();
+    await act(async () => {
+      expect(
+        await setup.result.current.submitMessage(
+          baseDraft({
+            text: "@scout audit repo @implementer fix tests",
+            agentTeamDispatch: undefined,
+          }),
+        ),
+      ).toBe(true);
+    });
+    const calls = setup.runCommand.mock.calls as unknown as Array<
+      Array<Record<string, unknown>>
+    >;
+    const spawnCall = calls.find(
+      (call) => call[0]?.method === "agent_team_worker_spawn",
+    );
+    expect(spawnCall).toBeDefined();
+    const command = spawnCall?.[0];
+    const targets = (command?.targets ?? []) as Array<Record<string, unknown>>;
+    expect(targets).toHaveLength(2);
+    expect(targets[0]).toMatchObject({
+      agent_id: "scout",
+      permission_policy: "read_only",
+      isolation_mode: "shared_read",
+      task_packet: expect.objectContaining({ goal: "audit repo" }),
+    });
+    expect(targets[1]).toMatchObject({
+      agent_id: "implementer",
+      permission_policy: "isolated_write",
+      isolation_mode: "isolated_worktree",
+      task_packet: expect.objectContaining({ goal: "fix tests" }),
+    });
+    expect(
+      String((targets[0]?.task_packet as Record<string, unknown>)?.goal ?? ""),
+    ).not.toContain("@implementer");
+  });
+
+  it("keeps the draft agentTeamTargets path working with multiple targets", async () => {
+    const options = {
+      includeRecentDigest: true,
+      artifactRefs: [],
+      upstreamWorkerIds: [],
+      attachmentIds: ["att-1"],
+      readScope: "",
+      writeScope: "",
+      verifyCommands: "",
+    };
+    const scoutPlan = buildAgentTeamDispatch({
+      target: { kind: "agent", id: "scout", token: "@scout" },
+      typedMessage: "@scout audit repo @implementer fix tests",
+      goal: "audit repo",
+      permissionMode: "supervised",
+      agents,
+      workers: [worker()],
+      taskPacketOptions: options,
+    });
+    const implementerPlan = buildAgentTeamDispatch({
+      target: { kind: "agent", id: "implementer", token: "@implementer" },
+      typedMessage: "@scout audit repo @implementer fix tests",
+      goal: "fix tests",
+      permissionMode: "supervised",
+      agents,
+      workers: [worker()],
+      taskPacketOptions: options,
+    });
+    if (scoutPlan?.kind !== "spawn" || implementerPlan?.kind !== "spawn") {
+      throw new Error("expected spawn plans");
+    }
+    const targets = [...scoutPlan.targets, ...implementerPlan.targets];
+    const setup = setupActions();
+    await act(async () => {
+      expect(
+        await setup.result.current.submitMessage(
+          baseDraft({
+            text: "@scout audit repo @implementer fix tests",
+            agentTeamDispatch: undefined,
+            agentTeamTargets: targets,
+          }),
+        ),
+      ).toBe(true);
+    });
+    expect(setup.runCommand).toHaveBeenCalledWith(
+      expect.objectContaining({
+        method: "agent_team_worker_spawn",
+        targets: [
+          expect.objectContaining({
+            agent_id: "scout",
+            task_packet: expect.objectContaining({ goal: "audit repo" }),
+          }),
+          expect.objectContaining({
+            agent_id: "implementer",
+            task_packet: expect.objectContaining({ goal: "fix tests" }),
+          }),
+        ],
+      }),
+    );
+  });
+
+  it("reports mixed fallback targets without sending a spawn", async () => {
+    const setup = setupActions();
+    let accepted = true;
+    await act(async () => {
+      accepted = await setup.result.current.submitMessage(
+        baseDraft({
+          text: "@scout audit repo @feature-flow ship it",
+          agentTeamDispatch: undefined,
+        }),
+      );
+    });
+    expect(accepted).toBe(false);
+    expect(setup.setCommandError).toHaveBeenCalledWith(
+      expect.stringContaining("@feature-flow"),
+    );
+    expect(setup.runCommand).not.toHaveBeenCalled();
   });
 
   it("reports a rejected spawn instead of swallowing it", async () => {

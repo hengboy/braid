@@ -1160,4 +1160,36 @@ fn orchestrator_guardrail_is_coordinator_only_above_max_child_depth() {
         braid_core::ports::TURN_INSTRUCTIONS.contains("`/worker`")
             && braid_core::ports::TURN_INSTRUCTIONS.contains("verify_commands")
     );
+
+    let routine = braid_protocol::AGENT_TEAM_WORKER_ROUTINE;
+    let instructions = braid_core::ports::TURN_INSTRUCTIONS;
+    for (label, text) in [
+        ("AGENT_TEAM_WORKER_ROUTINE", routine),
+        ("TURN_INSTRUCTIONS", instructions),
+    ] {
+        assert!(
+            text.contains("unverified material"),
+            "{label} must treat worker feedback as unverified material"
+        );
+        assert!(
+            text.contains("Evidence") && text.contains("failed tool calls"),
+            "{label} must direct verification of Evidence and failed tool calls"
+        );
+        assert!(
+            text.contains("host verdict"),
+            "{label} must direct verification of the host verdict"
+        );
+        assert!(
+            text.contains("read-only checks") && text.contains("expanding scope"),
+            "{label} must allow read-only verification without expanding scope"
+        );
+        assert!(
+            text.contains("report gaps") && text.contains("wait for user confirmation"),
+            "{label} must require reporting gaps and waiting for user confirmation"
+        );
+        assert!(
+            text.contains("verified facts"),
+            "{label} must forbid presenting worker claims as verified facts"
+        );
+    }
 }

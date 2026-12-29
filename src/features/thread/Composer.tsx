@@ -77,9 +77,8 @@ import {
 import {
   type AgentTeamDispatchPlan,
   agentTeamStatusMeta,
-  buildAgentTeamDispatch,
   parseAgentTeamMentions,
-  stripLeadingAgentTeamMention,
+  resolveAgentTeamDispatch,
   workerIdForShortId,
   workerShortId,
 } from "./agent-team-runs";
@@ -165,9 +164,9 @@ export type ComposerDraft = {
   worktreeBaseBranch?: string;
   /** Starts the new conversation in the main checkout instead of `auto`. */
   mainCheckout?: boolean;
-  /** Agent Team spawn targets extracted from a line-start `@<agent>` mention. */
+  /** Agent Team spawn targets extracted from one or more `@<agent>` mentions. */
   agentTeamTargets?: AgentTeamWorkerSpawnTarget[];
-  /** Structured quick-dispatch plan for a line-start Agent Team mention. */
+  /** Structured quick-dispatch plan for one or more Agent Team target mentions. */
   agentTeamDispatch?: AgentTeamDispatchPlan;
 };
 
@@ -1393,72 +1392,91 @@ export function Composer({
         playbookIds: playbookIdSet,
       })
     : [];
-  const leadingMention = parsedAgentTeamMentions.find(
-    (mention) => mention.lineStart,
-  );
-  const taskPacketTarget: ComposerTaskPacketTarget | null =
-    leadingMention === undefined
-      ? null
-      : leadingMention.kind === "agent"
-        ? {
-            kind: "agent",
-            id: leadingMention.id,
-            token: leadingMention.token,
-            agent: effectiveAgentTeamAgents.find(
-              (agent) => agent.agent_id === leadingMention.id,
+  const inlineWorkerIds = parsedAgentTeamMentions.some(
+    (mention) => mention.kind === "worker" && mention.lineStart,
+  )
+    ? []
+    : Array.from(
+        new Set(
+          parsedAgentTeamMentions
+            .filter((mention) => mention.kind === "worker")
+            .map((mention) =>
+              workerIdForShortId(mention.id, effectiveAgentTeamWorkers),
             ),
-          }
-        : leadingMention.kind === "playbook"
-          ? {
-              kind: "playbook",
-              id: leadingMention.id,
-              token: leadingMention.token,
-              playbook: effectiveAgentTeamPlaybooks.find(
-                (playbook) => playbook.playbook_id === leadingMention.id,
-              ),
-            }
-          : {
-              kind: "worker",
-              id: leadingMention.id,
-              shortId: leadingMention.id,
-              token: leadingMention.token,
-              worker: effectiveAgentTeamWorkers.find(
-                (worker) =>
-                  worker.short_id === leadingMention.id ||
-                  worker.worker_id === leadingMention.id ||
-                  workerShortId(worker) === leadingMention.id,
-              ),
-            };
-  const inlineWorkerIds =
-    taskPacketTarget?.kind === "worker"
-      ? []
-      : Array.from(
-          new Set(
-            parsedAgentTeamMentions
-              .filter((mention) => mention.kind === "worker")
-              .map((mention) =>
-                workerIdForShortId(mention.id, effectiveAgentTeamWorkers),
-              ),
-          ),
-        );
+        ),
+      );
+  const dispatchResolution = agentTeamMenuEnabled
+    ? resolveAgentTeamDispatch({
+        text,
+        permissionMode: effectivePermissionMode,
+        agentIds: agentIdSet,
+        playbookIds: playbookIdSet,
+        agents: effectiveAgentTeamAgents,
+        playbooks: effectiveAgentTeamPlaybooks,
+        workers: effectiveAgentTeamWorkers,
+        taskPacketOptions: taskPacketValue,
+        inlineWorkerIds,
+      })
+    : ({ status: "none", inlineHint: null } as const);
+  const taskPacketTargets: ComposerTaskPacketTarget[] =
+    dispatchResolution.status === "dispatch"
+      ? dispatchResolution.targets.map((mention) =>
+          mention.kind === "agent"
+            ? {
+                kind: "agent",
+                id: mention.id,
+                token: mention.token,
+                agent: effectiveAgentTeamAgents.find(
+                  (agent) => agent.agent_id === mention.id,
+                ),
+              }
+            : mention.kind === "playbook"
+              ? {
+                  kind: "playbook",
+                  id: mention.id,
+                  token: mention.token,
+                  playbook: effectiveAgentTeamPlaybooks.find(
+                    (playbook) => playbook.playbook_id === mention.id,
+                  ),
+                }
+              : {
+                  kind: "worker",
+                  id: mention.id,
+                  shortId: mention.id,
+                  token: mention.token,
+                  worker: effectiveAgentTeamWorkers.find(
+                    (worker) =>
+                      worker.short_id === mention.id ||
+                      worker.worker_id === mention.id ||
+                      workerShortId(worker) === mention.id,
+                  ),
+                },
+        )
+      : [];
+  const taskPacketTarget = taskPacketTargets[0] ?? null;
 
-  const taskPacketTargetKey = taskPacketTarget
-    ? `${taskPacketTarget.kind}:${taskPacketTarget.id}:${effectivePermissionMode}`
-    : "";
+  const taskPacketTargetKey =
+    taskPacketTargets.length > 0
+      ? `${taskPacketTargets
+          .map((target) => `${target.kind}:${target.id}:${target.token}`)
+          .join("|")}:${effectivePermissionMode}`
+      : "";
   const pinnedArtifactKey = pinnedArtifacts
     .map((artifact) => artifact.artifact_id)
     .join("|");
   const draftAttachmentKey = draftAttachmentIds.join("|");
   const inlineWorkerKey = inlineWorkerIds.join("|");
   useEffect(() => {
-    if (!taskPacketTarget) {
+    const firstTarget = taskPacketTargets[0];
+    if (!firstTarget) {
       setTaskPacketOpen(false);
       return;
     }
     setTaskPacketOpen(false);
     setTaskPacketValue(
       defaultComposerTaskPacketValue({
-        target: taskPacketTarget,
+        target: firstTarget,
+        multiTarget: taskPacketTargets.length > 1,
         permissionMode: effectivePermissionMode,
         pinnedArtifactIds: pinnedArtifacts.map(
           (artifact) => artifact.artifact_id,
@@ -1468,8 +1486,8 @@ export function Composer({
         workers: effectiveAgentTeamWorkers,
       }),
     );
-    // The effect re-seeds only when the target, posture or selectable context
-    // set changes, not when the operator edits a drawer field.
+    // The effect re-seeds only when the target list, posture or selectable
+    // context set changes, not when the operator edits a drawer field.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     taskPacketTargetKey,
@@ -2408,36 +2426,28 @@ export function Composer({
       reasoningEffort: submittedReasoning,
       permissionMode: effectivePermissionMode,
     });
-    const dispatchGoal = taskPacketTarget
-      ? [
-          annotationsMarkdown,
-          contextText,
-          stripLeadingAgentTeamMention(typedMessage, taskPacketTarget.token),
-        ]
-          .filter((part) => part.trim().length > 0)
-          .join("\n\n")
-      : message;
+    const goalPrefix = [annotationsMarkdown, contextText]
+      .filter((part) => part.trim().length > 0)
+      .join("\n\n");
+    const sendResolution = agentTeamMenuEnabled
+      ? resolveAgentTeamDispatch({
+          text: typedMessage,
+          permissionMode: effectivePermissionMode,
+          agentIds: agentIdSet,
+          playbookIds: playbookIdSet,
+          agents: effectiveAgentTeamAgents,
+          playbooks: effectiveAgentTeamPlaybooks,
+          workers: effectiveAgentTeamWorkers,
+          taskPacketOptions: taskPacketValue,
+          inlineWorkerIds,
+          goalPrefix,
+        })
+      : ({ status: "none", inlineHint: null } as const);
+    if (sendResolution.status === "invalid") {
+      return;
+    }
     const agentTeamDispatch =
-      agentTeamMenuEnabled && taskPacketTarget
-        ? buildAgentTeamDispatch({
-            target: {
-              kind: taskPacketTarget.kind,
-              id:
-                taskPacketTarget.kind === "worker"
-                  ? taskPacketTarget.shortId
-                  : taskPacketTarget.id,
-              token: taskPacketTarget.token,
-            },
-            typedMessage,
-            goal: dispatchGoal,
-            permissionMode: effectivePermissionMode,
-            agents: effectiveAgentTeamAgents,
-            playbooks: effectiveAgentTeamPlaybooks,
-            workers: effectiveAgentTeamWorkers,
-            taskPacketOptions: taskPacketValue,
-            inlineWorkerIds,
-          })
-        : null;
+      sendResolution.status === "dispatch" ? sendResolution.plan : null;
     const agentTeamTargets =
       agentTeamDispatch?.kind === "spawn"
         ? agentTeamDispatch.targets
@@ -2951,6 +2961,7 @@ export function Composer({
           <div className="relative">
             <ComposerTaskPacketDrawer
               target={taskPacketTarget}
+              targetTokens={taskPacketTargets.map((target) => target.token)}
               open={taskPacketOpen}
               onOpenChange={setTaskPacketOpen}
               value={taskPacketValue}
@@ -2962,6 +2973,25 @@ export function Composer({
               inlineWorkerIds={inlineWorkerIds}
             />
           </div>
+        ) : null}
+        {agentTeamMenuEnabled && dispatchResolution.status === "invalid" ? (
+          <p
+            role="alert"
+            data-testid="composer-agent-team-dispatch-error"
+            className="relative rounded-md border border-danger/50 bg-danger/10 px-2 py-1 text-xs text-danger"
+          >
+            {t(dispatchResolution.reason)}
+          </p>
+        ) : null}
+        {agentTeamMenuEnabled &&
+        dispatchResolution.status === "none" &&
+        dispatchResolution.inlineHint ? (
+          <p
+            data-testid="composer-agent-team-inline-hint"
+            className="relative text-[11px] leading-snug text-muted-foreground"
+          >
+            {t(dispatchResolution.inlineHint)}
+          </p>
         ) : null}
         {readOnly ? (
           <p

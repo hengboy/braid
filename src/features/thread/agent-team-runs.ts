@@ -595,6 +595,8 @@ export type BuildAgentTeamDispatchInput = {
   workers?: readonly AgentTeamWorkerSummary[];
   taskPacketOptions: AgentTeamTaskPacketOptions;
   inlineWorkerIds?: readonly string[];
+  /** Set false when a caller already split the exact per-target goal. */
+  allowGoalFallback?: boolean;
 };
 
 /**
@@ -608,9 +610,11 @@ export function buildAgentTeamDispatch(
   const { target, taskPacketOptions } = input;
   const goal =
     input.goal.trim() ||
-    stripLeadingAgentTeamMention(input.typedMessage, target.token).trim() ||
-    withoutAgentTeamMentions(input.typedMessage).trim() ||
-    input.typedMessage.trim();
+    (input.allowGoalFallback === false
+      ? ""
+      : stripLeadingAgentTeamMention(input.typedMessage, target.token).trim() ||
+        withoutAgentTeamMentions(input.typedMessage).trim() ||
+        input.typedMessage.trim());
 
   if (target.kind === "playbook") {
     const playbookId = target.id.trim();
@@ -716,6 +720,183 @@ export function agentTeamTaskPacketForMessage(
   };
 }
 
+const DEFAULT_AGENT_TEAM_AGENT_IDS = [
+  "scout",
+  "implementer",
+  "reviewer",
+  "orchestrator",
+] as const;
+const DEFAULT_AGENT_TEAM_PLAYBOOK_IDS = [
+  "feature-flow",
+  "review-gate",
+  "parallel-implement",
+] as const;
+
+export type ResolveAgentTeamDispatchInput = {
+  text: string;
+  permissionMode: PermissionMode;
+  agentIds?: readonly string[] | ReadonlySet<string>;
+  playbookIds?: readonly string[] | ReadonlySet<string>;
+  agents?: readonly AgentTeamAgentProfile[];
+  playbooks?: readonly AgentTeamPlaybookDefinition[];
+  workers?: readonly AgentTeamWorkerSummary[];
+  taskPacketOptions: AgentTeamTaskPacketOptions;
+  inlineWorkerIds?: readonly string[];
+  /** Annotations or context markdown shared by every dispatch target. */
+  goalPrefix?: string;
+};
+
+export type AgentTeamDispatchResolution =
+  | { status: "none"; inlineHint: string | null }
+  | { status: "invalid"; reason: string }
+  | {
+      status: "dispatch";
+      plan: AgentTeamDispatchPlan;
+      targets: AgentTeamMention[];
+      goals: string[];
+    };
+
+/**
+ * Resolves one composer draft into either no dispatch (with an inline hint),
+ * an explicit validation error for unsupported mixed targets, or a concrete
+ * dispatch plan. Multiple agent mentions become sibling spawn targets whose
+ * goals are split between consecutive target mentions; inline `@worker:` tokens
+ * stay in the goal and join upstream context.
+ */
+export function resolveAgentTeamDispatch(
+  input: ResolveAgentTeamDispatchInput,
+): AgentTeamDispatchResolution {
+  const agentIds =
+    input.agentIds !== undefined
+      ? asMentionSet(input.agentIds)
+      : input.agents !== undefined
+        ? new Set(input.agents.map((agent) => agent.agent_id))
+        : new Set(DEFAULT_AGENT_TEAM_AGENT_IDS);
+  const playbookIds =
+    input.playbookIds !== undefined
+      ? asMentionSet(input.playbookIds)
+      : input.playbooks !== undefined
+        ? new Set(input.playbooks.map((playbook) => playbook.playbook_id))
+        : new Set(DEFAULT_AGENT_TEAM_PLAYBOOK_IDS);
+  const mentions = parseAgentTeamMentions(input.text, {
+    agentIds,
+    playbookIds,
+  });
+  const lineStart = mentions.some((mention) => mention.lineStart);
+  if (!lineStart) {
+    const inlineAgent = mentions.find((mention) => mention.kind === "agent");
+    return {
+      status: "none",
+      inlineHint: inlineAgent
+        ? "Inline @mentions are handled by the Main Session. Start a line with @agent to dispatch Agent Workers."
+        : null,
+    };
+  }
+  const targetMentions = mentions.filter(
+    (mention) =>
+      mention.kind === "agent" ||
+      mention.kind === "playbook" ||
+      (mention.kind === "worker" && mention.lineStart),
+  );
+  if (targetMentions.length > 1) {
+    const nonAgent = targetMentions.find((mention) => mention.kind !== "agent");
+    if (nonAgent) {
+      return {
+        status: "invalid",
+        reason: `Agent Team dispatch cannot mix ${nonAgent.token} with other targets (${targetMentions
+          .map((mention) => mention.token)
+          .join(
+            ", ",
+          )}). Use one @agent per dispatch, or a single playbook or worker target.`,
+      };
+    }
+  }
+  const prefixParts = [input.goalPrefix?.trim() ?? ""];
+  const preamble = input.text.slice(0, targetMentions[0]?.index ?? 0).trim();
+  if (preamble) {
+    prefixParts.push(preamble);
+  }
+  const prefix = prefixParts.filter((part) => part.length > 0).join("\n\n");
+  const goals = targetMentions.map((mention, index) => {
+    const next = targetMentions[index + 1];
+    const segment = input.text
+      .slice(mention.end, next ? next.index : input.text.length)
+      .trim();
+    return [prefix, segment]
+      .filter((part) => part.length > 0)
+      .join("\n\n")
+      .trim();
+  });
+  const allowGoalFallback = targetMentions.length === 1;
+
+  if (targetMentions.length === 1 && targetMentions[0].kind !== "agent") {
+    const mention = targetMentions[0];
+    const plan = buildAgentTeamDispatch({
+      target: { kind: mention.kind, id: mention.id, token: mention.token },
+      typedMessage: input.text,
+      goal: goals[0],
+      permissionMode: input.permissionMode,
+      agents: input.agents,
+      playbooks: input.playbooks,
+      workers: input.workers,
+      taskPacketOptions: input.taskPacketOptions,
+      inlineWorkerIds: input.inlineWorkerIds,
+      allowGoalFallback,
+    });
+    if (!plan) {
+      return {
+        status: "invalid",
+        reason: `Agent Team target ${mention.token} could not be resolved.`,
+      };
+    }
+    return { status: "dispatch", plan, targets: targetMentions, goals };
+  }
+
+  const targets: AgentTeamWorkerSpawnTarget[] = [];
+  let firstAgentId = "";
+  let firstTaskPacket: AgentTeamTaskPacket | null = null;
+  for (let index = 0; index < targetMentions.length; index += 1) {
+    const mention = targetMentions[index];
+    const plan = buildAgentTeamDispatch({
+      target: { kind: "agent", id: mention.id, token: mention.token },
+      typedMessage: input.text,
+      goal: goals[index],
+      permissionMode: input.permissionMode,
+      agents: input.agents,
+      playbooks: input.playbooks,
+      workers: input.workers,
+      taskPacketOptions: input.taskPacketOptions,
+      inlineWorkerIds: input.inlineWorkerIds,
+      allowGoalFallback,
+    });
+    if (plan?.kind !== "spawn") {
+      return {
+        status: "invalid",
+        reason: `Agent Team target ${mention.token} could not be resolved.`,
+      };
+    }
+    if (index === 0) {
+      firstAgentId = plan.agentId;
+      firstTaskPacket = plan.taskPacket;
+    }
+    targets.push(...plan.targets);
+  }
+  if (!firstTaskPacket) {
+    return { status: "none", inlineHint: null };
+  }
+  return {
+    status: "dispatch",
+    plan: {
+      kind: "spawn",
+      agentId: firstAgentId,
+      targets,
+      taskPacket: firstTaskPacket,
+    },
+    targets: targetMentions,
+    goals,
+  };
+}
+
 export type AgentTeamTargetsForMessageOptions = {
   goalText?: string;
   agentIds?: readonly string[];
@@ -724,51 +905,39 @@ export type AgentTeamTargetsForMessageOptions = {
   workers?: readonly AgentTeamWorkerSummary[];
 };
 
-/** Spawn targets for line-start agent mentions present in a composer message. */
+/** Spawn targets for agent mentions present in a composer message. */
 export function agentTeamTargetsForMessage(
   message: string,
   permissionMode: PermissionMode,
   options: AgentTeamTargetsForMessageOptions = {},
 ): AgentTeamWorkerSpawnTarget[] {
-  const mentions = lineStartAgentTeamMentions(message, {
-    agentIds: options.agentIds ?? [
-      "scout",
-      "implementer",
-      "reviewer",
-      "orchestrator",
-    ],
-  }).filter((mention) => mention.kind === "agent");
-  if (mentions.length === 0) {
+  const resolution = resolveAgentTeamDispatch({
+    text: message,
+    permissionMode,
+    agentIds: options.agentIds,
+    workers: options.workers,
+    taskPacketOptions: options.taskPacketOptions ?? {
+      includeRecentDigest: false,
+      artifactRefs: [],
+      upstreamWorkerIds: [],
+      attachmentIds: [],
+      readScope: "",
+      writeScope: "",
+      verifyCommands: "",
+    },
+    inlineWorkerIds: options.inlineWorkerIds,
+  });
+  if (resolution.status !== "dispatch" || resolution.plan.kind !== "spawn") {
     return [];
   }
-  const targets: AgentTeamWorkerSpawnTarget[] = [];
-  for (const mention of mentions) {
-    const plan = buildAgentTeamDispatch({
-      target: {
-        kind: "agent",
-        id: mention.id,
-        token: mention.token,
-      },
-      typedMessage: message,
-      goal: options.goalText ?? withoutAgentTeamMentions(message),
-      permissionMode,
-      workers: options.workers,
-      taskPacketOptions: options.taskPacketOptions ?? {
-        includeRecentDigest: false,
-        artifactRefs: [],
-        upstreamWorkerIds: [],
-        attachmentIds: [],
-        readScope: "",
-        writeScope: "",
-        verifyCommands: "",
-      },
-      inlineWorkerIds: options.inlineWorkerIds,
-    });
-    if (plan?.kind === "spawn") {
-      targets.push(...plan.targets);
-    }
+  if (options.goalText === undefined) {
+    return resolution.plan.targets;
   }
-  return targets;
+  const goal = options.goalText.trim();
+  return resolution.plan.targets.map((target) => ({
+    ...target,
+    task_packet: { ...target.task_packet, goal },
+  }));
 }
 
 /** Human-readable trace item text of one Agent Worker item. */

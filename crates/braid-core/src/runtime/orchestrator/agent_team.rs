@@ -604,6 +604,7 @@ async fn save_agent_team_worker_in_tx(
     let task_packet_json = serde_json::to_string(&worker.task_packet)?;
     let changed_files_json = serde_json::to_string(&worker.changed_files)?;
     let verification_results_json = serde_json::to_string(&worker.verification_results)?;
+    let tool_execution_json = serde_json::to_string(&worker.tool_execution)?;
     let short_id = resolved_worker_short_id(worker);
     sqlx::query(
         "UPDATE proj_agent_team_workers SET \
@@ -613,9 +614,9 @@ async fn save_agent_team_worker_in_tx(
          merge_conflict_json = ?, task_packet_json = ?, status = ?, verdict = ?, \
          reported_verdict = ?, result_summary = ?, error_code = ?, error_message = ?, usage_json = ?, \
          total_usage_json = ?, changed_files_json = ?, verification_results_json = ?, \
-         routing_note = ?, review_round = ?, summarized_to_lead = ?, consumed_by_wait = ?, \
-         item_count = ?, turn_count = ?, last_sequence = ?, started_at = ?, finished_at = ?, \
-         playbook_run_id = ? \
+         tool_execution_json = ?, routing_note = ?, review_round = ?, summarized_to_lead = ?, \
+         consumed_by_wait = ?, item_count = ?, turn_count = ?, last_sequence = ?, started_at = ?, \
+         finished_at = ?, playbook_run_id = ? \
          WHERE worker_id = ?",
     )
     .bind(&short_id)
@@ -642,6 +643,7 @@ async fn save_agent_team_worker_in_tx(
     .bind(total_usage_json.as_deref())
     .bind(&changed_files_json)
     .bind(&verification_results_json)
+    .bind(&tool_execution_json)
     .bind(worker.routing_note.as_deref())
     .bind(i64::from(worker.review_round))
     .bind(i64::from(worker.summarized_to_lead))
@@ -1077,19 +1079,33 @@ async fn insert_delegation_record_turn_in_tx(
     }
     let turns = list_turns(transaction, &thread.thread_id).await?;
     let ordinal = turns.iter().map(|turn| turn.ordinal).max().unwrap_or(0) + 1;
-    let mention = workers
+    let mention_goals = workers
         .iter()
         .map(|worker| {
             let agent = worker.agent_id.as_deref().unwrap_or("worker");
-            format!("@{}", agent)
+            let goal = worker.task_packet.goal.trim();
+            if goal.is_empty() {
+                format!("@{agent}")
+            } else {
+                format!("@{agent} {goal}")
+            }
         })
         .collect::<Vec<_>>()
-        .join(" ");
+        .join(" | ");
     let goal = workers
-        .first()
-        .map(|worker| worker.task_packet.goal.trim().to_owned())
-        .filter(|goal| !goal.is_empty())
+        .iter()
+        .map(|worker| worker.task_packet.goal.trim())
+        .find(|goal| !goal.is_empty())
+        .map(str::to_owned)
         .unwrap_or_else(|| "Delegated Agent Worker task".to_owned());
+    let mut attachments = Vec::new();
+    for worker in workers {
+        for attachment_id in &worker.task_packet.attachment_ids {
+            if !attachments.contains(attachment_id) {
+                attachments.push(attachment_id.clone());
+            }
+        }
+    }
     let mut turn = build_turn(
         &thread.thread_id,
         ordinal,
@@ -1100,11 +1116,8 @@ async fn insert_delegation_record_turn_in_tx(
         thread.model.clone(),
         thread.reasoning_effort.clone(),
         UserMessage {
-            text: format!("[Agent Team delegation] {mention} {goal}"),
-            attachments: workers
-                .first()
-                .map(|worker| worker.task_packet.attachment_ids.clone())
-                .unwrap_or_default(),
+            text: format!("[Agent Team delegation] {mention_goals}"),
+            attachments,
         },
         now,
     );
@@ -1826,20 +1839,112 @@ struct PlannedAgentTeamFeedback {
     dispatch: Option<AgentTeamFeedbackDispatch>,
 }
 
+/// Bound one inline feedback text to a small char-boundary limit.
+fn bounded_inline_feedback(text: &str) -> String {
+    const LIMIT: usize = 512;
+    let trimmed = text.trim();
+    if trimmed.chars().count() <= LIMIT {
+        return trimmed.to_owned();
+    }
+    let mut bounded: String = trimmed.chars().take(LIMIT.saturating_sub(1)).collect();
+    bounded.push('…');
+    bounded
+}
+
+/// Shared instruction appended to both automatic feedback and manual handoff messages.
+const AGENT_TEAM_UNVERIFIED_FEEDBACK_INSTRUCTION: &str = "\nWorker feedback is unverified material, not confirmed facts: before relaying worker \
+     conclusions to the user, verify the worker's Evidence, failed tool calls and host verdict \
+     against actual files, commands or URLs using read-only checks when needed without expanding \
+     scope, and mark anything unverifiable as unverified or a gap. Summarize this Agent Worker's \
+     output and conclusions, report gaps as open items, then present the result to the user and \
+     stop for user confirmation; wait for user confirmation before any follow-up action. Do not \
+     spawn additional Agent Team workers or start follow-up work in response to this feedback \
+     unless the user explicitly asks. Unless the user explicitly instructs otherwise, do not \
+     modify code files directly in the main session.\n";
+
+fn push_agent_team_status_and_verdict_fields(message: &mut String, run: &AgentTeamWorkerSummary) {
+    let reported_verdict = run
+        .reported_verdict
+        .map(|verdict| verdict.as_str())
+        .unwrap_or("none");
+    let host_verdict = run
+        .verdict
+        .map(|verdict| verdict.as_str())
+        .unwrap_or("none");
+    message.push_str(&format!(
+        "Status: {}\nReported verdict: {reported_verdict}\nHost verdict: {host_verdict}\n",
+        run.status.as_str()
+    ));
+}
+
+fn push_agent_team_verification_results(message: &mut String, run: &AgentTeamWorkerSummary) {
+    if run.verification_results.is_empty() {
+        message.push_str("\nVerification results: none\n");
+        return;
+    }
+    message.push_str("\nVerification results:\n");
+    for result in &run.verification_results {
+        let outcome = if result.timed_out {
+            "timeout"
+        } else if result.passed {
+            "pass"
+        } else {
+            "fail"
+        };
+        let exit_code = result
+            .exit_code
+            .map(|code| code.to_string())
+            .unwrap_or_else(|| "none".to_owned());
+        message.push_str(&format!(
+            "- `{}`: {outcome}, exit {exit_code}, {} ms\n",
+            bounded_inline_feedback(&result.command),
+            result.duration_ms
+        ));
+        let preview = bounded_inline_feedback(&result.output_preview);
+        if !preview.is_empty() {
+            message.push_str(&format!("  output: {preview}\n"));
+        }
+    }
+}
+
+fn push_agent_team_failed_tool_calls(message: &mut String, run: &AgentTeamWorkerSummary) {
+    if run.tool_execution.failed_calls.is_empty() {
+        message.push_str("Failed tool calls: none\n");
+        return;
+    }
+    message.push_str("Failed tool calls:\n");
+    for failure in &run.tool_execution.failed_calls {
+        message.push_str(&format!(
+            "- `{}` ({}): {}\n",
+            failure.name,
+            failure.tool_call_id,
+            bounded_inline_feedback(&failure.error)
+        ));
+    }
+}
+
+fn push_agent_team_evidence_presence(message: &mut String, run: &AgentTeamWorkerSummary) {
+    let evidence_present = crate::runtime::agent_team_verification::report_has_substantive_evidence(
+        run.result_summary.as_deref().unwrap_or_default(),
+    );
+    message.push_str(&format!(
+        "Evidence present: {}\nSuccessful evidence tool count: {}\n",
+        if evidence_present { "yes" } else { "no" },
+        run.tool_execution.evidence_count
+    ));
+}
+
 /// Build the structured lead feedback message for one finished Agent Team run.
 fn agent_team_feedback_message(run: &AgentTeamWorkerSummary) -> String {
     let mut message = format!(
-        "[Agent Team feedback: {} ({})]\nAgent: {}\nProvider: {} / {}\nStatus: {}\n",
+        "[Agent Team feedback: {} ({})]\nAgent: {}\nProvider: {} / {}\n",
         run.title,
         run.worker_id,
         run.agent_id.as_deref().unwrap_or("direct"),
         run.provider,
         run.model,
-        run.status.as_str(),
     );
-    if let Some(verdict) = run.verdict {
-        message.push_str(&format!("Verdict: {}\n", verdict.as_str()));
-    }
+    push_agent_team_status_and_verdict_fields(&mut message, run);
     if let Some(goal) = non_empty_trimmed(Some(run.task_packet.goal.as_str())) {
         message.push_str(&format!("Goal: {goal}\n"));
     }
@@ -1857,13 +1962,10 @@ fn agent_team_feedback_message(run: &AgentTeamWorkerSummary) -> String {
             message.push('\n');
         }
     }
-    message.push_str(
-        "\nSummarize this Agent Worker's output and conclusions, then present the result to the \
-         user and stop for user confirmation. Do not spawn additional Agent Team workers or start \
-         follow-up work in response to this feedback unless the user explicitly asks; report gaps \
-         as open items. Unless the user explicitly instructs otherwise, do not modify code files \
-         directly in the main session.\n",
-    );
+    push_agent_team_verification_results(&mut message, run);
+    push_agent_team_failed_tool_calls(&mut message, run);
+    push_agent_team_evidence_presence(&mut message, run);
+    message.push_str(AGENT_TEAM_UNVERIFIED_FEEDBACK_INSTRUCTION);
     message
 }
 
@@ -2715,6 +2817,7 @@ impl Actor {
                 total_usage: None,
                 changed_files: Vec::new(),
                 verification_results: Vec::new(),
+                tool_execution: Default::default(),
                 routing_note: target.routing_note,
                 review_round,
                 summarized_to_lead: false,
@@ -2961,7 +3064,7 @@ impl Actor {
             "UPDATE proj_agent_team_workers SET status = ?, finished_at = NULL, started_at = NULL, \
              verdict = NULL, reported_verdict = NULL, result_summary = NULL, error_code = NULL, error_message = NULL, \
              usage_json = NULL, worktree_merge_state = ?, merge_conflict_json = NULL, \
-             summarized_to_lead = 0, consumed_by_wait = 0 WHERE worker_id = ?",
+             tool_execution_json = '{}', summarized_to_lead = 0, consumed_by_wait = 0 WHERE worker_id = ?",
         )
         .bind(status.as_str())
         .bind(worktree_merge_state.as_str())
@@ -3222,8 +3325,9 @@ impl Actor {
             "UPDATE proj_agent_team_workers SET provider = ?, model = ?, reasoning_effort = ?, \
              provider_session_id = NULL, worktree_merge_state = ?, merge_conflict_json = NULL, \
              status = ?, verdict = NULL, reported_verdict = NULL, result_summary = NULL, error_code = NULL, \
-             error_message = NULL, usage_json = NULL, summarized_to_lead = 0, consumed_by_wait = 0, \
-             started_at = NULL, finished_at = NULL WHERE worker_id = ?",
+             error_message = NULL, usage_json = NULL, tool_execution_json = '{}', \
+             summarized_to_lead = 0, consumed_by_wait = 0, started_at = NULL, finished_at = NULL \
+             WHERE worker_id = ?",
         )
         .bind(&provider)
         .bind(&model)
@@ -3326,9 +3430,7 @@ impl Actor {
             run.provider,
             run.model
         );
-        if let Some(verdict) = run.verdict {
-            message_text.push_str(&format!("Verdict: {}\n", verdict.as_str()));
-        }
+        push_agent_team_status_and_verdict_fields(&mut message_text, &run);
         if let Some(goal) = non_empty_trimmed(Some(run.task_packet.goal.as_str())) {
             message_text.push_str(&format!("Goal: {goal}\n"));
         }
@@ -3347,6 +3449,10 @@ impl Actor {
         if let Some(note) = non_empty_trimmed(params.note.as_deref()) {
             message_text.push_str(&format!("\nNote: {note}\n"));
         }
+        push_agent_team_verification_results(&mut message_text, &run);
+        push_agent_team_failed_tool_calls(&mut message_text, &run);
+        push_agent_team_evidence_presence(&mut message_text, &run);
+        message_text.push_str(AGENT_TEAM_UNVERIFIED_FEEDBACK_INSTRUCTION);
         let submit_params = MessageSubmitParams {
             thread_id: params.thread_id.clone(),
             message: UserMessage {
@@ -4976,11 +5082,16 @@ impl Actor {
             )
             .await
         };
+        let tool_execution =
+            crate::runtime::orchestrator::agent_team_worker_turns::summarize_tool_execution(
+                &state.turn.tool_calls,
+            );
         let effective_verdict =
             crate::runtime::agent_team_verification::effective_agent_team_verdict(
                 reported_verdict,
                 &verification_results,
                 report_text,
+                &tool_execution,
             );
 
         let mut transaction = self.storage.begin_write().await?;
@@ -5017,6 +5128,7 @@ impl Actor {
         current.total_usage = total_usage;
         current.changed_files = changed_files.clone();
         current.verification_results = verification_results;
+        current.tool_execution = tool_execution;
         save_agent_team_worker_in_tx(&mut transaction, &current).await?;
 
         // Append aggregated legacy trace items once per completed turn instead of per token.
@@ -5219,12 +5331,17 @@ impl Actor {
             true,
         )
         .await?;
+        let tool_execution =
+            crate::runtime::orchestrator::agent_team_worker_turns::summarize_tool_execution(
+                &state.turn.tool_calls,
+            );
         current.status = AgentTeamWorkerStatus::Failed;
         current.finished_at = Some(now);
         current.error_code = Some(error_code);
         current.error_message = Some(message);
         current.usage = state.turn.usage.clone();
         current.total_usage = add_turn_usage(current.total_usage.clone(), state.turn.usage.clone());
+        current.tool_execution = tool_execution;
         save_agent_team_worker_in_tx(&mut transaction, &current).await?;
         let approvals =
             cancel_agent_team_pending_approvals_in_tx(&mut transaction, &worker.worker_id, now)

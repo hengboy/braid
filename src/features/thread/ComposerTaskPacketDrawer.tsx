@@ -68,7 +68,8 @@ export function emptyComposerTaskPacketValue(): ComposerTaskPacketValue {
  * Defaults for one detected line-start target: recent summary on, every pinned
  * artifact and draft attachment selected, and the agent's mapped isolation
  * mode (implementer under Supervised -> isolated worktree; reviewer mounts an
- * unmerged worktree read-only).
+ * unmerged worktree read-only). A multi-target dispatch keeps isolation unset
+ * so each target resolves its own mode unless the operator overrides it.
  */
 export function defaultComposerTaskPacketValue(input: {
   target: ComposerTaskPacketTarget;
@@ -77,14 +78,19 @@ export function defaultComposerTaskPacketValue(input: {
   draftAttachmentIds: readonly string[];
   inlineWorkerIds: readonly string[];
   workers?: readonly AgentTeamWorkerSummary[];
+  /** Multiple targets resolve their own isolation unless the operator picks one. */
+  multiTarget?: boolean;
 }): ComposerTaskPacketValue {
+  const multiTarget = input.multiTarget === true;
   const unmerged = unmergedWorktreeWorkers(input.workers);
   const reviewerMount =
-    input.target.kind === "agent" && input.target.id === "reviewer"
+    !multiTarget &&
+    input.target.kind === "agent" &&
+    input.target.id === "reviewer"
       ? unmerged[0]
       : undefined;
   const isolationMode =
-    input.target.kind === "agent"
+    !multiTarget && input.target.kind === "agent"
       ? agentTeamIsolationModeForPolicy(
           agentTeamPermissionPolicyForMode(
             input.permissionMode,
@@ -106,6 +112,8 @@ export function defaultComposerTaskPacketValue(input: {
 
 export type ComposerTaskPacketDrawerProps = {
   target: ComposerTaskPacketTarget;
+  /** Every dispatch target token; more than one shares all drawer settings. */
+  targetTokens?: readonly string[];
   /** Whether the drawer is expanded; collapsed by default in Composer. */
   open: boolean;
   onOpenChange: (open: boolean) => void;
@@ -166,6 +174,7 @@ function toggleSelection(
  */
 export function ComposerTaskPacketDrawer({
   target,
+  targetTokens,
   open,
   onOpenChange,
   value,
@@ -178,6 +187,11 @@ export function ComposerTaskPacketDrawer({
 }: ComposerTaskPacketDrawerProps) {
   const t = useT();
   useEscapeDismiss(open, () => onOpenChange(false));
+  const dispatchTokens =
+    targetTokens && targetTokens.length > 0
+      ? [...targetTokens]
+      : [target.token];
+  const multiTarget = dispatchTokens.length > 1;
 
   const pinned = pinnedArtifacts.filter((artifact) => artifact.pinned);
   const unmerged = unmergedWorktreeWorkers(workers);
@@ -217,7 +231,7 @@ export function ComposerTaskPacketDrawer({
   };
 
   const capsuleParts = [
-    t("Dispatch to {target}", { target: target.token }),
+    t("Dispatch to {target}", { target: dispatchTokens.join(", ") }),
     mountWorker && target.kind === "agent" && target.id === "reviewer"
       ? t("Read-only mount @worker:{id}", { id: mountShortId })
       : "",
@@ -251,6 +265,17 @@ export function ComposerTaskPacketDrawer({
           {t("Collapsed by default; press Enter to send")}
         </span>
       </div>
+      {multiTarget ? (
+        <p
+          data-testid="task-packet-shared-note"
+          className="mt-1 text-[11px] leading-snug text-accent"
+        >
+          {t("Shared settings apply to all {count} targets: {targets}", {
+            count: dispatchTokens.length,
+            targets: dispatchTokens.join(", "),
+          })}
+        </p>
+      ) : null}
 
       {open ? (
         <div

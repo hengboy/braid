@@ -481,7 +481,7 @@ async fn structured_turn_merges_segments_and_tools_with_usage() {
     let turn = &turns[0];
     assert_eq!(turn.ordinal, 1);
     assert_eq!(turn.status, TurnStatus::Completed);
-    assert_eq!(turn.assistant_message.as_deref(), Some("hello next"));
+    assert_eq!(turn.assistant_message.as_deref(), Some("hello\n\n next"));
     assert_eq!(turn.reasoning_summary.as_deref(), Some("think"));
     let text_items: Vec<_> = turn
         .items
@@ -853,7 +853,7 @@ async fn verification_changed_files_artifact_and_review_mount() {
     alpha.queue_turn(MockTurnScript {
         events: vec![
             NormalizedAgentEvent::TextDelta {
-                text: "VERDICT: approved".to_owned(),
+                text: complete_report("approved", "Edge case covered", "none").to_owned(),
                 segment_id: None,
             },
             NormalizedAgentEvent::TurnCompleted { usage: None },
@@ -994,7 +994,7 @@ async fn handoff_digest_delegation_record_and_heterogeneous_avoidance() {
     gamma.queue_turn(MockTurnScript {
         events: vec![
             NormalizedAgentEvent::TextDelta {
-                text: "VERDICT: approved".to_owned(),
+                text: complete_report("approved", "reviewed with context", "none").to_owned(),
                 segment_id: None,
             },
             NormalizedAgentEvent::TurnCompleted { usage: None },
@@ -1310,7 +1310,7 @@ async fn read_only_scout_reads_leave_changed_files_and_artifacts_empty() {
     alpha.queue_turn(MockTurnScript {
         events: vec![
             NormalizedAgentEvent::TextDelta {
-                text: "VERDICT: done".to_owned(),
+                text: complete_report("done", "docs inspected", "none"),
                 segment_id: None,
             },
             NormalizedAgentEvent::ToolStarted {
@@ -1383,7 +1383,7 @@ async fn blank_edit_paths_are_filtered_from_changed_files() {
     alpha.queue_turn(MockTurnScript {
         events: vec![
             NormalizedAgentEvent::TextDelta {
-                text: "VERDICT: done".to_owned(),
+                text: complete_report("done", "math edited", "none"),
                 segment_id: None,
             },
             NormalizedAgentEvent::ToolStarted {
@@ -1449,6 +1449,174 @@ async fn blank_edit_paths_are_filtered_from_changed_files() {
         .collect();
     assert_eq!(paths, vec!["src/math.js"]);
     rig.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn multi_segment_narration_keeps_four_field_report_parseable() {
+    let alpha = provider("alpha");
+    let report = complete_report("done", "inspected layout", "none");
+    alpha.queue_turn(MockTurnScript {
+        events: vec![
+            NormalizedAgentEvent::TextDelta {
+                text: "I will inspect the repository.".to_owned(),
+                segment_id: Some("msg-1".to_owned()),
+            },
+            NormalizedAgentEvent::TextDelta {
+                text: "Second narration message.".to_owned(),
+                segment_id: Some("msg-2".to_owned()),
+            },
+            NormalizedAgentEvent::TextDelta {
+                text: report.clone(),
+                segment_id: Some("msg-3".to_owned()),
+            },
+            NormalizedAgentEvent::TurnCompleted { usage: None },
+        ],
+        ..Default::default()
+    });
+    let rig = Rig::new(vec![alpha.clone()]).await;
+    let response = rig
+        .submit(
+            "spawn-multi-segment",
+            Command::AgentTeamWorkerSpawn(spawn_params(
+                &rig.thread_id,
+                vec![target(
+                    None,
+                    Some("alpha"),
+                    "report with narration",
+                    Some(AgentTeamPermissionPolicy::ReadOnly),
+                )],
+            )),
+        )
+        .await;
+    assert_eq!(response.status, CommandStatus::Accepted);
+    let worker = spawn_workers(&response).workers.remove(0);
+    let finished = wait_worker(&rig, &worker.worker_id).await;
+    assert_eq!(finished.status, AgentTeamWorkerStatus::Completed);
+    let summary = finished.result_summary.as_deref().expect("result summary");
+    assert!(
+        summary.contains(
+            "I will inspect the repository.\n\nSecond narration message.\n\n**Status**: done"
+        ),
+        "{summary}"
+    );
+    for field in [
+        "**Status**: done",
+        "**Summary**: inspected layout",
+        "**Evidence**:",
+        "**Open items**: none",
+    ] {
+        assert!(
+            summary.contains(field),
+            "missing field `{field}` in {summary}"
+        );
+    }
+    assert_eq!(finished.reported_verdict, Some(AgentTeamVerdict::Done));
+    assert_eq!(finished.verdict, Some(AgentTeamVerdict::Done));
+    rig.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn multi_target_delegation_record_lists_every_goal_and_siblings_have_no_parent() {
+    let alpha = provider("alpha");
+    alpha.queue_turn(MockTurnScript::default());
+    alpha.queue_turn(MockTurnScript::default());
+    let rig = Rig::new(vec![alpha.clone()]).await;
+    let created = rig
+        .submit(
+            "multi-target-thread",
+            Command::ThreadCreate(ThreadCreateParams {
+                project_id: rig.project_id.clone(),
+                title: "New Thread".to_owned(),
+                provider: "alpha".to_owned(),
+                model: "m".to_owned(),
+                reasoning_effort: None,
+                permission_mode: PermissionMode::Supervised,
+                interaction_mode: InteractionMode::Normal,
+                workspace_mode: None,
+                worktree_base_branch: None,
+            }),
+        )
+        .await;
+    assert_eq!(created.status, CommandStatus::Accepted);
+    let thread_id = created.data["thread_id"]
+        .as_str()
+        .expect("thread id")
+        .to_owned();
+    let response = rig
+        .submit(
+            "multi-target-spawn",
+            Command::AgentTeamWorkerSpawn(AgentTeamWorkerSpawnParams {
+                thread_id: thread_id.clone(),
+                parent_turn_id: None,
+                trigger_source: braid_protocol::agent_team::AgentTeamTriggerSource::UserMention,
+                permission_mode: None,
+                targets: vec![
+                    target(
+                        Some("scout"),
+                        Some("alpha"),
+                        "Survey repository layout",
+                        None,
+                    ),
+                    target(
+                        Some("implementer"),
+                        Some("alpha"),
+                        "Implement the feature",
+                        None,
+                    ),
+                ],
+            }),
+        )
+        .await;
+    assert_eq!(response.status, CommandStatus::Accepted);
+    let workers = spawn_workers(&response).workers;
+    assert_eq!(workers.len(), 2);
+    for worker in &workers {
+        assert_eq!(worker.parent_worker_id, None);
+        assert_eq!(worker.depth, 0);
+    }
+    let turns = rig
+        .storage
+        .list_turns(&thread_id)
+        .await
+        .expect("thread turns");
+    let delegation = turns
+        .iter()
+        .find(|turn| turn.user_message.text.contains("[Agent Team delegation]"))
+        .expect("delegation record");
+    for expected in [
+        "@scout",
+        "Survey repository layout",
+        "@implementer",
+        "Implement the feature",
+    ] {
+        assert!(
+            delegation.user_message.text.contains(expected),
+            "missing `{expected}` in {:?}",
+            delegation.user_message.text
+        );
+    }
+    let thread = rig
+        .storage
+        .get_thread(&thread_id)
+        .await
+        .expect("thread lookup")
+        .expect("thread");
+    assert_eq!(thread.title, "Survey repository layout");
+    let worker_ids: Vec<String> = workers.iter().map(|w| w.worker_id.clone()).collect();
+    rig.handle
+        .wait_agent_team_workers(&thread_id, &worker_ids, Duration::from_secs(10))
+        .await
+        .expect("workers should finish");
+    rig.handle.shutdown().await;
+}
+
+fn complete_report(verdict: &str, summary: &str, open_items: &str) -> String {
+    format!(
+        "**Status**: {verdict}\n**Summary**: {summary}\n**Evidence**: \
+         `cargo test -p braid-core --test agent_team_worker_turns_tests` passed at \
+         crates/braid-core/tests/agent_team_worker_turns_tests.rs:380\n\
+         **Open items**: {open_items}\n\nVERDICT: {verdict}"
+    )
 }
 
 fn text_script(text: &str) -> MockTurnScript {
@@ -1630,7 +1798,7 @@ async fn failed_verification_downgrades_self_reported_done_to_blocked() {
 async fn long_result_summary_over_4000_chars_is_stored_intact() {
     let alpha = provider("alpha");
     let body = format!(
-        "**Status**: done\n**Summary**: {}\n**Evidence**: long body\n**Open items**: none\n\nVERDICT: done",
+        "**Status**: done\n**Summary**: {}\n**Evidence**: `cargo test -p braid-core --test agent_team_worker_turns_tests` passed at crates/braid-core/tests/agent_team_worker_turns_tests.rs:1660\n**Open items**: none\n\nVERDICT: done",
         "x".repeat(5200)
     );
     alpha.queue_turn(text_script(&body));
@@ -1664,8 +1832,8 @@ async fn long_result_summary_over_4000_chars_is_stored_intact() {
 #[tokio::test]
 async fn accepted_exit_code_passes_verification_and_keeps_done() {
     let alpha = provider("alpha");
-    let report = "**Status**: done\n**Summary**: ok\n**Open items**: none\n\nVERDICT: done";
-    alpha.queue_turn(text_script(report));
+    let report = complete_report("done", "ok", "none");
+    alpha.queue_turn(text_script(&report));
     let rig = Rig::new(vec![alpha]).await;
     let mut worker_target = target(
         None,

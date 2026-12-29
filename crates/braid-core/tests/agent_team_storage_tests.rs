@@ -11,8 +11,9 @@ use braid_protocol::agent_team::{
     AgentTeamAgentUpsertInput, AgentTeamIsolationMode, AgentTeamParentContextMode,
     AgentTeamPermissionPolicy, AgentTeamPlaybookRun, AgentTeamPlaybookRunStatus,
     AgentTeamPlaybookStageState, AgentTeamPlaybookStageStatus, AgentTeamPolicy,
-    AgentTeamTaskPacket, AgentTeamTriggerSource, AgentTeamVerdict, AgentTeamVerificationResult,
-    AgentTeamWorkerItemKind, AgentTeamWorkerStatus, AgentTeamWorkerSummary, AgentTeamWorkerTurn,
+    AgentTeamTaskPacket, AgentTeamToolExecutionSummary, AgentTeamToolFailure,
+    AgentTeamTriggerSource, AgentTeamVerdict, AgentTeamVerificationResult, AgentTeamWorkerItemKind,
+    AgentTeamWorkerStatus, AgentTeamWorkerSummary, AgentTeamWorkerTurn,
     AgentTeamWorktreeMergeState, ThreadArtifactKind, ThreadArtifactSource,
 };
 use braid_protocol::domain::{
@@ -114,6 +115,7 @@ fn sample_worker(
         total_usage: None,
         changed_files: Vec::new(),
         verification_results: Vec::new(),
+        tool_execution: Default::default(),
         routing_note: None,
         review_round: 0,
         summarized_to_lead: false,
@@ -242,6 +244,7 @@ async fn migration_creates_agent_team_v5_tables_indexes_and_columns() {
         "total_usage_json",
         "routing_note",
         "verification_results_json",
+        "tool_execution_json",
         "reported_verdict",
         "playbook_run_id",
         "turn_count",
@@ -916,6 +919,14 @@ async fn agent_team_workers_insert_update_status_filters_and_cascade_delete() {
                     edit_count: Some(1),
                 }]),
                 verification_results: Some(vec![verification.clone(), verification_failed]),
+                tool_execution: Some(AgentTeamToolExecutionSummary {
+                    failed_calls: vec![AgentTeamToolFailure {
+                        tool_call_id: "call-1".to_owned(),
+                        name: "mcp__braid__search".to_owned(),
+                        error: "connection refused".to_owned(),
+                    }],
+                    evidence_count: 3,
+                }),
                 routing_note: Some(Some("Switched from codex to claude".to_owned())),
                 review_round: Some(1),
                 summarized_to_lead: Some(true),
@@ -955,6 +966,12 @@ async fn agent_team_workers_insert_update_status_filters_and_cascade_delete() {
     assert_eq!(patched.verification_results.len(), 2);
     assert_eq!(patched.verification_results[0], verification);
     assert_eq!(patched.verification_results[1].exit_code, Some(1));
+    assert_eq!(patched.tool_execution.failed_calls.len(), 1);
+    assert_eq!(
+        patched.tool_execution.failed_calls[0].name,
+        "mcp__braid__search"
+    );
+    assert_eq!(patched.tool_execution.evidence_count, 3);
     assert_eq!(
         patched.routing_note.as_deref(),
         Some("Switched from codex to claude")

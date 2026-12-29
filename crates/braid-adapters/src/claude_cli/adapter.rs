@@ -120,6 +120,9 @@ struct TurnRuntime {
     /// Assistant text already delivered through partial frames, used to suppress the repeated
     /// final `assistant` text.
     streamed_text: Mutex<String>,
+    /// The id of the assistant message whose blocks are currently streaming, taken from the last
+    /// `message_start` frame, so segment ids stay distinct across messages of one turn.
+    streamed_message_id: Mutex<Option<String>>,
     /// Thinking already delivered through partial frames, used to suppress the repeated final
     /// `assistant` thinking block.
     streamed_reasoning: Mutex<String>,
@@ -1214,6 +1217,7 @@ impl ProviderAdapter for ClaudeCliAdapter {
             pending_requests: Mutex::new(HashMap::new()),
             monitor: monitor.clone(),
             streamed_text: Mutex::new(String::new()),
+            streamed_message_id: Mutex::new(None),
             streamed_reasoning: Mutex::new(String::new()),
             children: Mutex::new(HashMap::new()),
             shell_tasks: Mutex::new(ShellTasks::default()),
@@ -1538,11 +1542,33 @@ async fn handle_frame(
         "stream_event" => {
             // Partial frames carry the live text and thinking of the current content block; only
             // the inner `content_block_delta` events are meaningful here.
+            if let Some(message_id) = frame
+                .pointer("/event/message/id")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+            {
+                *runtime.streamed_message_id.lock_or_recover() = Some(message_id.to_owned());
+            }
             let delta = frame.pointer("/event/delta");
+            // A turn streams several assistant messages whose content block indexes restart at
+            // zero, so a segment id includes the message that carried the block.
+            let message_id = runtime
+                .streamed_message_id
+                .lock_or_recover()
+                .clone()
+                .or_else(|| {
+                    frame
+                        .pointer("/event/message_id")
+                        .or_else(|| frame.pointer("/message/id"))
+                        .and_then(Value::as_str)
+                        .filter(|id| !id.is_empty())
+                        .map(str::to_owned)
+                })
+                .unwrap_or_else(|| "msg".to_owned());
             let segment_id = frame
                 .pointer("/event/index")
                 .and_then(Value::as_u64)
-                .map(|index| format!("block:{index}"));
+                .map(|index| format!("{message_id}:block:{index}"));
             match delta
                 .and_then(|delta| delta.get("type"))
                 .and_then(Value::as_str)
