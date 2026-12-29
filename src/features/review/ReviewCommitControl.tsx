@@ -323,7 +323,7 @@ export function ReviewCommitControl({
           }
         }}
         title={t("Commit changes")}
-        className="relative w-[min(420px,calc(100vw-2rem))]"
+        className="w-[min(420px,calc(100vw-2rem))]"
         bodyClassName="mt-3 flex flex-col gap-2"
       >
         <button

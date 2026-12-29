@@ -1897,6 +1897,8 @@ describe("real App workbench wiring", () => {
     const commitDialog = await screen.findByRole("dialog", {
       name: "Commit changes",
     });
+    expect(commitDialog).toHaveClass("fixed");
+    expect(commitDialog).not.toHaveClass("relative");
     await waitFor(() =>
       expect(
         within(commitDialog).getByRole("textbox", { name: "Commit message" }),
