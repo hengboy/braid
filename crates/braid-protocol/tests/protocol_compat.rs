@@ -3772,6 +3772,35 @@ fn archived_session_cleanup_types_round_trip() {
 }
 
 #[test]
+fn delegation_record_origin_round_trips_on_turn() {
+    let turn: Turn = serde_json::from_value(json!({
+        "turn_id": "turn-delegation",
+        "thread_id": "thread-1",
+        "status": "completed",
+        "origin": "delegation_record"
+    }))
+    .unwrap();
+    assert_eq!(
+        turn.origin,
+        Some(braid_protocol::domain::TurnOrigin::DelegationRecord)
+    );
+    let value = serde_json::to_value(&turn).unwrap();
+    assert_eq!(value["origin"], json!("delegation_record"));
+
+    let unknown: Turn = serde_json::from_value(json!({
+        "turn_id": "turn-future",
+        "thread_id": "thread-1",
+        "status": "completed",
+        "origin": "future_origin"
+    }))
+    .unwrap();
+    assert_eq!(
+        unknown.origin,
+        Some(braid_protocol::domain::TurnOrigin::Unknown)
+    );
+}
+
+#[test]
 fn directed_wake_source_round_trips_on_turn() {
     let turn: Turn = serde_json::from_value(json!({
         "turn_id": "turn-wake",

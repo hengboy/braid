@@ -1071,7 +1071,7 @@ async fn enrich_task_packet_context_in_tx(
 
 async fn insert_delegation_record_turn_in_tx(
     transaction: &mut Transaction<'_, Sqlite>,
-    thread: &Thread,
+    thread: &mut Thread,
     workers: &[AgentTeamWorkerSummary],
     now: i64,
 ) -> Result<Option<Turn>, CoreError> {
@@ -1127,7 +1127,7 @@ async fn insert_delegation_record_turn_in_tx(
         })
         .collect::<Vec<_>>()
         .join("\n");
-    turn.origin = Some(TurnOrigin::User);
+    turn.origin = Some(TurnOrigin::DelegationRecord);
     turn.status = braid_protocol::domain::TurnStatus::Completed;
     turn.started_at = Some(now);
     turn.finished_at = Some(now);
@@ -1143,6 +1143,19 @@ async fn insert_delegation_record_turn_in_tx(
     .bind(&turn.turn_id)
     .execute(&mut **transaction)
     .await?;
+    if thread.title == NEW_THREAD_TITLE && !title_is_locked(transaction, &thread.thread_id).await? {
+        let derived = handoff::derive_prompt_title(&goal);
+        if !derived.is_empty() {
+            sqlx::query("UPDATE proj_threads SET title = ?, updated_at = ? WHERE thread_id = ?")
+                .bind(&derived)
+                .bind(now)
+                .bind(&thread.thread_id)
+                .execute(&mut **transaction)
+                .await?;
+            thread.title = derived;
+            thread.updated_at = now;
+        }
+    }
     Ok(Some(turn))
 }
 
@@ -2683,12 +2696,21 @@ impl Actor {
             .await?;
         }
 
-        if params.trigger_source == AgentTeamTriggerSource::UserMention
-            && caller_run_id.is_none()
-            && let Some(turn) =
-                insert_delegation_record_turn_in_tx(transaction, &thread, &workers, now).await?
-        {
-            events.push(("turn_completed", ServerEvent::TurnCompleted { turn }));
+        if params.trigger_source == AgentTeamTriggerSource::UserMention && caller_run_id.is_none() {
+            let previous_title = thread.title.clone();
+            if let Some(turn) =
+                insert_delegation_record_turn_in_tx(transaction, &mut thread, &workers, now).await?
+            {
+                events.push(("turn_completed", ServerEvent::TurnCompleted { turn }));
+                if thread.title != previous_title {
+                    events.push((
+                        "thread_updated",
+                        ServerEvent::ThreadUpdated {
+                            thread: thread.clone(),
+                        },
+                    ));
+                }
+            }
         }
 
         let mut outcome = Outcome::accepted(&params.thread_id);

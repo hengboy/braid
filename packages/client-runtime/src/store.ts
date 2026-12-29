@@ -829,6 +829,11 @@ export function deriveAttentionEvent(
     case "turn_completed":
     case "turn_updated": {
       const turn = event.turn;
+      // A synthetic delegation record summarizes the dispatch itself; it never
+      // represents a run ending on this thread.
+      if (turn.origin === "delegation_record") {
+        return null;
+      }
       if (
         event.type === "turn_updated" &&
         !TERMINAL_TURN_STATUSES.has(turn.status)
@@ -4000,6 +4005,11 @@ function reduceEvent(
       const threadId = normalizeThreadKey(event.turn.thread_id);
       const previous = findTurn(applied, threadId, event.turn.turn_id);
       const next = syncTurnCollections(applied, threadId, event.turn);
+      // A synthetic delegation record is stored as a turn only; it must never
+      // overwrite the thread status or clear the live hot snapshot.
+      if (event.turn.origin === "delegation_record") {
+        return next;
+      }
       // A queued turn is a future message, so ending it (a queue delete) says
       // nothing about the run the thread is actually on; only the host's own
       // thread_updated may change that status.

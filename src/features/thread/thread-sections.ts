@@ -24,9 +24,9 @@ export type ProjectGroup = {
   name: string;
   /**
    * Every listed non-archived, non-pinned thread of the project: in-flight,
-   * idle background-running and interrupted rows by newest creation first,
-   * then rows without a completion time by newest creation first, then
-   * completed rows by newest completion first.
+   * idle background- or Agent Team Worker-running and interrupted rows by newest
+   * creation first, then rows without a completion time by newest creation
+   * first, then completed rows by newest completion first.
    */
   threads: Thread[];
   /** Number of listed rows, matching `threads.length`. */
@@ -103,6 +103,34 @@ const IN_FLIGHT_STATUSES: ReadonlySet<Thread["status"]> = new Set([
 /** Whether one thread status means a run is still in flight. */
 export function isRunInFlight(status: Thread["status"]): boolean {
   return IN_FLIGHT_STATUSES.has(status);
+}
+
+/** Thread ids with an Agent Worker still queued, preparing, running or waiting approval. */
+const ACTIVE_AGENT_TEAM_WORKER_STATUSES: ReadonlySet<
+  AgentTeamWorkerSummary["status"]
+> = new Set(["queued", "preparing", "running", "waiting_approval"]);
+
+/**
+ * Thread ids whose attached Agent Team Workers still have active work. Mirrors
+ * `agentTeamWorkerActive` locally to keep this module free of UI imports.
+ */
+export function runningAgentTeamThreadIds(
+  workersByThread?: Readonly<Record<string, readonly AgentTeamWorkerSummary[]>>,
+): ReadonlySet<string> {
+  const ids = new Set<string>();
+  if (!workersByThread) {
+    return ids;
+  }
+  for (const [threadId, workers] of Object.entries(workersByThread)) {
+    if (
+      workers.some((worker) =>
+        ACTIVE_AGENT_TEAM_WORKER_STATUSES.has(worker.status),
+      )
+    ) {
+      ids.add(threadId);
+    }
+  }
+  return ids;
 }
 
 /**
@@ -256,12 +284,12 @@ function completionTime(
 
 /**
  * Orders one project group: in-flight (`preparing`, `working`,
- * `waiting_approval`), idle rows whose background task is still running, and
- * restart-interrupted conversations first, then the remaining conversations
- * without a completion time in newest-creation order, followed by completed
- * conversations ordered by newest completion time. Host `completed_at` stays
- * authoritative after a completion is opened, so clearing the Done mark never
- * regresses the row to creation order.
+ * `waiting_approval`), idle rows whose background task or Agent Team Worker is
+ * still running, and restart-interrupted conversations first, then the
+ * remaining conversations without a completion time in newest-creation order,
+ * followed by completed conversations ordered by newest completion time. Host
+ * `completed_at` stays authoritative after a completion is opened, so clearing
+ * the Done mark never regresses the row to creation order.
  */
 export function orderProjectThreads(
   threads: Thread[],
@@ -447,12 +475,12 @@ function projectGroup(
  * Groups visible projects in display order, omitting projects with no
  * unarchived conversations. Archived rows leave their project for one global
  * archived list, pinned rows leave their project for one top-most pinned list
- * (but still keep their project visible), in-flight, idle background-running
- * and restart-interrupted rows stay under their own project, and No Project
- * sorts last. Unstarted draft rows stay out of the listed sections so a fresh
- * empty conversation appears only while composing. Each project keeps its
- * active threads newest-creation first and its completed threads
- * newest-completion first.
+ * (but still keep their project visible), in-flight, idle background- or
+ * Agent Team Worker-running and restart-interrupted rows stay under their own
+ * project, and No Project sorts last. Unstarted draft rows stay out of the
+ * listed sections so a fresh empty conversation appears only while composing.
+ * Each project keeps its active threads newest-creation first and its completed
+ * threads newest-completion first.
  */
 export function buildProjectGroups(
   projects: Project[],

@@ -491,6 +491,7 @@ wire_enum! {
         User => "user",
         BackgroundWake => "background_wake",
         DirectedWake => "directed_wake",
+        DelegationRecord => "delegation_record",
     }
 }
 

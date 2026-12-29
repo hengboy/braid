@@ -683,7 +683,7 @@ export type TurnItemKind = "reasoning" | "assistant_text" | "tool_call" | "user_
 /**
  * What started a persisted turn.
  */
-export type TurnOrigin = "user" | "background_wake" | "directed_wake" | "unknown";
+export type TurnOrigin = "user" | "background_wake" | "directed_wake" | "delegation_record" | "unknown";
 
 /**
  * Persisted turn lifecycle state, including the first-class queued state.

@@ -1,4 +1,5 @@
 import type {
+  AgentTeamWorkerSummary,
   EventEnvelope,
   HostDescriptor,
   Project,
@@ -1899,6 +1900,161 @@ describe("global archived sidebar section", () => {
     ]) {
       expect(within(section).getByText(title)).toBeInTheDocument();
     }
+  });
+});
+
+describe("Agent Team worker sidebar running projection", () => {
+  beforeEach(() => {
+    localStorage.clear();
+  });
+
+  function worker(
+    overrides: Partial<AgentTeamWorkerSummary> = {},
+  ): AgentTeamWorkerSummary {
+    return {
+      worker_id: "worker-scout",
+      short_id: "scout-1",
+      parent_thread_id: "thread-1",
+      parent_turn_id: "turn-1",
+      trigger_source: "user_mention",
+      agent_id: "scout",
+      title: "Research export bottleneck",
+      provider: "opencode",
+      provider_session_id: null,
+      model: "deepseek-v4.1-flash",
+      reasoning_effort: "high",
+      permission_policy: "read_only",
+      isolation_mode: "shared_read",
+      workspace_id: "ws-1",
+      worktree_branch: null,
+      worktree_merge_state: "none",
+      merge_conflict: null,
+      task_packet: {
+        goal: "Research",
+        read_scope: [],
+        write_scope: [],
+        anchor_refs: [],
+        verify_commands: [],
+        expected_verdict: null,
+        upstream_worker_ids: [],
+        parent_context_mode: "none",
+        handoff_digest: null,
+        artifact_refs: [],
+        attachment_ids: [],
+        workspace_from_worker_id: null,
+      },
+      status: "running",
+      verdict: null,
+      result_summary: null,
+      error_code: null,
+      error_message: null,
+      usage: null,
+      total_usage: null,
+      changed_files: [],
+      verification_results: [],
+      routing_note: null,
+      review_round: 0,
+      summarized_to_lead: false,
+      consumed_by_wait: false,
+      item_count: 0,
+      turn_count: 1,
+      last_sequence: 0,
+      created_at: 1,
+      started_at: 1,
+      finished_at: null,
+      parent_worker_id: null,
+      depth: 1,
+      auto_feedback: true,
+      playbook_run_id: null,
+      ...overrides,
+    };
+  }
+
+  it("presents an idle delegated conversation as running while its worker is active", async () => {
+    const client = createFakeClient();
+    client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    client.http.listProjects.mockResolvedValue([project()]);
+    const activeThread = thread({
+      thread_id: "thread-1",
+      title: "Delegated scout",
+      status: "idle",
+      completed_at: 100,
+      updated_at: 20,
+    });
+    const completedThread = thread({
+      thread_id: "thread-2",
+      title: "Finished worker",
+      status: "idle",
+      completed_at: 200,
+      updated_at: 10,
+    });
+    client.http.listThreads.mockResolvedValue([activeThread, completedThread]);
+    client.http.listWorkspaces.mockResolvedValue([workspaceFixture()]);
+    seedThread(client, activeThread, {
+      agentTeamWorkers: [
+        worker({
+          worker_id: "worker-scout",
+          status: "running",
+          title: "Research export bottleneck",
+        }),
+      ],
+    });
+    seedThread(client, completedThread, {
+      agentTeamWorkers: [
+        worker({ worker_id: "worker-done", status: "completed" }),
+      ],
+    });
+
+    renderApp(client);
+    const sidebar = await screen.findByRole("complementary", {
+      name: /projects/i,
+    });
+
+    const activeCard = await waitFor(() => {
+      const card = sidebar.querySelector(
+        '[data-thread-card][data-thread-id="thread-1"]',
+      );
+      expect(card).not.toBeNull();
+      return card as HTMLElement;
+    });
+    expect(activeCard).toHaveAttribute("data-status-dot", "accent");
+    expect(
+      activeCard.querySelector('[data-thread-run-state="done"]'),
+    ).toBeNull();
+    expect(activeCard.querySelector("[data-thread-unread-dot]")).toBeNull();
+    expect(activeCard.querySelector("[data-running-marker]")).toHaveAttribute(
+      "data-status-ring",
+      "running",
+    );
+    expect(
+      activeCard.querySelector("[data-agent-team-agent-lines]"),
+    ).not.toBeNull();
+    expect(
+      activeCard.querySelector('[data-agent-team-agent-line="main"]'),
+    ).not.toBeNull();
+    const workerLine = activeCard.querySelector(
+      '[data-agent-team-worker-id="worker-scout"]',
+    ) as HTMLElement | null;
+    expect(workerLine).not.toBeNull();
+    expect(
+      (workerLine as HTMLElement).querySelector('[data-status-ring="running"]'),
+    ).not.toBeNull();
+    expect(
+      within(workerLine as HTMLElement).getByRole("img", { name: "Running" }),
+    ).toBeInTheDocument();
+
+    const doneCard = await waitFor(() => {
+      const card = sidebar.querySelector(
+        '[data-thread-card][data-thread-id="thread-2"]',
+      );
+      expect(card).not.toBeNull();
+      return card as HTMLElement;
+    });
+    expect(
+      doneCard.querySelector('[data-thread-run-state="done"]'),
+    ).not.toBeNull();
+    expect(doneCard).toHaveAttribute("data-status-dot", "none");
+    expect(doneCard.querySelector("[data-running-marker]")).toBeNull();
   });
 });
 

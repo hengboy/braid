@@ -1,4 +1,10 @@
-import type { Project, Thread, ThreadStatus, Turn } from "@braid/protocol-ts";
+import type {
+  AgentTeamWorkerSummary,
+  Project,
+  Thread,
+  ThreadStatus,
+  Turn,
+} from "@braid/protocol-ts";
 import { describe, expect, it } from "vitest";
 import {
   ARCHIVED_INITIAL_COUNT,
@@ -11,6 +17,7 @@ import {
   newestFirst,
   nextArchivedCount,
   orderPinnedThreads,
+  runningAgentTeamThreadIds,
   statusDot,
   threadDisplayTitle,
 } from "../features/thread/thread-sections";
@@ -55,6 +62,68 @@ function thread(
     updated_at: 100,
     archived_at: null,
     pinned_at: null,
+    ...overrides,
+  };
+}
+
+function worker(
+  overrides: Partial<AgentTeamWorkerSummary> = {},
+): AgentTeamWorkerSummary {
+  return {
+    worker_id: "worker-1",
+    short_id: "scout-1",
+    parent_thread_id: "thread-1",
+    parent_turn_id: "turn-1",
+    trigger_source: "user_mention",
+    agent_id: "scout",
+    title: "Research export bottleneck",
+    provider: "opencode",
+    provider_session_id: null,
+    model: "deepseek-v4.1-flash",
+    reasoning_effort: "high",
+    permission_policy: "read_only",
+    isolation_mode: "shared_read",
+    workspace_id: "ws-1",
+    worktree_branch: null,
+    worktree_merge_state: "none",
+    merge_conflict: null,
+    task_packet: {
+      goal: "Research",
+      read_scope: [],
+      write_scope: [],
+      anchor_refs: [],
+      verify_commands: [],
+      expected_verdict: null,
+      upstream_worker_ids: [],
+      parent_context_mode: "none",
+      handoff_digest: null,
+      artifact_refs: [],
+      attachment_ids: [],
+      workspace_from_worker_id: null,
+    },
+    status: "running",
+    verdict: null,
+    result_summary: null,
+    error_code: null,
+    error_message: null,
+    usage: null,
+    total_usage: null,
+    changed_files: [],
+    verification_results: [],
+    routing_note: null,
+    review_round: 0,
+    summarized_to_lead: false,
+    consumed_by_wait: false,
+    item_count: 0,
+    turn_count: 1,
+    last_sequence: 0,
+    created_at: 1,
+    started_at: 1,
+    finished_at: null,
+    parent_worker_id: null,
+    depth: 1,
+    auto_feedback: true,
+    playbook_run_id: null,
     ...overrides,
   };
 }
@@ -570,6 +639,74 @@ describe("flat project grouping and ordering", () => {
 
     expect(ids(newestFirst(rows))).toEqual(["new", "mid", "old"]);
     expect(ids(rows)).toEqual(["old", "new", "mid"]);
+  });
+});
+
+describe("active Agent Team worker projection", () => {
+  it("collects thread ids with any active worker status", () => {
+    const workersByThread: Record<string, AgentTeamWorkerSummary[]> = {
+      queued: [worker({ status: "queued" })],
+      preparing: [worker({ status: "preparing" })],
+      running: [worker({ status: "running" })],
+      waiting: [worker({ status: "waiting_approval" })],
+      completed: [worker({ status: "completed" })],
+      failed: [worker({ status: "failed" })],
+      cancelled: [worker({ status: "cancelled" })],
+      interrupted: [worker({ status: "interrupted" })],
+      mixed: [
+        worker({ worker_id: "worker-done", status: "completed" }),
+        worker({ worker_id: "worker-live", status: "running" }),
+      ],
+      empty: [],
+    };
+
+    expect([...runningAgentTeamThreadIds(workersByThread)].sort()).toEqual([
+      "mixed",
+      "preparing",
+      "queued",
+      "running",
+      "waiting",
+    ]);
+    expect(runningAgentTeamThreadIds(undefined).size).toBe(0);
+  });
+
+  it("keeps active-worker rows in the running block alongside background tasks", () => {
+    const projects = [project("proj-a", "Alpha")];
+    const workerRunning = thread("worker-running", "proj-a", {
+      status: "idle",
+      completed_at: 1_000,
+      updated_at: 200,
+    });
+    const backgroundRunning = thread("background-running", "proj-a", {
+      status: "idle",
+      completed_at: 900,
+      updated_at: 300,
+    });
+    const done = thread("done", "proj-a", {
+      status: "idle",
+      completed_at: 2_000,
+      updated_at: 400,
+    });
+    const runningIds = new Set([
+      ...new Set([backgroundRunning.thread_id]),
+      ...runningAgentTeamThreadIds({
+        [workerRunning.thread_id]: [worker({ status: "preparing" })],
+      }),
+    ]);
+
+    const result = buildProjectGroups(
+      projects,
+      [done, workerRunning, backgroundRunning],
+      undefined,
+      undefined,
+      runningIds,
+    );
+
+    expect(ids(at(result.groups, 0).threads)).toEqual([
+      workerRunning.thread_id,
+      backgroundRunning.thread_id,
+      done.thread_id,
+    ]);
   });
 });
 

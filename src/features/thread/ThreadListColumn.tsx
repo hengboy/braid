@@ -64,6 +64,7 @@ import {
   newestFirst,
   nextArchivedCount,
   type ProjectGroups,
+  runningAgentTeamThreadIds,
   type SidebarHostGroup,
   type SidebarHostStatus,
   type StatusDot,
@@ -340,12 +341,18 @@ function resolveHostView(
     displayProjects.map((project) => [project.project_id, project]),
   );
   const projectPathHints = disambiguateProjectPaths(displayProjects);
+  // An idle conversation with a running background task or active Agent Team
+  // Worker stays presented and ordered as running, matching the row treatment.
+  const backgroundRunningThreadIds = new Set([
+    ...(input.backgroundRunningThreadIds ?? []),
+    ...runningAgentTeamThreadIds(input.agentTeamWorkersByThread),
+  ]);
   const projectGroups = buildProjectGroups(
     displayProjects,
     input.flatThreads,
     t,
     input.doneThreadTimes,
-    input.backgroundRunningThreadIds,
+    backgroundRunningThreadIds,
     input.turnsByThread,
   );
   const allActiveThreads = [
@@ -396,6 +403,7 @@ function resolveHostView(
     noProjectPlaceholder,
     projectById,
     projectPathHints,
+    backgroundRunningThreadIds,
     projectGroups,
     allActiveThreads,
     archivedList,
@@ -486,7 +494,8 @@ function SectionHeader({ title, count, dot }: SectionHeaderProps) {
  * completion time by newest creation, then completed conversations by newest
  * completion, so opening or refreshing a conversation never reshuffles it.
  * Unstarted draft rows stay out of the list until the first message starts a
- * run. In-flight conversations and the conversations a host restart interrupted
+ * run. In-flight conversations, idle rows whose background task or Agent Team
+ * Worker is still running, and the conversations a host restart interrupted
  * stay inside their own project group with that same order, so an in-flight run
  * never leaves the project the reader is watching while still sitting above
  * idle rows. Grouped cards omit the
