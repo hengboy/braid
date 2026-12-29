@@ -32,6 +32,7 @@ import type {
   HostDescriptor,
   HostToClient,
   PermissionMode,
+  PluginCatalogStatus,
   PluginListResponse,
   PluginSummary,
   Project,
@@ -335,6 +336,7 @@ export type PluginState = {
   loaded: boolean;
   items: PluginSummary[];
   catalogSources: string[];
+  catalogStatus: PluginCatalogStatus | null;
 };
 
 function emptyPluginState(): PluginState {
@@ -343,6 +345,7 @@ function emptyPluginState(): PluginState {
     loaded: false,
     items: [],
     catalogSources: [],
+    catalogStatus: null,
   };
 }
 
@@ -4782,6 +4785,7 @@ export function createBraidStore(): BraidStoreApi {
           loaded: true,
           items: response.plugins,
           catalogSources: response.catalog_sources,
+          catalogStatus: response.catalog_status ?? null,
         },
       }));
     },

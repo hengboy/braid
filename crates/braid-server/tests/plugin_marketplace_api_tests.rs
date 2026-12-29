@@ -2,6 +2,7 @@
 //! and orchestrator MCP token scoping.
 
 use std::path::{Path, PathBuf};
+use std::process::Command as ProcessCommand;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -22,7 +23,7 @@ use braid_core::ports::{
 use braid_core::runtime::{Runtime, RuntimeConfig, RuntimeHandle, RuntimePorts};
 use braid_core::storage::{Storage, StorageConfig};
 use braid_core::testing::{MockProvider, MockRegistry, MockTurnScript};
-use braid_plugins::host_version;
+use braid_plugins::{PluginCatalogSourceConfig, hash_plugin_tree, host_version};
 use braid_protocol::agent_team::{AgentTeamPermissionPolicy, AgentTeamTaskPacket};
 use braid_protocol::domain::{InteractionMode, PermissionMode, ServerEvent};
 use braid_protocol::error::ErrorCode;
@@ -52,11 +53,370 @@ fn envelope(command_id: &str, command: Command) -> CommandEnvelope {
     }
 }
 
-fn repo_plugins_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("..")
-        .join("..")
-        .join("plugins")
+fn git(dir: &Path, args: &[&str]) -> String {
+    let output = ProcessCommand::new("git")
+        .current_dir(dir)
+        .args(args)
+        .env("GIT_AUTHOR_NAME", "Braid Test")
+        .env("GIT_AUTHOR_EMAIL", "braid@example.test")
+        .env("GIT_COMMITTER_NAME", "Braid Test")
+        .env("GIT_COMMITTER_EMAIL", "braid@example.test")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .unwrap_or_else(|error| panic!("cannot run git {}: {error}", args.join(" ")));
+    assert!(
+        output.status.success(),
+        "git {} failed: {}",
+        args.join(" "),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).trim().to_owned()
+}
+
+struct CatalogFixture {
+    root: PathBuf,
+    url: String,
+    git_ref: String,
+}
+
+impl CatalogFixture {
+    fn new(root: &Path) -> Self {
+        std::fs::create_dir_all(root).expect("fixture repo dir");
+        git(root, &["init", "-q"]);
+        git(root, &["checkout", "-q", "-b", "main"]);
+        git(root, &["config", "user.email", "braid@example.test"]);
+        git(root, &["config", "user.name", "Braid Test"]);
+        Self {
+            root: root.to_path_buf(),
+            url: root.to_string_lossy().into_owned(),
+            git_ref: "main".to_owned(),
+        }
+    }
+
+    fn commit(&self, message: &str) -> String {
+        git(&self.root, &["add", "-A"]);
+        git(&self.root, &["commit", "-q", "-m", message]);
+        git(&self.root, &["rev-parse", "HEAD"])
+    }
+
+    fn release_entry(
+        &self,
+        relative: &str,
+        version: &str,
+        commit: &str,
+        execution: &str,
+        capabilities: &[&str],
+    ) -> Value {
+        let root = self.root.join(relative);
+        let content_hash = hash_plugin_tree(&root).expect("fixture content hash");
+        json!({
+            "version": version,
+            "contentHash": content_hash,
+            "commit": commit,
+            "execution": execution,
+            "minimumBraid": "0.1.0",
+            "capabilities": capabilities,
+        })
+    }
+
+    fn catalog_entry(
+        &self,
+        id: &str,
+        name: &str,
+        description: &str,
+        categories: &[&str],
+        relative: &str,
+        releases: Vec<Value>,
+    ) -> Value {
+        json!({
+            "id": id,
+            "name": name,
+            "description": description,
+            "categories": categories,
+            "official": true,
+            "source": {
+                "kind": "git",
+                "url": self.url,
+                "ref": self.git_ref,
+                "path": relative,
+            },
+            "releases": releases,
+        })
+    }
+
+    fn write_catalog(&self, plugins: Vec<Value>) -> String {
+        let catalog = json!({
+            "schema": "braid-catalog",
+            "catalogVersion": 1,
+            "name": "Synthetic Marketplace Fixture",
+            "owner": "braid",
+            "plugins": plugins,
+        });
+        std::fs::write(
+            self.root.join("braid-catalog.json"),
+            serde_json::to_string_pretty(&catalog).expect("catalog JSON"),
+        )
+        .expect("catalog written");
+        self.commit("publish catalog")
+    }
+}
+
+fn write_fixture_plugin(root: &Path, manifest: &Value, files: &[(&str, &str)]) {
+    std::fs::create_dir_all(root).expect("package dir");
+    std::fs::write(
+        root.join("braid-plugin.json"),
+        serde_json::to_string_pretty(manifest).expect("manifest JSON"),
+    )
+    .expect("manifest written");
+    std::fs::write(root.join("README.md"), "# Fixture plugin\n").expect("readme written");
+    for (relative, content) in files {
+        let path = root.join(relative);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).expect("fixture file parent");
+        }
+        std::fs::write(path, content).expect("fixture file written");
+    }
+}
+
+fn agent_team_manifest() -> Value {
+    json!({
+        "schema": "braid-plugin",
+        "id": "agent-team",
+        "publisher": "braid",
+        "name": "Agent Team",
+        "version": "1.0.0",
+        "description": "Synthetic Agent Team marketplace fixture",
+        "execution": "sandboxed-ui",
+        "engines": { "braid": format!(">={}", host_version()) },
+        "capabilities": ["settings:own", "storage:own"],
+        "contributes": {
+            "panels": [
+                {
+                    "id": "agent-team-overview",
+                    "title": "Agent Team",
+                    "ui": "components",
+                    "entry": "ui/panel.json"
+                },
+                {
+                    "id": "agent-team-settings",
+                    "title": "Agent Team",
+                    "ui": "components",
+                    "entry": "ui/settings.json"
+                }
+            ],
+            "settings": [],
+            "settingsSections": [{
+                "id": "agent-team",
+                "title": "Agent Team",
+                "description": "Manage Team Agents and collaboration policies.",
+                "mode": "panel",
+                "panelId": "agent-team-settings",
+                "scopes": ["global"]
+            }],
+            "composerMentions": [],
+            "commands": [{
+                "id": "agent-team.open_settings",
+                "title": "Agent Team settings...",
+                "surfaces": ["palette", "session_context"],
+                "action": {
+                    "kind": "open_settings_section",
+                    "sectionId": "agent-team"
+                }
+            }],
+            "mcpServers": []
+        }
+    })
+}
+
+fn workspace_notes_manifest() -> Value {
+    json!({
+        "schema": "braid-plugin",
+        "id": "workspace-notes",
+        "publisher": "braid",
+        "name": "Workspace Notes",
+        "version": "1.0.0",
+        "description": "Synthetic sandboxed workspace notes fixture",
+        "execution": "sandboxed-ui",
+        "engines": { "braid": format!(">={}", host_version()) },
+        "capabilities": ["settings:own", "storage:own"],
+        "contributes": {
+            "panels": [{
+                "id": "notes-board",
+                "title": "Workspace Notes",
+                "ui": "components",
+                "entry": "ui/panel.json"
+            }],
+            "settings": [{
+                "key": "note_title",
+                "title": "Default note title",
+                "description": "Heading shown at the top of the workspace notes panel.",
+                "type": "string",
+                "default": "Workspace Notes"
+            }],
+            "settingsSections": [{
+                "id": "workspace-notes",
+                "title": "Workspace Notes",
+                "mode": "hybrid",
+                "panelId": "notes-board",
+                "settingKeys": ["note_title"]
+            }],
+            "composerMentions": [],
+            "commands": [],
+            "mcpServers": []
+        }
+    })
+}
+
+fn quick_prompts_manifest() -> Value {
+    json!({
+        "schema": "braid-plugin",
+        "id": "quick-prompts",
+        "publisher": "braid",
+        "name": "Quick Prompts",
+        "version": "1.0.0",
+        "description": "Synthetic declarative prompt presets fixture",
+        "execution": "declarative",
+        "engines": { "braid": format!(">={}", host_version()) },
+        "capabilities": ["settings:own"],
+        "contributes": {
+            "panels": [],
+            "settings": [{
+                "key": "default_tone",
+                "title": "Default prompt tone",
+                "type": "string",
+                "default": "concise",
+                "enum": ["concise", "detailed"]
+            }],
+            "settingsSections": [{
+                "id": "quick-prompts",
+                "title": "Quick Prompts",
+                "mode": "form"
+            }],
+            "composerMentions": [],
+            "commands": [{
+                "id": "quick-prompts.explain",
+                "title": "Quick Prompt: Explain"
+            }],
+            "mcpServers": []
+        }
+    })
+}
+
+fn create_catalog_fixture(root: &Path) -> CatalogFixture {
+    let fixture = CatalogFixture::new(root);
+    let overview_panel = json!({
+        "title": "Agent Team",
+        "nodes": [{
+            "kind": "stack",
+            "id": "agent-team-overview-root",
+            "children": [{
+                "kind": "callout",
+                "id": "agent-team-overview-note",
+                "tone": "info",
+                "text": "Synthetic Agent Team overview",
+                "children": []
+            }]
+        }]
+    });
+    let settings_panel = json!({
+        "title": "Agent Team",
+        "nodes": [{
+            "kind": "stack",
+            "id": "agent-team-settings-root",
+            "children": [{
+                "kind": "text",
+                "id": "agent-team-settings-note",
+                "text": "Synthetic Agent Team settings",
+                "children": []
+            }]
+        }]
+    });
+    let notes_panel = json!({
+        "kind": "stack",
+        "id": "workspace-notes-root",
+        "label": "Workspace Notes",
+        "children": [{
+            "kind": "callout",
+            "id": "workspace-notes-intro",
+            "tone": "info",
+            "text": "Synthetic workspace notes",
+            "children": []
+        }]
+    });
+    write_fixture_plugin(
+        &fixture.root.join("plugins/agent-team"),
+        &agent_team_manifest(),
+        &[
+            (
+                "ui/panel.json",
+                &serde_json::to_string_pretty(&overview_panel).unwrap(),
+            ),
+            (
+                "ui/settings.json",
+                &serde_json::to_string_pretty(&settings_panel).unwrap(),
+            ),
+        ],
+    );
+    write_fixture_plugin(
+        &fixture.root.join("plugins/workspace-notes"),
+        &workspace_notes_manifest(),
+        &[(
+            "ui/panel.json",
+            &serde_json::to_string_pretty(&notes_panel).unwrap(),
+        )],
+    );
+    write_fixture_plugin(
+        &fixture.root.join("plugins/quick-prompts"),
+        &quick_prompts_manifest(),
+        &[],
+    );
+    let plugin_commit = fixture.commit("add official fixture plugins");
+    let entries = vec![
+        fixture.catalog_entry(
+            "braid.agent-team",
+            "Agent Team",
+            "Synthetic Agent Team marketplace fixture",
+            &["agent-team", "agents"],
+            "plugins/agent-team",
+            vec![fixture.release_entry(
+                "plugins/agent-team",
+                "1.0.0",
+                &plugin_commit,
+                "sandboxed-ui",
+                &["settings:own", "storage:own"],
+            )],
+        ),
+        fixture.catalog_entry(
+            "braid.workspace-notes",
+            "Workspace Notes",
+            "Synthetic workspace notes fixture",
+            &["notes", "ui"],
+            "plugins/workspace-notes",
+            vec![fixture.release_entry(
+                "plugins/workspace-notes",
+                "1.0.0",
+                &plugin_commit,
+                "sandboxed-ui",
+                &["settings:own", "storage:own"],
+            )],
+        ),
+        fixture.catalog_entry(
+            "braid.quick-prompts",
+            "Quick Prompts",
+            "Synthetic declarative prompt presets fixture",
+            &["prompts"],
+            "plugins/quick-prompts",
+            vec![fixture.release_entry(
+                "plugins/quick-prompts",
+                "1.0.0",
+                &plugin_commit,
+                "declarative",
+                &["settings:own"],
+            )],
+        ),
+    ];
+    fixture.write_catalog(entries);
+    fixture
 }
 
 struct FakeGit;
@@ -140,6 +500,7 @@ impl GitWorkspacePort for FakeGit {
 
 struct Rig {
     _dir: TempDir,
+    catalog: CatalogFixture,
     data_dir: PathBuf,
     storage: Storage,
     state: Arc<ServerState>,
@@ -167,11 +528,19 @@ impl Rig {
         let provider = Arc::new(MockProvider::new("alpha", ProviderCapabilities::default()));
         let providers: Arc<dyn ProviderRegistry> =
             Arc::new(MockRegistry::new(vec![provider.clone()]));
+        let catalog = create_catalog_fixture(&dir.path().join("catalog-repo"));
         let bridge_slots = plugin_host_bridge(storage.clone(), None);
         let bridge: Arc<dyn braid_plugins::HostBridge> = bridge_slots.bridge.clone();
-        let plugins = build_plugin_service_with_bridge(&data_dir, Some(repo_plugins_dir()), bridge)
-            .await
-            .expect("plugin service boots");
+        let plugins = build_plugin_service_with_bridge(
+            &data_dir,
+            Some(PluginCatalogSourceConfig {
+                url: catalog.url.clone(),
+                git_ref: catalog.git_ref.clone(),
+            }),
+            bridge,
+        )
+        .await
+        .expect("plugin service boots");
         let ports = RuntimePorts {
             git: Arc::new(FakeGit),
             ..RuntimePorts::default()
@@ -245,6 +614,7 @@ impl Rig {
         let router = build_router(state.clone());
         Self {
             _dir: dir,
+            catalog,
             data_dir,
             storage,
             state,
@@ -480,7 +850,14 @@ async fn marketplace_api_lists_validates_installs_panels_updates_and_uninstalls(
         .http(
             "POST",
             "/api/plugins/validate",
-            Some(json!({ "path": repo_plugins_dir().join("workspace-notes").to_string_lossy() })),
+            Some(json!({
+                "path": rig
+                    .catalog
+                    .root
+                    .join("plugins")
+                    .join("workspace-notes")
+                    .to_string_lossy()
+            })),
         )
         .await;
     assert_eq!(valid_report.0, StatusCode::OK, "{}", valid_report.1);
@@ -1376,6 +1753,198 @@ async fn plugin_command_route_serves_declarative_and_sidecar_commands() {
             "tab": null
         }),
         "{agent_team}"
+    );
+
+    rig.runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn catalog_refresh_endpoint_fetches_latest_catalog_commit_and_returns_fresh_list() {
+    let rig = Rig::new().await;
+
+    let (status, initial) = rig.http("GET", "/api/plugins", None).await;
+    assert_eq!(status, StatusCode::OK, "{initial}");
+    let initial_status = &initial["catalog_status"];
+    assert_eq!(initial_status["url"], json!(rig.catalog.url), "{initial}");
+    assert_eq!(initial_status["git_ref"], json!("main"), "{initial}");
+    assert_eq!(initial_status["cached"], json!(true), "{initial}");
+    assert_eq!(initial_status["error"], json!(null), "{initial}");
+    let initial_commit = initial_status["commit"]
+        .as_str()
+        .expect("initial catalog commit")
+        .to_owned();
+    assert_eq!(initial_commit.len(), 40, "{initial}");
+
+    // Publishing a new catalog commit after review must be picked up by the refresh route.
+    let catalog_path = rig.catalog.root.join("braid-catalog.json");
+    let mut catalog: Value = serde_json::from_str(
+        &std::fs::read_to_string(&catalog_path).expect("fixture catalog readable"),
+    )
+    .expect("fixture catalog JSON");
+    let notes = catalog["plugins"]
+        .as_array_mut()
+        .expect("catalog plugins")
+        .iter_mut()
+        .find(|plugin| plugin["id"] == json!("braid.workspace-notes"))
+        .expect("workspace-notes entry");
+    notes["description"] = json!("Refreshed workspace notes description");
+    std::fs::write(
+        &catalog_path,
+        serde_json::to_string_pretty(&catalog).expect("catalog JSON"),
+    )
+    .expect("updated catalog written");
+    let new_commit = rig.catalog.commit("update catalog description");
+    assert_ne!(new_commit, initial_commit);
+
+    let (status, refreshed) = rig.http("POST", "/api/plugins/refresh", None).await;
+    assert_eq!(status, StatusCode::OK, "{refreshed}");
+    assert_eq!(
+        refreshed["catalog_status"]["commit"],
+        json!(new_commit),
+        "{refreshed}"
+    );
+    assert_eq!(refreshed["catalog_status"]["cached"], json!(true));
+    assert_eq!(refreshed["catalog_status"]["error"], json!(null));
+    let refreshed_notes = refreshed["plugins"]
+        .as_array()
+        .expect("plugins")
+        .iter()
+        .find(|plugin| plugin["qualified_key"] == json!("braid.workspace-notes"))
+        .expect("workspace-notes listed");
+    assert_eq!(
+        refreshed_notes["description"],
+        json!("Refreshed workspace notes description"),
+        "{refreshed}"
+    );
+
+    // The refresh route sits behind the authenticated API subtree.
+    let request = Request::builder()
+        .method("POST")
+        .uri("/api/plugins/refresh")
+        .body(Body::empty())
+        .expect("request");
+    let response = rig
+        .router
+        .clone()
+        .oneshot(request)
+        .await
+        .expect("router responds");
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+    rig.runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn catalog_refresh_failure_reports_error_and_keeps_cached_catalog() {
+    let rig = Rig::new().await;
+
+    let (status, before) = rig.http("GET", "/api/plugins", None).await;
+    assert_eq!(status, StatusCode::OK, "{before}");
+    let cached_commit = before["catalog_status"]["commit"].clone();
+    assert!(cached_commit.is_string(), "{before}");
+
+    let hidden = rig.catalog.root.with_extension("hidden");
+    std::fs::rename(&rig.catalog.root, &hidden).expect("hide fixture catalog repo");
+
+    let (status, failed) = rig.http("POST", "/api/plugins/refresh", None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{failed}");
+    assert_eq!(failed["code"], json!("invalid_state"), "{failed}");
+    assert!(
+        failed["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("git"),
+        "{failed}"
+    );
+
+    let (status, after) = rig.http("GET", "/api/plugins", None).await;
+    assert_eq!(status, StatusCode::OK, "{after}");
+    assert_eq!(after["catalog_status"]["commit"], cached_commit, "{after}");
+    assert_eq!(after["catalog_status"]["cached"], json!(true), "{after}");
+    assert!(
+        after["catalog_status"]["error"].as_str().is_some(),
+        "failed refresh must record the error beside the cached snapshot: {after}"
+    );
+    assert!(
+        after["plugins"]
+            .as_array()
+            .expect("plugins")
+            .iter()
+            .any(|plugin| plugin["qualified_key"] == json!("braid.workspace-notes")),
+        "cached catalog plugins must survive a failed refresh: {after}"
+    );
+
+    std::fs::rename(&hidden, &rig.catalog.root).expect("restore fixture catalog repo");
+    rig.runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn marketplace_install_and_update_reject_stale_expected_catalog_commit() {
+    let rig = Rig::new().await;
+    let stale_commit = "0".repeat(40);
+
+    let (status, rejected) = rig
+        .http(
+            "POST",
+            "/api/plugins/install",
+            Some(json!({
+                "source": { "kind": "catalog", "location": "braid.workspace-notes" },
+                "approve_access_growth": false,
+                "expected_catalog_commit": stale_commit
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{rejected}");
+    assert_eq!(rejected["code"], json!("invalid_state"), "{rejected}");
+    assert!(
+        rejected["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("catalog changed"),
+        "{rejected}"
+    );
+
+    let (status, listed) = rig.http("GET", "/api/plugins", None).await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    let catalog_commit = listed["catalog_status"]["commit"]
+        .as_str()
+        .expect("catalog commit")
+        .to_owned();
+    let (status, installed) = rig
+        .http(
+            "POST",
+            "/api/plugins/install",
+            Some(json!({
+                "source": { "kind": "catalog", "location": "braid.workspace-notes" },
+                "approve_access_growth": false,
+                "expected_catalog_commit": catalog_commit
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{installed}");
+    assert_eq!(
+        installed["plugin"]["status"],
+        json!("active"),
+        "{installed}"
+    );
+
+    let (status, rejected_update) = rig
+        .http(
+            "POST",
+            "/api/plugins/braid.workspace-notes/update",
+            Some(json!({
+                "approve_access_growth": false,
+                "expected_catalog_commit": stale_commit
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{rejected_update}");
+    assert!(
+        rejected_update["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("catalog changed"),
+        "{rejected_update}"
     );
 
     rig.runtime.shutdown().await;

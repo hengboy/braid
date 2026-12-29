@@ -1409,7 +1409,7 @@ async fn call_tool(
                 .handoff
                 .as_ref()
                 .filter(|handoff| handoff.status == BrowserHandoffStatus::Completed)
-                .and_then(|_| response.lease.as_ref())
+                .and(response.lease.as_ref())
                 .filter(|lease| lease.status == LeaseStatus::Active)
                 .map(|lease| lease.fencing_token);
             Ok(json!({

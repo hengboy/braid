@@ -86,24 +86,3 @@ if (process.platform !== "win32") {
   chmodSync(staged, 0o755);
 }
 console.log(`prepare-pack: staged ${staged}`);
-
-const pluginsDir = path.join(repoRoot, "plugins");
-const catalogPath = path.join(pluginsDir, "catalog", "braid-catalog.json");
-if (!existsSync(catalogPath)) {
-  throw new Error(`prepare-pack: missing official plugin catalog ${catalogPath}`);
-}
-const agentTeamSidecar = path.join(
-  pluginsDir,
-  "agent-team",
-  "bin",
-  "agent-team-sidecar.mjs",
-);
-if (!existsSync(agentTeamSidecar)) {
-  throw new Error(
-    `prepare-pack: missing agent-team plugin sidecar ${agentTeamSidecar}`,
-  );
-}
-if (process.platform !== "win32") {
-  chmodSync(agentTeamSidecar, 0o755);
-}
-console.log(`prepare-pack: verified official plugins at ${pluginsDir}`);

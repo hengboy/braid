@@ -1430,7 +1430,7 @@ describe("plugin hot-plug workbench wiring", () => {
     ).toBeNull();
   });
 
-  it("opens the Agent Team plugin settings section from marketplace Configure for the bundled plugin", async () => {
+  it("opens the Agent Team plugin settings section from marketplace Configure for the official plugin", async () => {
     const user = userEvent.setup();
     const harness = installPluginHarness();
     const { client } = harness;

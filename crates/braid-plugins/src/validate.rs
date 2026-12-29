@@ -19,7 +19,8 @@ use crate::manifest::{
     StrictPluginManifest, StrictPluginSetting, parse_capability, parse_command_surface,
     parse_execution_profile, parse_navigation_kind, parse_panel_ui, parse_setting_control,
     parse_setting_type, parse_settings_scope, parse_settings_section_mode,
-    parse_strict_manifest_file, strict_manifest_to_protocol,
+    parse_strict_catalog_str, parse_strict_manifest_file, strict_catalog_checks,
+    strict_manifest_to_protocol,
 };
 
 /// Controlled icon tokens a settings section may reference.
@@ -110,7 +111,8 @@ pub fn is_privileged_capability(capability: PluginCapability) -> bool {
     )
 }
 
-fn identity_segment_valid(raw: &str) -> bool {
+/// Whether a manifest id or publisher segment matches the qualified identifier grammar.
+pub fn identity_segment_valid(raw: &str) -> bool {
     let bytes = raw.as_bytes();
     if bytes.len() < 2 || bytes.len() > 48 {
         return false;
@@ -1139,6 +1141,45 @@ fn is_executable_file(path: &Path) -> bool {
     {
         let _ = path;
         true
+    }
+}
+
+/// Validate a local `braid-catalog.json` document strictly and return an itemized report.
+pub fn validate_catalog_file(path: &Path) -> PluginValidationReport {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(error) => {
+            return failure_report(
+                "catalog_schema",
+                format!("cannot inspect catalog {}: {error}", path.display()),
+            );
+        }
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return failure_report(
+            "catalog_schema",
+            format!("catalog {} must be a regular file", path.display()),
+        );
+    }
+    let raw = match fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(error) => {
+            return failure_report(
+                "catalog_schema",
+                format!("cannot read catalog {}: {error}", path.display()),
+            );
+        }
+    };
+    let strict = match parse_strict_catalog_str(&raw) {
+        Ok(strict) => strict,
+        Err(error) => return failure_report("catalog_schema", error.to_string()),
+    };
+    let checks = strict_catalog_checks(&strict);
+    let valid = !checks.is_empty() && checks.iter().all(|check| check.passed);
+    PluginValidationReport {
+        valid,
+        checks,
+        ..PluginValidationReport::default()
     }
 }
 

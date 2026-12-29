@@ -23,6 +23,7 @@ fn local_request(path: &Path) -> PluginInstallRequest {
             location: path.to_string_lossy().to_string(),
         },
         approve_access_growth: true,
+        expected_catalog_commit: None,
     }
 }
 
@@ -146,7 +147,7 @@ async fn full_hot_plug_lifecycle_with_settings_update_rollback_and_uninstall() {
 
     // Content update without privilege growth succeeds without approval.
     write_declarative_plugin(&source, "demo", "1.1.0");
-    let updated_plugin = service.update(key, false).await.unwrap();
+    let updated_plugin = service.update(key, false, None).await.unwrap();
     let summary = updated_plugin.plugin.unwrap();
     assert_eq!(summary.version, "1.1.0");
     assert_eq!(summary.previous_version.as_deref(), Some("1.0.0"));
@@ -166,7 +167,7 @@ async fn full_hot_plug_lifecycle_with_settings_update_rollback_and_uninstall() {
     growth_manifest["capabilities"] = json!(["settings:own", "notifications:show"]);
     write_plugin(&source, &growth_manifest, &[("README.md", "# Growth\n")]);
     let growth_hash = hash_plugin_tree(&source).unwrap();
-    let blocked = service.update(key, false).await.unwrap_err();
+    let blocked = service.update(key, false, None).await.unwrap_err();
     assert_eq!(blocked.category(), "access_growth");
     assert!(blocked.to_string().contains("notifications:show"));
     assert_eq!(
@@ -185,7 +186,12 @@ async fn full_hot_plug_lifecycle_with_settings_update_rollback_and_uninstall() {
             && entry.detail.contains("access_growth")
     }));
 
-    let approved = service.update(key, true).await.unwrap().plugin.unwrap();
+    let approved = service
+        .update(key, true, None)
+        .await
+        .unwrap()
+        .plugin
+        .unwrap();
     assert_eq!(approved.version, "1.2.0");
     assert!(
         approved
@@ -279,7 +285,7 @@ async fn rollback_rejects_tampered_previous_tree() {
         .unwrap();
 
     write_declarative_plugin(&source, "tamper", "1.1.0");
-    service.update(key, false).await.unwrap();
+    service.update(key, false, None).await.unwrap();
     fs::write(
         version_dir(&data_dir, key, &first_hash).join("README.md"),
         "tampered",
@@ -298,13 +304,85 @@ async fn rollback_rejects_tampered_previous_tree() {
 async fn archive_and_catalog_install_with_sandboxed_panel() {
     let temp = tempfile::tempdir().unwrap();
     let data_dir = temp.path().join("data");
-    let config = PluginServiceConfig::new(&data_dir)
-        .with_catalog_paths(vec![official_catalog_path()])
-        .with_bootstrap_official(false);
-    let service = PluginService::new(config).await.unwrap();
+    let repo = PluginRepo::new(&temp.path().join("catalog-repo"));
+    let mut manifest = base_manifest(
+        "workspace-notes",
+        "braid",
+        "Workspace Notes",
+        "1.0.0",
+        "sandboxed-ui",
+    );
+    manifest["capabilities"] = json!(["settings:own", "storage:own"]);
+    manifest["contributes"]["panels"] = json!([{
+        "id": "notes-board",
+        "title": "Workspace Notes",
+        "ui": "components",
+        "entry": "ui/panel.json"
+    }]);
+    manifest["contributes"]["settings"] = json!([{
+        "key": "note_title",
+        "title": "Default note title",
+        "description": "Heading shown at the top of the workspace notes panel.",
+        "type": "string",
+        "default": "Workspace Notes"
+    }]);
+    manifest["contributes"]["settingsSections"] = json!([{
+        "id": "workspace-notes",
+        "title": "Workspace Notes",
+        "mode": "hybrid",
+        "panelId": "notes-board",
+        "settingKeys": ["note_title"]
+    }]);
+    let panel = json!({
+        "kind": "stack",
+        "id": "workspace-notes-root",
+        "label": "Workspace Notes",
+        "children": [{
+            "kind": "callout",
+            "id": "workspace-notes-intro",
+            "tone": "info",
+            "text": "Sandboxed notes",
+            "children": []
+        }]
+    });
+    repo.write_plugin(
+        "plugins/workspace-notes",
+        &manifest,
+        &[
+            ("README.md", "# Workspace Notes\n"),
+            (
+                "ui/panel.json",
+                &serde_json::to_string_pretty(&panel).unwrap(),
+            ),
+        ],
+    );
+    repo.commit("add workspace notes plugin");
+    let release = repo.release_entry(
+        "plugins/workspace-notes",
+        "sandboxed-ui",
+        &["settings:own", "storage:own"],
+        Some("Initial notes release"),
+    );
+    let entry = repo.catalog_entry(
+        "braid.workspace-notes",
+        "Workspace Notes",
+        "Sandboxed workspace notes plugin",
+        &["notes", "ui"],
+        true,
+        "plugins/workspace-notes",
+        vec![release],
+    );
+    repo.write_catalog(vec![entry]);
+    let catalog_commit = repo.head();
 
+    let service = repo.service(&data_dir).await;
     let listed = service.list_plugins().await.unwrap();
-    assert_eq!(listed.plugins.len(), 3);
+    assert_eq!(listed.plugins.len(), 1);
+    assert_eq!(listed.catalog_sources, vec![repo.url.clone()]);
+    let status = listed.catalog_status.as_ref().expect("catalog status");
+    assert!(status.cached);
+    assert_eq!(status.commit.as_deref(), Some(catalog_commit.as_str()));
+    assert_eq!(status.error, None);
     assert!(
         listed
             .plugins
@@ -317,7 +395,6 @@ async fn archive_and_catalog_install_with_sandboxed_panel() {
             .iter()
             .all(|plugin| plugin.official && !plugin.installed)
     );
-    assert_eq!(listed.catalog_sources.len(), 1);
 
     let installed = service
         .install(PluginInstallRequest {
@@ -326,6 +403,7 @@ async fn archive_and_catalog_install_with_sandboxed_panel() {
                 location: "braid.workspace-notes".into(),
             },
             approve_access_growth: true,
+            expected_catalog_commit: Some(catalog_commit.clone()),
         })
         .await
         .unwrap();
@@ -337,6 +415,14 @@ async fn archive_and_catalog_install_with_sandboxed_panel() {
     assert_eq!(
         summary.source.unwrap().kind,
         PluginInstallSourceKind::Catalog
+    );
+    assert_eq!(
+        summary.catalog_commit.as_deref(),
+        Some(catalog_commit.as_str())
+    );
+    assert_eq!(
+        summary.catalog_source_url.as_deref(),
+        Some(repo.url.as_str())
     );
 
     let rendered = service
@@ -414,6 +500,7 @@ async fn archive_and_catalog_install_with_sandboxed_panel() {
                 location: archive_path.to_string_lossy().to_string(),
             },
             approve_access_growth: true,
+            expected_catalog_commit: None,
         })
         .await
         .unwrap();
@@ -435,45 +522,36 @@ async fn archive_and_catalog_install_with_sandboxed_panel() {
 async fn first_run_bootstrap_installs_official_seed_and_uninstall_stays_dismissed() {
     let temp = tempfile::tempdir().unwrap();
     let data_dir = temp.path().join("data");
-    let source = temp.path().join("agent-team");
-    let manifest = declarative_manifest("agent-team", "1.0.0");
-    let mut manifest = manifest;
+    let repo = PluginRepo::new(&temp.path().join("catalog-repo"));
+    let mut manifest = declarative_manifest("agent-team", "1.0.0");
     manifest["publisher"] = json!("braid");
     manifest["name"] = json!("Agent Team");
-    write_plugin(&source, &manifest, &[("README.md", "# Seed\n")]);
-
-    let catalog_dir = temp.path().join("catalog");
-    fs::create_dir_all(&catalog_dir).unwrap();
-    let catalog_path = catalog_dir.join("braid-catalog.json");
-    let catalog = json!({
-        "schema": "braid-catalog",
-        "name": "Temp Catalog",
-        "owner": "braid",
-        "plugins": [{
-            "id": "braid.agent-team",
-            "name": "Agent Team",
-            "description": "Seed plugin",
-            "categories": ["agent-team"],
-            "official": true,
-            "source": { "kind": "local-path", "path": source.to_string_lossy() },
-            "releases": [{
-                "version": "1.0.0",
-                "execution": "declarative",
-                "minimumBraid": braid_plugins::host_version(),
-                "changelog": "Seed release",
-                "capabilities": ["settings:own"]
-            }]
-        }]
-    });
-    fs::write(
-        &catalog_path,
-        serde_json::to_string_pretty(&catalog).unwrap(),
-    )
-    .unwrap();
+    repo.write_plugin(
+        "plugins/agent-team",
+        &manifest,
+        &[("README.md", "# Seed\n")],
+    );
+    repo.commit("add seed plugin");
+    let release = repo.release_entry(
+        "plugins/agent-team",
+        "declarative",
+        &["settings:own"],
+        Some("Seed release"),
+    );
+    let entry = repo.catalog_entry(
+        "braid.agent-team",
+        "Agent Team",
+        "Seed plugin",
+        &["agent-team"],
+        true,
+        "plugins/agent-team",
+        vec![release],
+    );
+    repo.write_catalog(vec![entry]);
 
     assert!(!lockfile_path(&data_dir).exists());
     let config = PluginServiceConfig::new(&data_dir)
-        .with_catalog_paths(vec![catalog_path.clone()])
+        .with_catalog_source(repo.url.clone(), repo.git_ref.clone())
         .with_bootstrap_official(true);
     let service = PluginService::new(config.clone()).await.unwrap();
     let listed = service.list_plugins().await.unwrap();

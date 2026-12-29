@@ -17,7 +17,7 @@ use braid_core::proxy::ProxyRuntime;
 use braid_core::runtime::{RuntimeHandle, RuntimePorts};
 use braid_core::storage::{Storage, default_data_dir};
 use braid_git::GitDiffService;
-use braid_plugins::{HostNotificationSink, PluginService};
+use braid_plugins::{HostNotificationSink, PluginCatalogSourceConfig, PluginService};
 use braid_protocol::browser::BrowserCapabilities;
 use braid_pty::{PtyManager, PtyManagerConfig};
 
@@ -88,8 +88,8 @@ pub struct ServerCollaborators {
     pub proxy: Option<Arc<ProxyRuntime>>,
     /// Shared plugin service, or `None` to build the default bootstrapped service.
     pub plugin_service: Option<Arc<PluginService>>,
-    /// Explicit official plugins root, or `None` to resolve it automatically.
-    pub plugins_dir: Option<PathBuf>,
+    /// Explicit Git catalog source, or `None` to use the environment override or official default.
+    pub plugin_catalog_source: Option<PluginCatalogSourceConfig>,
     /// Host notification sink exposed to plugins, absent on a host without a notification surface.
     pub host_notifications: Option<Arc<dyn HostNotificationSink>>,
 }
@@ -119,7 +119,7 @@ impl Default for ServerCollaborators {
             provider_quotas: None,
             proxy: None,
             plugin_service: None,
-            plugins_dir: None,
+            plugin_catalog_source: None,
             host_notifications: None,
         }
     }
@@ -256,7 +256,7 @@ impl ServerState {
             Some(service) => service,
             None => crate::assembly::build_plugin_service_for_state(
                 &plugin_dir,
-                collaborators.plugins_dir.clone(),
+                collaborators.plugin_catalog_source.clone(),
                 storage.clone(),
                 Arc::clone(&providers),
                 runtime.clone(),

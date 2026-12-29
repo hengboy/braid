@@ -969,6 +969,11 @@ export class HttpClient {
     return this.send<PluginListResponse>("GET", "/api/plugins");
   }
 
+  /** Refreshes the marketplace catalog from its Git source and returns the new snapshot. */
+  refreshPlugins(): Promise<PluginListResponse> {
+    return this.send<PluginListResponse>("POST", "/api/plugins/refresh");
+  }
+
   /** Validates a local plugin directory or archive without installing it. */
   validatePlugin(
     request: PluginValidateRequest,

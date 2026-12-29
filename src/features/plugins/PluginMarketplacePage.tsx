@@ -1,5 +1,6 @@
 import type {
   PluginActionResponse,
+  PluginCatalogStatus,
   PluginInstallRequest,
   PluginListResponse,
   PluginPanelContribution,
@@ -14,6 +15,7 @@ import {
   AlertTriangle,
   ArrowLeft,
   Info,
+  RefreshCw,
   Search,
   ShieldAlert,
 } from "lucide-react";
@@ -55,6 +57,8 @@ export type PluginMarketplaceFilter =
 /** Host API surface consumed by the marketplace page. */
 export type PluginMarketplaceClient = {
   listPlugins: () => Promise<PluginListResponse>;
+  /** Refreshes the marketplace catalog from its Git source. */
+  refreshPlugins?: () => Promise<PluginListResponse>;
   validatePlugin: (
     request: PluginValidateRequest,
   ) => Promise<PluginValidationReport>;
@@ -93,6 +97,8 @@ export type PluginMarketplacePageProps = {
   readOnly?: boolean;
   /** Configured marketplace catalog sources; defaults to the fetched list. */
   catalogSources?: readonly string[];
+  /** Catalog snapshot status (source, commit, last refresh error). */
+  catalogStatus?: PluginCatalogStatus | null;
   /** Re-read request used by Retry. */
   onReload?: () => void;
   /** Receives every refreshed or mutated plugin list snapshot. */
@@ -165,6 +171,7 @@ function ListHeader({
   onQueryChange,
   onBack,
   filterControl,
+  refreshAction,
 }: {
   view: MarketplaceView;
   query: string;
@@ -172,6 +179,7 @@ function ListHeader({
   onQueryChange: (query: string) => void;
   onBack?: () => void;
   filterControl?: ReactNode;
+  refreshAction?: ReactNode;
 }) {
   const t = useT();
   const searchLabel = t("Search plugins, capabilities, Skills, categories");
@@ -246,6 +254,7 @@ function ListHeader({
           />
         </div>
         {filterControl}
+        {refreshAction}
       </div>
       <p className="mt-2.5 mb-4 flex items-center gap-1.5 text-[11.5px] leading-snug text-muted-foreground/70">
         <Info aria-hidden="true" className="size-3.5 shrink-0" />
@@ -263,6 +272,7 @@ export function PluginMarketplacePage({
   revision,
   readOnly = false,
   catalogSources,
+  catalogStatus,
   onReload,
   onPluginsChanged,
   onBack,
@@ -277,11 +287,14 @@ export function PluginMarketplacePage({
 
   const [fetchedPlugins, setFetchedPlugins] = useState<PluginSummary[]>([]);
   const [internalSources, setInternalSources] = useState<string[]>([]);
+  const [internalCatalogStatus, setInternalCatalogStatus] =
+    useState<PluginCatalogStatus | null>(null);
   const [loadState, setLoadState] = useState<"loading" | "ready" | "error">(
     controlled ? "ready" : "loading",
   );
   const [internalError, setInternalError] = useState<string | null>(null);
   const [reloadTick, setReloadTick] = useState(0);
+  const [refreshing, setRefreshing] = useState(false);
 
   const [view, setView] = useState<MarketplaceView>("market");
   const [query, setQuery] = useState("");
@@ -309,6 +322,9 @@ export function PluginMarketplacePage({
 
   const items = plugins ?? fetchedPlugins;
   const effectiveSources = catalogSources ?? internalSources;
+  const effectiveCatalogStatus =
+    catalogStatus !== undefined ? catalogStatus : internalCatalogStatus;
+  const catalogError = effectiveCatalogStatus?.error?.trim() ?? "";
   const isLoading =
     loading !== undefined
       ? loading
@@ -339,6 +355,7 @@ export function PluginMarketplacePage({
         }
         setFetchedPlugins(response.plugins);
         setInternalSources(response.catalog_sources);
+        setInternalCatalogStatus(response.catalog_status ?? null);
         setLoadState("ready");
         onPluginsChangedRef.current?.(response);
       })
@@ -369,12 +386,45 @@ export function PluginMarketplacePage({
       null)
     : null;
 
-  const refresh = () => {
+  const reload = () => {
     if (onReload) {
       onReload();
       return;
     }
     setReloadTick((tick) => tick + 1);
+  };
+
+  const refreshCatalog = async () => {
+    if (refreshing) {
+      return;
+    }
+    const refreshPlugins = client.refreshPlugins;
+    if (!refreshPlugins) {
+      reload();
+      return;
+    }
+    setRefreshing(true);
+    setFeedback(null);
+    try {
+      const response = await refreshPlugins();
+      if (controlled) {
+        onReload?.();
+      } else {
+        setFetchedPlugins(response.plugins);
+        setInternalSources(response.catalog_sources);
+        setInternalCatalogStatus(response.catalog_status ?? null);
+        setInternalError(null);
+        setLoadState("ready");
+      }
+      onPluginsChangedRef.current?.(response);
+    } catch (caught: unknown) {
+      setFeedback({
+        tone: "danger",
+        message: failureOr(caught, t("Could not refresh the plugin catalog.")),
+      });
+    } finally {
+      setRefreshing(false);
+    }
   };
 
   const applyActionResponse = (
@@ -404,6 +454,7 @@ export function PluginMarketplacePage({
       revision: response.revision,
       plugins: nextItems,
       catalog_sources: sources,
+      catalog_status: effectiveCatalogStatus,
     });
   };
 
@@ -487,6 +538,9 @@ export function PluginMarketplacePage({
       const response = await client.installPlugin({
         source: pluginInstallSource(plugin),
         approve_access_growth: approveAccessGrowth,
+        ...(plugin.catalog_commit
+          ? { expected_catalog_commit: plugin.catalog_commit }
+          : {}),
       });
       if (!approveAccessGrowth && response.plugin?.access_growth) {
         applyActionResponse(response);
@@ -550,6 +604,9 @@ export function PluginMarketplacePage({
     try {
       const response = await client.updatePlugin(key, {
         approve_access_growth: approveAccessGrowth,
+        ...(plugin.catalog_commit
+          ? { expected_catalog_commit: plugin.catalog_commit }
+          : {}),
       });
       if (!approveAccessGrowth && response.plugin?.access_growth) {
         applyActionResponse(response);
@@ -790,8 +847,26 @@ export function PluginMarketplacePage({
     setInstalledFilter("all");
   };
 
+  const refreshButton = (
+    <Button
+      size="sm"
+      variant="ghost"
+      aria-label={t("Refresh plugins")}
+      title={t("Refresh plugins")}
+      aria-busy={refreshing}
+      disabled={readOnly || refreshing}
+      onClick={() => void refreshCatalog()}
+      className="size-9 shrink-0 rounded-[10px] border border-border bg-surface p-0 text-muted-foreground hover:border-border-strong hover:text-foreground"
+    >
+      <RefreshCw
+        aria-hidden="true"
+        className={cn("size-4", refreshing && "animate-spin")}
+      />
+    </Button>
+  );
+
   const banners =
-    readOnly || feedback ? (
+    readOnly || feedback || catalogError ? (
       <div className="mb-3 flex flex-col gap-2">
         {readOnly ? (
           <div
@@ -805,6 +880,38 @@ export function PluginMarketplacePage({
             <span>
               {t("Read-only: plugin changes are disabled on this host.")}
             </span>
+          </div>
+        ) : null}
+        {catalogError ? (
+          <div
+            role="alert"
+            className="flex items-start gap-2 rounded-[10px] border border-warning/35 bg-warning-surface px-2.5 py-2 text-xs leading-relaxed text-warning"
+          >
+            <AlertTriangle
+              aria-hidden="true"
+              className="mt-0.5 size-3.5 shrink-0"
+            />
+            <div className="min-w-0 flex-1">
+              <p className="m-0 font-medium">{t("Catalog refresh failed")}</p>
+              <p className="m-0 text-[11.5px] [overflow-wrap:anywhere]">
+                {catalogError}
+              </p>
+            </div>
+            {!readOnly ? (
+              <Button
+                size="sm"
+                variant="secondary"
+                disabled={refreshing}
+                onClick={() => void refreshCatalog()}
+                className="h-7 shrink-0 rounded-[8px] px-2 text-[11px]"
+              >
+                <RefreshCw
+                  aria-hidden="true"
+                  className={cn("size-3", refreshing && "animate-spin")}
+                />
+                {t("Refresh")}
+              </Button>
+            ) : null}
           </div>
         ) : null}
         {feedback ? <FeedbackBanner feedback={feedback} /> : null}
@@ -871,6 +978,7 @@ export function PluginMarketplacePage({
                   />
                 ) : null
               }
+              refreshAction={refreshButton}
             />
             {banners}
             {isLoading ? (
@@ -916,7 +1024,7 @@ export function PluginMarketplacePage({
                   <Button
                     size="sm"
                     className="h-8 rounded-[9px] px-3 text-xs font-medium"
-                    onClick={refresh}
+                    onClick={reload}
                   >
                     {t("Retry")}
                   </Button>

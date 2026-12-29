@@ -21,19 +21,34 @@ export type PluginAuditResponse = { entries: Array<PluginAuditEntry>, };
 export type PluginCapability = "thread:read" | "thread:wakeup" | "agent:spawn" | "agent:orchestrate" | "worktree:manage" | "approval:request" | "workspace:read" | "storage:own" | "settings:own" | "mcp:register" | "notifications:show" | "providers:read" | "unknown";
 
 /**
- * A signed marketplace catalog document listing plugin releases.
+ * A marketplace catalog document listing plugin releases.
  */
-export type PluginCatalog = { schema: string, name: string, owner: string, plugins: Array<PluginCatalogEntry>, };
+export type PluginCatalog = { schema: string, catalogVersion: number, name: string, owner: string, plugins: Array<PluginCatalogEntry>, };
 
 /**
  * One plugin entry published in a marketplace catalog.
  */
-export type PluginCatalogEntry = { id: string, name: string, description: string, categories: Array<string>, official: boolean, source: PluginInstallSource, releases: Array<PluginCatalogRelease>, };
+export type PluginCatalogEntry = { id: string, name: string, description: string, categories: Array<string>, official: boolean, source: PluginCatalogSource, releases: Array<PluginCatalogRelease>, license?: string | null, repository?: string | null, homepage?: string | null, };
 
 /**
  * One published version of a catalog plugin.
  */
-export type PluginCatalogRelease = { version: string, content_hash?: string | null, execution: PluginExecutionProfile, minimum_braid: string, changelog?: string | null, capabilities: Array<PluginCapability>, };
+export type PluginCatalogRelease = { version: string, content_hash: string, commit: string, execution: PluginExecutionProfile, minimum_braid: string, changelog?: string | null, capabilities: Array<PluginCapability>, };
+
+/**
+ * Git repository source of one catalog plugin entry.
+ */
+export type PluginCatalogSource = { kind: PluginCatalogSourceKind, url: string, git_ref: string, path: string, };
+
+/**
+ * Where a marketplace catalog source is hosted.
+ */
+export type PluginCatalogSourceKind = "git" | "unknown";
+
+/**
+ * Cached catalog source status reported alongside the plugin list.
+ */
+export type PluginCatalogStatus = { url: string, git_ref: string, commit?: string | null, fetched_at?: number | null, cached: boolean, error?: string | null, };
 
 /**
  * Declarative navigation intent allowed in manifest commands.
@@ -78,7 +93,7 @@ export type PluginExecutionProfile = "data" | "declarative" | "sandboxed-ui" | "
 /**
  * Request to install a plugin from a catalog, local path or archive.
  */
-export type PluginInstallRequest = { source: PluginInstallSource, approve_access_growth: boolean, };
+export type PluginInstallRequest = { source: PluginInstallSource, approve_access_growth: boolean, expected_catalog_commit?: string | null, };
 
 /**
  * Origin a plugin was or can be installed from.
@@ -93,12 +108,12 @@ export type PluginInstallSourceKind = "catalog" | "local-path" | "archive" | "un
 /**
  * Response to `plugin_list`: installed plugins, catalog entries and configured catalog sources.
  */
-export type PluginListResponse = { revision: number, plugins: Array<PluginSummary>, catalog_sources: Array<string>, };
+export type PluginListResponse = { revision: number, plugins: Array<PluginSummary>, catalog_sources: Array<string>, catalog_status?: PluginCatalogStatus | null, };
 
 /**
  * Authored plugin manifest read from a plugin directory or archive.
  */
-export type PluginManifest = { schema: string, id: string, publisher: string, name: string, version: string, description?: string | null, execution: PluginExecutionProfile, engines: PluginEngines, main?: string | null, capabilities: Array<PluginCapability>, contributes: PluginContributions, };
+export type PluginManifest = { schema: string, id: string, publisher: string, name: string, version: string, description?: string | null, execution: PluginExecutionProfile, engines: PluginEngines, main?: string | null, capabilities: Array<PluginCapability>, contributes: PluginContributions, license?: string | null, repository?: string | null, homepage?: string | null, };
 
 /**
  * One MCP server a plugin registers with the host.
@@ -203,7 +218,7 @@ export type PluginStatus = "available" | "installed" | "active" | "disabled" | "
 /**
  * One installed or catalog-available plugin projected for the marketplace UI.
  */
-export type PluginSummary = { qualified_key: string, id: string, publisher: string, name: string, description: string, version: string, latest_version?: string | null, latest_content_hash?: string | null, previous_version?: string | null, execution: PluginExecutionProfile, status: PluginStatus, installed: boolean, enabled: boolean, official: boolean, categories: Array<string>, content_hash?: string | null, consent_fingerprint?: string | null, access_growth: boolean, capabilities: Array<PluginCapability>, contributes: PluginContributions, source?: PluginInstallSource | null, changelog?: string | null, error_message?: string | null, manifest?: PluginManifest | null, installed_at?: number | null, updated_at?: number | null, readme?: string | null, release_notes: Array<PluginReleaseNote>, latest_execution?: PluginExecutionProfile | null, latest_capabilities: Array<PluginCapability>, };
+export type PluginSummary = { qualified_key: string, id: string, publisher: string, name: string, description: string, version: string, latest_version?: string | null, latest_content_hash?: string | null, previous_version?: string | null, execution: PluginExecutionProfile, status: PluginStatus, installed: boolean, enabled: boolean, official: boolean, categories: Array<string>, content_hash?: string | null, consent_fingerprint?: string | null, access_growth: boolean, capabilities: Array<PluginCapability>, contributes: PluginContributions, source?: PluginInstallSource | null, changelog?: string | null, error_message?: string | null, manifest?: PluginManifest | null, installed_at?: number | null, updated_at?: number | null, readme?: string | null, release_notes: Array<PluginReleaseNote>, latest_execution?: PluginExecutionProfile | null, latest_capabilities: Array<PluginCapability>, catalog_commit?: string | null, catalog_source_url?: string | null, license?: string | null, repository?: string | null, homepage?: string | null, };
 
 /**
  * Native confirmation dialog a button may require before firing its action.
@@ -253,7 +268,7 @@ export type PluginUiTreeNode = { kind: string, id?: string | null, label?: strin
 /**
  * Request to update an installed plugin.
  */
-export type PluginUpdateRequest = { approve_access_growth: boolean, };
+export type PluginUpdateRequest = { approve_access_growth: boolean, expected_catalog_commit?: string | null, };
 
 /**
  * Request to validate a plugin manifest at a local path.

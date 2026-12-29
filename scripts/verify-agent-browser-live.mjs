@@ -576,9 +576,6 @@ async function main() {
     const hostEnv = {
       BRAID_AUTH_TOKEN: runnerToken,
       BRAID_BROWSER_LOOPBACK_CDP: "1",
-      // The runner may be launched from inside Braid itself, whose installed
-      // plugins directory can lag the source tree; keep the host on this repo.
-      BRAID_PLUGINS_DIR: path.join(repoRoot, "plugins"),
     };
     if (options.chromePath) {
       if (!existsSync(options.chromePath)) {

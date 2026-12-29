@@ -101,6 +101,8 @@ pub struct LockedPlugin {
     pub categories: Vec<String>,
     pub source: PluginInstallSource,
     pub changelog: Option<String>,
+    pub catalog_commit: Option<String>,
+    pub catalog_source_url: Option<String>,
     pub installed_at: i64,
     pub updated_at: i64,
 }
@@ -128,6 +130,8 @@ pub struct InstallProvenance {
     pub official: bool,
     pub categories: Vec<String>,
     pub changelog: Option<String>,
+    pub catalog_commit: Option<String>,
+    pub catalog_source_url: Option<String>,
     pub installed_at: i64,
 }
 
@@ -146,6 +150,8 @@ impl Default for InstallProvenance {
             official: false,
             categories: Vec::new(),
             changelog: None,
+            catalog_commit: None,
+            catalog_source_url: None,
             installed_at: 0,
         }
     }

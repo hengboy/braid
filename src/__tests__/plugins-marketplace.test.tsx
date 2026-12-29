@@ -1,5 +1,6 @@
 import type {
   PluginActionResponse,
+  PluginCatalogStatus,
   PluginContributions,
   PluginInstallRequest,
   PluginListResponse,
@@ -2740,6 +2741,346 @@ describe("PluginMarketplacePage", () => {
       }),
     );
     expect(await screen.findByText("Plugin installed.")).toBeInTheDocument();
+  });
+
+  it("refreshes the catalog from the toolbar button and adopts the returned snapshot", async () => {
+    const user = userEvent.setup();
+    const initial = plugin({
+      qualified_key: "acme.refresh",
+      id: "refresh",
+      publisher: "acme",
+      name: "Before Refresh",
+      installed: false,
+      enabled: false,
+      status: "available",
+      source: { kind: "catalog", location: "acme.refresh" },
+    });
+    const refreshedPlugin = plugin({
+      qualified_key: "acme.refresh",
+      id: "refresh",
+      publisher: "acme",
+      name: "After Refresh",
+      installed: false,
+      enabled: false,
+      status: "available",
+      source: { kind: "catalog", location: "acme.refresh" },
+    });
+    const catalogStatus: PluginCatalogStatus = {
+      url: "https://github.com/hengboy/braid-plugins.git",
+      git_ref: "main",
+      commit: "abc123",
+      fetched_at: 20,
+      cached: true,
+      error: null,
+    };
+    const refreshed: PluginListResponse = {
+      revision: 4,
+      plugins: [refreshedPlugin],
+      catalog_sources: [catalogStatus.url],
+      catalog_status: catalogStatus,
+    };
+    let resolveRefresh: ((value: PluginListResponse) => void) | undefined;
+    const refreshPlugins = vi.fn(
+      () =>
+        new Promise<PluginListResponse>((resolve) => {
+          resolveRefresh = resolve;
+        }),
+    );
+    const onPluginsChanged = vi.fn();
+    const { client } = makeClient({
+      listPlugins: vi.fn(
+        async (): Promise<PluginListResponse> => ({
+          revision: 1,
+          plugins: [initial],
+          catalog_sources: ["bundled"],
+        }),
+      ),
+      refreshPlugins,
+    });
+    render(
+      <PluginMarketplacePage
+        client={client}
+        onPluginsChanged={onPluginsChanged}
+      />,
+    );
+    await screen.findByRole("article", { name: "Before Refresh" });
+    const refreshButton = screen.getByRole("button", {
+      name: "Refresh plugins",
+    });
+    expect(refreshButton).toBeEnabled();
+    await user.click(refreshButton);
+    await waitFor(() => expect(refreshPlugins).toHaveBeenCalledTimes(1));
+    expect(refreshButton).toBeDisabled();
+    expect(refreshButton).toHaveAttribute("aria-busy", "true");
+    await act(async () => {
+      resolveRefresh?.(refreshed);
+    });
+    expect(
+      await screen.findByRole("article", { name: "After Refresh" }),
+    ).toBeInTheDocument();
+    expect(onPluginsChanged).toHaveBeenLastCalledWith(refreshed);
+    await waitFor(() => expect(refreshButton).toBeEnabled());
+  });
+
+  it("reports a controlled refresh to onReload and onPluginsChanged", async () => {
+    const user = userEvent.setup();
+    const onReload = vi.fn();
+    const onPluginsChanged = vi.fn();
+    const refreshed: PluginListResponse = {
+      revision: 5,
+      plugins: [plugin({ name: "Refreshed Controlled" })],
+      catalog_sources: ["https://github.com/hengboy/braid-plugins.git"],
+      catalog_status: {
+        url: "https://github.com/hengboy/braid-plugins.git",
+        git_ref: "main",
+        commit: "def456",
+        fetched_at: 30,
+        cached: true,
+        error: null,
+      },
+    };
+    const refreshPlugins = vi.fn(async () => refreshed);
+    const { client } = makeClient({ refreshPlugins });
+    render(
+      <PluginMarketplacePage
+        client={client}
+        plugins={[plugin()]}
+        loading={false}
+        error={null}
+        catalogStatus={null}
+        onReload={onReload}
+        onPluginsChanged={onPluginsChanged}
+      />,
+    );
+    await user.click(screen.getByRole("button", { name: "Refresh plugins" }));
+    await waitFor(() => expect(refreshPlugins).toHaveBeenCalledTimes(1));
+    expect(onReload).toHaveBeenCalledTimes(1);
+    expect(onPluginsChanged).toHaveBeenCalledWith(refreshed);
+  });
+
+  it("shows a catalog error banner while cached plugins still render", async () => {
+    const user = userEvent.setup();
+    const catalogStatus: PluginCatalogStatus = {
+      url: "https://github.com/hengboy/braid-plugins.git",
+      git_ref: "main",
+      commit: "abc123",
+      fetched_at: 10,
+      cached: true,
+      error: "fatal: could not read from remote repository",
+    };
+    const cached = plugin();
+    const refreshed: PluginListResponse = {
+      revision: 2,
+      plugins: [cached],
+      catalog_sources: [catalogStatus.url],
+      catalog_status: { ...catalogStatus, error: null, fetched_at: 20 },
+    };
+    const refreshPlugins = vi.fn(async () => refreshed);
+    const { client } = makeClient({
+      listPlugins: vi.fn(
+        async (): Promise<PluginListResponse> => ({
+          revision: 1,
+          plugins: [cached],
+          catalog_sources: [catalogStatus.url],
+          catalog_status: catalogStatus,
+        }),
+      ),
+      refreshPlugins,
+    });
+    render(<PluginMarketplacePage client={client} />);
+    expect(
+      await screen.findByRole("article", { name: "Agent Team" }),
+    ).toBeInTheDocument();
+    const alert = screen.getByRole("alert");
+    expect(
+      within(alert).getByText("Catalog refresh failed"),
+    ).toBeInTheDocument();
+    expect(
+      within(alert).getByText("fatal: could not read from remote repository"),
+    ).toBeInTheDocument();
+    await user.click(within(alert).getByRole("button", { name: "Refresh" }));
+    await waitFor(() => expect(refreshPlugins).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+    expect(
+      screen.getByRole("article", { name: "Agent Team" }),
+    ).toBeInTheDocument();
+
+    await user.click(screen.getByRole("tab", { name: "Installed" }));
+    expect(
+      await screen.findByRole("article", { name: "Agent Team" }),
+    ).toBeInTheDocument();
+  });
+
+  it("renders license, repository and homepage metadata in plugin details", async () => {
+    const user = userEvent.setup();
+    const metadataPlugin = plugin({
+      qualified_key: "acme.metadata",
+      id: "metadata",
+      publisher: "acme",
+      name: "Metadata Plugin",
+      official: false,
+      license: "MIT",
+      repository: "https://github.com/hengboy/braid-plugins",
+      homepage: "https://example.com/metadata",
+      source: { kind: "catalog", location: "acme.metadata" },
+    });
+    const { client } = makeClient(
+      {
+        listPlugins: vi.fn(
+          async (): Promise<PluginListResponse> => ({
+            revision: 1,
+            plugins: [metadataPlugin],
+            catalog_sources: ["bundled"],
+          }),
+        ),
+      },
+      metadataPlugin,
+    );
+    render(<PluginMarketplacePage client={client} />);
+    await user.click(
+      await screen.findByRole("article", { name: "Metadata Plugin" }),
+    );
+    expect(
+      await screen.findByRole("heading", {
+        level: 1,
+        name: "Metadata Plugin",
+      }),
+    ).toBeInTheDocument();
+    expect(screen.getByText("License")).toBeInTheDocument();
+    expect(screen.getByText("MIT")).toBeInTheDocument();
+    const repositoryLink = screen.getByRole("link", {
+      name: "https://github.com/hengboy/braid-plugins",
+    });
+    expect(repositoryLink).toHaveAttribute(
+      "href",
+      "https://github.com/hengboy/braid-plugins",
+    );
+    expect(repositoryLink).toHaveAttribute("target", "_blank");
+    expect(repositoryLink).toHaveAttribute("rel", "noopener noreferrer");
+    const homepageLink = screen.getByRole("link", {
+      name: "https://example.com/metadata",
+    });
+    expect(homepageLink).toHaveAttribute(
+      "href",
+      "https://example.com/metadata",
+    );
+    expect(homepageLink).toHaveAttribute("target", "_blank");
+    expect(homepageLink).toHaveAttribute("rel", "noopener noreferrer");
+  });
+
+  it("renders unsafe repository values as plain text instead of links", async () => {
+    const user = userEvent.setup();
+    const unsafePlugin = plugin({
+      qualified_key: "acme.unsafe-meta",
+      id: "unsafe-meta",
+      publisher: "acme",
+      name: "Unsafe Metadata",
+      official: false,
+      repository: "javascript:alert(1)",
+      source: { kind: "catalog", location: "acme.unsafe-meta" },
+    });
+    const { client } = makeClient(
+      {
+        listPlugins: vi.fn(
+          async (): Promise<PluginListResponse> => ({
+            revision: 1,
+            plugins: [unsafePlugin],
+            catalog_sources: ["bundled"],
+          }),
+        ),
+      },
+      unsafePlugin,
+    );
+    render(<PluginMarketplacePage client={client} />);
+    await user.click(
+      await screen.findByRole("article", { name: "Unsafe Metadata" }),
+    );
+    expect(await screen.findByText("javascript:alert(1)")).toBeInTheDocument();
+    expect(
+      screen.queryByRole("link", { name: "javascript:alert(1)" }),
+    ).toBeNull();
+  });
+
+  it("sends expected_catalog_commit on catalog install and update", async () => {
+    const user = userEvent.setup();
+    const installable = plugin({
+      qualified_key: "acme.installable",
+      id: "installable",
+      publisher: "acme",
+      name: "Installable",
+      installed: false,
+      enabled: false,
+      status: "available",
+      catalog_commit: "deadbeef",
+      source: { kind: "catalog", location: "acme.installable" },
+    });
+    const updatable = plugin({
+      qualified_key: "acme.updatable",
+      id: "updatable",
+      publisher: "acme",
+      name: "Updatable",
+      latest_version: "1.1.0",
+      catalog_commit: "cafebabe",
+      source: { kind: "catalog", location: "acme.updatable" },
+    });
+    const installPlugin = vi.fn(async (request: PluginInstallRequest) =>
+      actionResponse({
+        plugin: {
+          ...installable,
+          installed: true,
+          enabled: true,
+          status: "active",
+          source: request.source,
+        },
+        message: "Plugin installed.",
+      }),
+    );
+    const updatePlugin = vi.fn(
+      async (key: string, _request?: PluginUpdateRequest) =>
+        actionResponse({
+          plugin: {
+            ...updatable,
+            qualified_key: key,
+            version: "1.1.0",
+            latest_version: null,
+            access_growth: false,
+          },
+          message: "Plugin updated.",
+        }),
+    );
+    const { client } = makeClient({
+      listPlugins: vi.fn(
+        async (): Promise<PluginListResponse> => ({
+          revision: 1,
+          plugins: [installable, updatable],
+          catalog_sources: ["bundled"],
+        }),
+      ),
+      installPlugin,
+      updatePlugin,
+    });
+    render(<PluginMarketplacePage client={client} />);
+    const installCard = await screen.findByRole("article", {
+      name: "Installable",
+    });
+    await user.click(within(installCard).getByRole("button", { name: "Add" }));
+    await waitFor(() =>
+      expect(installPlugin).toHaveBeenCalledWith({
+        source: { kind: "catalog", location: "acme.installable" },
+        approve_access_growth: false,
+        expected_catalog_commit: "deadbeef",
+      }),
+    );
+    const updateCard = screen.getByRole("article", { name: "Updatable" });
+    await user.click(
+      within(updateCard).getByRole("button", { name: "Update" }),
+    );
+    await waitFor(() =>
+      expect(updatePlugin).toHaveBeenCalledWith("acme.updatable", {
+        approve_access_growth: false,
+        expected_catalog_commit: "cafebabe",
+      }),
+    );
   });
 });
 

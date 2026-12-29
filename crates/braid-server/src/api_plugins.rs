@@ -69,6 +69,23 @@ pub(crate) async fn list(
     Ok(Json(response))
 }
 
+/// Refresh the configured Git catalog snapshot and return the fresh plugin list.
+pub(crate) async fn refresh(
+    State(state): State<Arc<ServerState>>,
+) -> Result<Json<PluginListResponse>, ApiError> {
+    state
+        .plugin_service
+        .refresh_catalog()
+        .await
+        .map_err(plugin_error)?;
+    let response = state
+        .plugin_service
+        .list_plugins()
+        .await
+        .map_err(plugin_error)?;
+    Ok(Json(response))
+}
+
 /// Strictly validate a local plugin directory or archive without installing it.
 pub(crate) async fn validate(
     State(state): State<Arc<ServerState>>,
@@ -131,7 +148,11 @@ pub(crate) async fn update(
     let request: PluginUpdateRequest = parse_body(&body)?;
     let response = state
         .plugin_service
-        .update(&key, request.approve_access_growth)
+        .update(
+            &key,
+            request.approve_access_growth,
+            request.expected_catalog_commit.as_deref(),
+        )
         .await
         .map_err(plugin_error)?;
     Ok(Json(response))

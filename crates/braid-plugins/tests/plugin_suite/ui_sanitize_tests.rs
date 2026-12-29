@@ -669,6 +669,7 @@ fn local_request(path: &Path) -> PluginInstallRequest {
             location: path.to_string_lossy().to_string(),
         },
         approve_access_growth: true,
+        expected_catalog_commit: None,
     }
 }
 

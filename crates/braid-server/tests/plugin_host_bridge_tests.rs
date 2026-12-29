@@ -386,7 +386,7 @@ async fn assembly_host_bridge_serves_plugins_through_real_runtime_and_storage() 
     let bridge: Arc<dyn HostBridge> = slots.bridge.clone();
     let plugin_service = PluginService::new(
         PluginServiceConfig::new(&data_dir)
-            .with_catalog_paths(Vec::new())
+            .without_catalog_source()
             .with_bootstrap_official(false)
             .with_host_bridge(bridge),
     )
@@ -454,6 +454,7 @@ async fn assembly_host_bridge_serves_plugins_through_real_runtime_and_storage() 
                 location: source.to_string_lossy().to_string(),
             },
             approve_access_growth: false,
+            expected_catalog_commit: None,
         })
         .await
         .expect("bridge plugin installs");
@@ -858,6 +859,7 @@ async fn assembly_host_bridge_serves_plugins_through_real_runtime_and_storage() 
                 location: readonly_source.to_string_lossy().to_string(),
             },
             approve_access_growth: true,
+            expected_catalog_commit: None,
         })
         .await
         .expect("readonly bridge plugin installs");
@@ -1186,7 +1188,7 @@ async fn startup_activate_reaches_ready_host_bridge_through_deferred_startup() {
     let _ = slots.providers.set(providers.clone());
     let plugin_service = PluginService::prepare(
         PluginServiceConfig::new(&data_dir)
-            .with_catalog_paths(Vec::new())
+            .without_catalog_source()
             .with_bootstrap_official(false)
             .with_host_bridge(bridge),
     )
@@ -1261,6 +1263,7 @@ async fn startup_activate_reaches_ready_host_bridge_through_deferred_startup() {
                 location: source.to_string_lossy().to_string(),
             },
             approve_access_growth: true,
+            expected_catalog_commit: None,
         }),
     )
     .await

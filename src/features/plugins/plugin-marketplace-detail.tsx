@@ -400,6 +400,39 @@ function QuickFact({ label, value }: { label: string; value: ReactNode }) {
   );
 }
 
+function safeExternalUrl(value: string): string | null {
+  const trimmed = value.trim();
+  if (!trimmed) {
+    return null;
+  }
+  try {
+    const url = new URL(trimmed);
+    return url.protocol === "http:" || url.protocol === "https:"
+      ? url.href
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function MetadataLink({ value }: { value: string }) {
+  const href = safeExternalUrl(value);
+  const text = value.trim();
+  if (!href) {
+    return <>{text}</>;
+  }
+  return (
+    <a
+      href={href}
+      target="_blank"
+      rel="noopener noreferrer"
+      className="cursor-pointer text-accent underline-offset-2 hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
+    >
+      {text}
+    </a>
+  );
+}
+
 function DetailContentsCard({
   plugin,
   onJump,
@@ -487,6 +520,21 @@ function DetailContentsCard({
               t("Unknown")
             }
           />
+          {plugin.license?.trim() ? (
+            <QuickFact label={t("License")} value={plugin.license.trim()} />
+          ) : null}
+          {plugin.repository?.trim() ? (
+            <QuickFact
+              label={t("Repository")}
+              value={<MetadataLink value={plugin.repository} />}
+            />
+          ) : null}
+          {plugin.homepage?.trim() ? (
+            <QuickFact
+              label={t("Homepage")}
+              value={<MetadataLink value={plugin.homepage} />}
+            />
+          ) : null}
         </dl>
       </div>
     </div>

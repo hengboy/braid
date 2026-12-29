@@ -37,7 +37,8 @@ use braid_git::{
     WorkspaceWatcherConfig, checkout_progress,
 };
 use braid_plugins::{
-    HostBridge, HostBridgeError, HostNotificationSink, PluginService, PluginServiceConfig,
+    HostBridge, HostBridgeError, HostNotificationSink, PluginCatalogSourceConfig, PluginService,
+    PluginServiceConfig,
 };
 use braid_protocol::domain::{ServerEvent, WorkspaceKind, WorkspaceStatus};
 use braid_protocol::error::ErrorCode;
@@ -92,102 +93,57 @@ impl PluginRuntimeGate for PluginServiceGate {
     }
 }
 
-/// Whether a plugins root carries the official marketplace catalog.
-fn has_official_catalog(root: &Path) -> bool {
-    root.join("catalog").join("braid-catalog.json").is_file()
-}
-
-/// Resolve the official plugins root from explicit inputs so path discovery stays deterministic
-/// and testable without mutating process-global state.
+/// Resolve the configured Git catalog source from explicit inputs or environment overrides.
 ///
 /// Priority order:
-/// 1. explicit `workspace_plugins_dir_opt`
-/// 2. `BRAID_PLUGINS_DIR` environment override
-/// 3. `<cwd>/plugins`
-/// 4. `<exe_dir>/plugins`
-/// 5. `<exe_dir>/../plugins` (packaged `Braid.app/Contents/Resources/bin/braid-desktop-host`
-///    -> `Braid.app/Contents/Resources/plugins`, or Unix `<prefix>/bin/<exe>` -> `<prefix>/plugins`)
-/// 6. `<exe_dir>/../Resources/plugins` (`Braid.app/Contents/MacOS/Braid` -> `Contents/Resources/plugins`)
-///
-/// Auto-discovered roots are accepted only when they carry the official catalog, so an unrelated
-/// `plugins/` directory in the working tree never shadows a bundled marketplace root.
-fn resolve_plugins_root_from(
-    workspace_plugins_dir_opt: Option<PathBuf>,
-    env_plugins_dir: Option<PathBuf>,
-    cwd: Option<PathBuf>,
-    executable: Option<PathBuf>,
-) -> Option<PathBuf> {
-    if let Some(explicit) = workspace_plugins_dir_opt {
-        return Some(explicit);
+/// 1. an explicit source supplied by the entry point or caller
+/// 2. `BRAID_PLUGIN_CATALOG_URL` with optional `BRAID_PLUGIN_CATALOG_REF`
+/// 3. the official catalog repository at its default ref
+fn resolve_catalog_source(
+    explicit: Option<PluginCatalogSourceConfig>,
+    env_url: Option<String>,
+    env_ref: Option<String>,
+) -> PluginCatalogSourceConfig {
+    if let Some(source) = explicit {
+        return source;
     }
-    if let Some(path) = env_plugins_dir
-        && !path.as_os_str().is_empty()
-        && path.is_dir()
-        && has_official_catalog(&path)
-    {
-        return Some(path);
-    }
-    if let Some(cwd) = cwd {
-        let candidate = cwd.join("plugins");
-        if has_official_catalog(&candidate) {
-            return Some(candidate);
+    let official = PluginCatalogSourceConfig::official();
+    let env_url = env_url
+        .map(|url| url.trim().to_owned())
+        .filter(|url| !url.is_empty());
+    match env_url {
+        Some(url) => {
+            let git_ref = env_ref
+                .map(|git_ref| git_ref.trim().to_owned())
+                .filter(|git_ref| !git_ref.is_empty())
+                .unwrap_or(official.git_ref);
+            PluginCatalogSourceConfig { url, git_ref }
         }
+        None => official,
     }
-    if let Some(executable) = executable
-        && let Some(parent) = executable.parent()
-    {
-        let sibling = parent.join("plugins");
-        if has_official_catalog(&sibling) {
-            return Some(sibling);
-        }
-        if let Some(grandparent) = parent.parent() {
-            let bundled = grandparent.join("plugins");
-            if has_official_catalog(&bundled) {
-                return Some(bundled);
-            }
-            let resources = grandparent.join("Resources").join("plugins");
-            if has_official_catalog(&resources) {
-                return Some(resources);
-            }
-        }
-    }
-    None
 }
 
-/// Build the plugin service configuration from explicit discovery inputs.
+/// Build the plugin service configuration from an optional explicit catalog source.
 fn plugin_service_config_from(
     data_dir: &Path,
-    workspace_plugins_dir_opt: Option<PathBuf>,
-    env_plugins_dir: Option<PathBuf>,
-    cwd: Option<PathBuf>,
-    executable: Option<PathBuf>,
+    explicit_source: Option<PluginCatalogSourceConfig>,
+    env_url: Option<String>,
+    env_ref: Option<String>,
 ) -> PluginServiceConfig {
-    match resolve_plugins_root_from(workspace_plugins_dir_opt, env_plugins_dir, cwd, executable) {
-        None => PluginServiceConfig::new(data_dir),
-        Some(root) => {
-            let catalog = root.join("catalog").join("braid-catalog.json");
-            if catalog.is_file() {
-                PluginServiceConfig::new(data_dir).with_catalog_paths(vec![catalog])
-            } else {
-                PluginServiceConfig::new(data_dir)
-                    .with_catalog_paths(Vec::new())
-                    .with_bootstrap_official(false)
-            }
-        }
-    }
+    let source = resolve_catalog_source(explicit_source, env_url, env_ref);
+    PluginServiceConfig::new(data_dir).with_catalog_source(source.url, source.git_ref)
 }
 
-/// Build the plugin service configuration for one data directory and optional plugins root.
+/// Build the plugin service configuration for one data directory and optional catalog source.
 fn plugin_service_config(
     data_dir: &Path,
-    workspace_plugins_dir_opt: Option<PathBuf>,
+    explicit_source: Option<PluginCatalogSourceConfig>,
 ) -> PluginServiceConfig {
     plugin_service_config_from(
         data_dir,
-        workspace_plugins_dir_opt,
-        std::env::var_os("BRAID_PLUGINS_DIR").map(PathBuf::from),
-        std::env::current_dir().ok(),
-        std::env::current_exe().ok(),
+        explicit_source,
+        std::env::var("BRAID_PLUGIN_CATALOG_URL").ok(),
+        std::env::var("BRAID_PLUGIN_CATALOG_REF").ok(),
     )
 }
 
@@ -664,11 +620,10 @@ pub fn plugin_host_bridge(
 /// [`PluginService::start`].
 pub async fn prepare_plugin_service_with_bridge(
     data_dir: &Path,
-    workspace_plugins_dir_opt: Option<PathBuf>,
+    catalog_source: Option<PluginCatalogSourceConfig>,
     bridge: Arc<dyn HostBridge>,
 ) -> braid_plugins::PluginResult<Arc<PluginService>> {
-    let config =
-        plugin_service_config(data_dir, workspace_plugins_dir_opt).with_host_bridge(bridge);
+    let config = plugin_service_config(data_dir, catalog_source).with_host_bridge(bridge);
     PluginService::prepare(config).await
 }
 
@@ -680,29 +635,27 @@ pub async fn prepare_plugin_service_with_bridge(
 /// slots.
 pub async fn build_plugin_service_with_bridge(
     data_dir: &Path,
-    workspace_plugins_dir_opt: Option<PathBuf>,
+    catalog_source: Option<PluginCatalogSourceConfig>,
     bridge: Arc<dyn HostBridge>,
 ) -> braid_plugins::PluginResult<Arc<PluginService>> {
-    let config =
-        plugin_service_config(data_dir, workspace_plugins_dir_opt).with_host_bridge(bridge);
+    let config = plugin_service_config(data_dir, catalog_source).with_host_bridge(bridge);
     PluginService::new(config).await
 }
 
 /// Synchronously build the plugin service backed by a controlled host bridge.
 pub fn build_plugin_service_sync_with_bridge(
     data_dir: &Path,
-    workspace_plugins_dir_opt: Option<PathBuf>,
+    catalog_source: Option<PluginCatalogSourceConfig>,
     bridge: Arc<dyn HostBridge>,
 ) -> Arc<PluginService> {
-    let config =
-        plugin_service_config(data_dir, workspace_plugins_dir_opt).with_host_bridge(bridge);
+    let config = plugin_service_config(data_dir, catalog_source).with_host_bridge(bridge);
     build_plugin_service_sync_config(config, data_dir)
 }
 
 /// Build the default plugin service for a server state assembled with concrete collaborators.
 pub fn build_plugin_service_for_state(
     data_dir: &Path,
-    workspace_plugins_dir_opt: Option<PathBuf>,
+    catalog_source: Option<PluginCatalogSourceConfig>,
     storage: Storage,
     providers: Arc<dyn ProviderRegistry>,
     runtime: RuntimeHandle,
@@ -712,15 +665,15 @@ pub fn build_plugin_service_for_state(
     let _ = slots.providers.set(providers);
     let _ = slots.runtime.set(runtime);
     let bridge: Arc<dyn HostBridge> = slots.bridge.clone();
-    build_plugin_service_sync_with_bridge(data_dir, workspace_plugins_dir_opt, bridge)
+    build_plugin_service_sync_with_bridge(data_dir, catalog_source, bridge)
 }
 
 /// Build the host's single authoritative plugin service.
 pub async fn build_plugin_service(
     data_dir: &Path,
-    workspace_plugins_dir_opt: Option<PathBuf>,
+    catalog_source: Option<PluginCatalogSourceConfig>,
 ) -> braid_plugins::PluginResult<Arc<PluginService>> {
-    let config = plugin_service_config(data_dir, workspace_plugins_dir_opt);
+    let config = plugin_service_config(data_dir, catalog_source);
     PluginService::new(config).await
 }
 
@@ -740,9 +693,9 @@ fn plugin_runtime() -> &'static tokio::runtime::Runtime {
 /// Synchronously build the host's plugin service, safe inside a current-thread test runtime.
 pub fn build_plugin_service_sync(
     data_dir: &Path,
-    workspace_plugins_dir_opt: Option<PathBuf>,
+    catalog_source: Option<PluginCatalogSourceConfig>,
 ) -> Arc<PluginService> {
-    let config = plugin_service_config(data_dir, workspace_plugins_dir_opt);
+    let config = plugin_service_config(data_dir, catalog_source);
     build_plugin_service_sync_config(config, data_dir)
 }
 
@@ -1459,42 +1412,17 @@ async fn observe_checkout(
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
-    use std::path::{Path, PathBuf};
+    use std::path::PathBuf;
     use std::time::Duration;
 
     use braid_core::config::{HostConfig, OpenCodeMcpPolicy};
-    use braid_core::ports::AGENT_TEAM_PLUGIN_KEY;
-    use braid_plugins::PluginService;
+    use braid_plugins::{PluginCatalogSourceConfig, PluginServiceConfig};
     use tempfile::tempdir;
 
     use super::{
         CheckoutObservation, CheckoutTransition, catalog_retry_delays, checkout_transitions,
-        opencode_adapter, plugin_service_config_from, resolve_plugins_root_from,
+        opencode_adapter, plugin_service_config_from,
     };
-
-    fn create_catalog_marker(plugins_root: &Path) {
-        let catalog_dir = plugins_root.join("catalog");
-        fs::create_dir_all(&catalog_dir).expect("create catalog dir");
-        fs::write(catalog_dir.join("braid-catalog.json"), "{}").expect("write catalog marker");
-    }
-
-    fn copy_dir_all(src: &Path, dst: &Path) {
-        fs::create_dir_all(dst).expect("create target dir");
-        for entry in fs::read_dir(src).expect("read source dir") {
-            let entry = entry.expect("dir entry");
-            let from = entry.path();
-            let to = dst.join(entry.file_name());
-            let file_type = entry.file_type().expect("file type");
-            if file_type.is_dir() {
-                copy_dir_all(&from, &to);
-            } else {
-                fs::copy(&from, &to).expect("copy file");
-                let permissions = fs::metadata(&from).expect("src metadata").permissions();
-                fs::set_permissions(&to, permissions).expect("copy permissions");
-            }
-        }
-    }
 
     #[test]
     fn catalog_retry_delays_are_bounded_and_increasing() {
@@ -1587,156 +1515,91 @@ mod tests {
     }
 
     #[test]
-    fn resolve_plugins_root_discovers_macos_bundled_resources_from_resources_bin_sidecar() {
+    fn default_plugin_service_config_uses_the_official_git_source() {
         let tmp = tempdir().expect("tempdir");
-        let resources = tmp
-            .path()
-            .join("Braid.app")
-            .join("Contents")
-            .join("Resources");
-        let plugins_root = resources.join("plugins");
-        create_catalog_marker(&plugins_root);
-        let sidecar = resources.join("bin").join("braid-desktop-host");
-        fs::create_dir_all(sidecar.parent().expect("bin dir")).expect("create bin dir");
-        let empty_cwd = tmp.path().join("outside-cwd");
-        fs::create_dir_all(&empty_cwd).expect("create cwd");
-
-        let resolved = resolve_plugins_root_from(None, None, Some(empty_cwd), Some(sidecar));
-        assert_eq!(resolved.as_deref(), Some(plugins_root.as_path()));
-    }
-
-    #[test]
-    fn resolve_plugins_root_discovers_macos_bundled_resources_from_macos_executable() {
-        let tmp = tempdir().expect("tempdir");
-        let contents = tmp.path().join("Braid.app").join("Contents");
-        let plugins_root = contents.join("Resources").join("plugins");
-        create_catalog_marker(&plugins_root);
-        let executable = contents.join("MacOS").join("Braid");
-        fs::create_dir_all(executable.parent().expect("macos dir")).expect("create macos dir");
-
-        let resolved = resolve_plugins_root_from(None, None, None, Some(executable));
-        assert_eq!(resolved.as_deref(), Some(plugins_root.as_path()));
-    }
-
-    #[test]
-    fn resolve_plugins_root_requires_official_catalog_file() {
-        let tmp = tempdir().expect("tempdir");
-        let resources = tmp
-            .path()
-            .join("Braid.app")
-            .join("Contents")
-            .join("Resources");
-        fs::create_dir_all(resources.join("plugins")).expect("create plugins dir without catalog");
-        let sidecar = resources.join("bin").join("braid-desktop-host");
-        fs::create_dir_all(sidecar.parent().expect("bin dir")).expect("create bin dir");
-
-        let resolved = resolve_plugins_root_from(None, None, None, Some(sidecar));
-        assert_eq!(resolved, None);
-    }
-
-    #[test]
-    fn resolve_plugins_root_respects_priority_and_falls_back_from_invalid_env() {
-        let tmp = tempdir().expect("tempdir");
-        let resources = tmp
-            .path()
-            .join("Braid.app")
-            .join("Contents")
-            .join("Resources");
-        let bundled_plugins = resources.join("plugins");
-        create_catalog_marker(&bundled_plugins);
-        let sidecar = resources.join("bin").join("braid-desktop-host");
-        fs::create_dir_all(sidecar.parent().expect("bin dir")).expect("create bin dir");
-
-        let invalid_env = tmp.path().join("missing-env-plugins");
-        let resolved_fallback =
-            resolve_plugins_root_from(None, Some(invalid_env), None, Some(sidecar.clone()));
-        assert_eq!(
-            resolved_fallback.as_deref(),
-            Some(bundled_plugins.as_path())
-        );
-
-        let valid_env = tmp.path().join("env-plugins");
-        create_catalog_marker(&valid_env);
-        let resolved_env =
-            resolve_plugins_root_from(None, Some(valid_env.clone()), None, Some(sidecar));
-        assert_eq!(resolved_env.as_deref(), Some(valid_env.as_path()));
-    }
-
-    #[tokio::test]
-    async fn bundled_resources_plugins_bootstraps_agent_team_and_keeps_dismissed() {
-        let tmp = tempdir().expect("tempdir");
-        let resources = tmp
-            .path()
-            .join("Braid.app")
-            .join("Contents")
-            .join("Resources");
-        let bundled_plugins = resources.join("plugins");
-        let repo_plugins = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
-            .join("plugins");
-        copy_dir_all(&repo_plugins, &bundled_plugins);
-
-        let sidecar = resources.join("bin").join("braid-desktop-host");
-        fs::create_dir_all(sidecar.parent().expect("bin dir")).expect("create bin dir");
-        let empty_cwd = tmp.path().join("isolated-cwd");
-        fs::create_dir_all(&empty_cwd).expect("create cwd");
         let data_dir = tmp.path().join("data");
+        let config = plugin_service_config_from(&data_dir, None, None, None);
+        assert_eq!(
+            config.catalog_source,
+            Some(PluginCatalogSourceConfig::official())
+        );
+        assert!(config.bootstrap_official);
+        assert_eq!(config.official_seed_plugins, vec!["braid.agent-team"]);
+    }
 
+    #[test]
+    fn explicit_catalog_source_takes_priority_over_environment_overrides() {
+        let tmp = tempdir().expect("tempdir");
+        let data_dir = tmp.path().join("data");
+        let explicit = PluginCatalogSourceConfig {
+            url: "/tmp/explicit-catalog".to_owned(),
+            git_ref: "release".to_owned(),
+        };
+        let config = plugin_service_config_from(
+            &data_dir,
+            Some(explicit.clone()),
+            Some("/tmp/environment-catalog".to_owned()),
+            Some("environment-ref".to_owned()),
+        );
+        assert_eq!(config.catalog_source, Some(explicit));
+        assert!(config.bootstrap_official);
+    }
+
+    #[test]
+    fn environment_overrides_replace_the_default_catalog_url_and_ref() {
+        let tmp = tempdir().expect("tempdir");
+        let data_dir = tmp.path().join("data");
         let config = plugin_service_config_from(
             &data_dir,
             None,
+            Some("https://example.test/custom-catalog.git".to_owned()),
+            Some("next".to_owned()),
+        );
+        assert_eq!(
+            config.catalog_source,
+            Some(PluginCatalogSourceConfig {
+                url: "https://example.test/custom-catalog.git".to_owned(),
+                git_ref: "next".to_owned(),
+            })
+        );
+
+        let default_ref = plugin_service_config_from(
+            &data_dir,
             None,
-            Some(empty_cwd.clone()),
-            Some(sidecar.clone()),
-        );
-        let expected_catalog = bundled_plugins.join("catalog").join("braid-catalog.json");
-        assert_eq!(config.catalog_paths, vec![expected_catalog.clone()]);
-
-        let first = PluginService::new(config)
-            .await
-            .expect("boot plugin service from bundled resources");
-        let listed = first.list_plugins().await.expect("list plugins");
-        assert_eq!(
-            listed.catalog_sources,
-            vec![expected_catalog.to_string_lossy().to_string()]
+            Some("https://example.test/custom-catalog.git".to_owned()),
+            None,
         );
         assert_eq!(
-            listed.plugins.len(),
-            3,
-            "expected 3 official marketplace plugins"
+            default_ref.catalog_source,
+            Some(PluginCatalogSourceConfig {
+                url: "https://example.test/custom-catalog.git".to_owned(),
+                git_ref: PluginCatalogSourceConfig::official().git_ref,
+            })
         );
-        assert!(
-            first.is_plugin_active(AGENT_TEAM_PLUGIN_KEY),
-            "first startup must bootstrap and activate braid.agent-team"
-        );
+    }
 
-        first
-            .uninstall(AGENT_TEAM_PLUGIN_KEY, false)
-            .await
-            .expect("uninstall agent-team");
-        assert!(!first.is_plugin_active(AGENT_TEAM_PLUGIN_KEY));
-        drop(first);
-
-        let second_config =
-            plugin_service_config_from(&data_dir, None, None, Some(empty_cwd), Some(sidecar));
-        let second = PluginService::new(second_config)
-            .await
-            .expect("restart plugin service after uninstall");
-        assert!(
-            !second.is_plugin_active(AGENT_TEAM_PLUGIN_KEY),
-            "uninstalled agent-team must remain dismissed on restart"
+    #[test]
+    fn blank_environment_catalog_url_falls_back_to_the_official_source() {
+        let tmp = tempdir().expect("tempdir");
+        let data_dir = tmp.path().join("data");
+        let config = plugin_service_config_from(
+            &data_dir,
+            None,
+            Some("   ".to_owned()),
+            Some("next".to_owned()),
         );
-        let after_restart = second
-            .list_plugins()
-            .await
-            .expect("list plugins after restart");
-        let agent_team = after_restart
-            .plugins
-            .iter()
-            .find(|item| item.qualified_key == AGENT_TEAM_PLUGIN_KEY)
-            .expect("agent-team stays listed in marketplace catalog");
-        assert!(!agent_team.installed);
-        assert!(!agent_team.enabled);
+        assert_eq!(
+            config.catalog_source,
+            Some(PluginCatalogSourceConfig::official())
+        );
+    }
+
+    #[test]
+    fn plugin_service_config_keeps_the_shared_data_directory() {
+        let tmp = tempdir().expect("tempdir");
+        let data_dir = tmp.path().join("data");
+        let config = plugin_service_config_from(&data_dir, None, None, None);
+        assert_eq!(config.data_dir, data_dir);
+        let _: PluginServiceConfig = config;
     }
 }

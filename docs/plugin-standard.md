@@ -330,7 +330,7 @@ Declaring settings sections or form enhancements adds no capability and does not
 - Entries follow live plugin state: enabling, installing, disabling, or uninstalling a plugin immediately adds or removes its Settings entry; if the currently selected category disappears (or a plugin is disabled while its page is open), Settings falls back to the `appearance` category.
 - Sections render according to `mode`: `form` renders the declarative form, `panel` renders the panel's native component tree through `panel.render`, and `hybrid` renders the filtered form above the panel.
 - The Marketplace page shows `Configure` for an enabled plugin with a settings page, opening Settings at that plugin's primary section (`getPluginPrimarySettingsCategory`), which for `braid.agent-team` is `plugin:braid.agent-team:agent-team`.
-- `PluginSummary` carries additive marketplace detail fields: `readme?`, `release_notes`, `latest_execution?`, and `latest_capabilities`. `readme` projects a package-root `README.md` only when it is a regular non-symlink UTF-8 file of at most **64 KiB (65536 bytes)**, with CRLF normalized to LF and the result trimmed; missing, oversized, non-regular, symlinked, empty or invalid files project no README. Installed summaries read from the active immutable version directory; available `local-path` catalog summaries enrich `contributes` and `readme` from the resolved catalog package only when it is a real (non-symlink) directory whose strict manifest qualified key equals the catalog entry id and whose `version` equals the latest release version (available summaries never populate `manifest`).
+- `PluginSummary` carries additive marketplace detail fields: `readme?`, `release_notes`, `latest_execution?`, and `latest_capabilities`. `readme` projects a package-root `README.md` only when it is a regular non-symlink UTF-8 file of at most **64 KiB (65536 bytes)**, with CRLF normalized to LF and the result trimmed; missing, oversized, non-regular, symlinked, empty or invalid files project no README. Installed summaries read from the active immutable version directory; available catalog summaries enrich `contributes` and `readme` from the cached Git catalog snapshot only when the entry's repository matches the catalog source repository, its manifest qualified key equals the catalog entry id, and its manifest version equals the latest release version (available summaries never populate `manifest`).
 - `release_notes` lists release history newest-first by descending SemVer, including only releases with non-empty changelogs. Installed entries with a catalog match merge catalog notes with the installed changelog (replacing the note for the installed version when present, falling back to a single installed note when the catalog has no notes); available catalog entries list their release notes. `latest_execution` and `latest_capabilities` project the candidate update's latest catalog release for installed entries with an available update and the latest release for available entries; otherwise they are `null` / empty. The legacy `changelog` projection is unchanged.
 - The detail page renders the README Markdown, groups contributed commands, skills (`contributes.skills`), MCP servers and extensions, shows declared permissions, and renders version/changelog history from `release_notes` plus candidate execution/capabilities from `latest_execution` / `latest_capabilities`.
 - Validation of the manifest and settings fields runs through `braid plugin validate <path>` and the plugin crate tests (`cargo test -p braid-plugins`); the fast gate (`pnpm verify:fast`) enforces formatting, lint, typecheck, docs/registry checks and test-inventory baselines, not plugin package validation.
@@ -415,11 +415,12 @@ Responses outside these limits are rejected with a validation error before the t
 
 ## 4. Marketplace Catalog Standard (`braid-catalog.json`)
 
-Marketplaces are distributed as lightweight catalog files (local directory, bundled official catalog, or remote Git/JSON feed) with zero mandatory central server. Catalogs are also parsed strictly: `schema` must be `braid-catalog`, `name` and `owner` must be non-empty, every entry needs a non-empty `id`, `source.kind` is one of `catalog`, `local-path`, or `archive` with a `path`/`location`, every entry declares at least one release (multiple releases form the release history), and release `execution` and `capabilities` use the closed spellings.
+Marketplaces are Git catalog repositories with a root `braid-catalog.json`, with no mandatory central server. The official catalog is `https://github.com/hengboy/braid-plugins.git` at `main` (plugins live under `plugins/<name>/`); local development installs still use local paths/archives, but catalog entries are Git-only. Catalogs have `catalogVersion` (current `1`): `schema` must be `braid-catalog`, `name` and `owner` must be non-empty, every entry has a unique non-empty `id`, `source.kind` is `"git"` with `url`, `ref` and safe relative `path`, every entry declares at least one release newest-first, and every release pins a full 40-character `commit` and 64-character `contentHash` alongside closed `execution` and `capabilities` spellings.
 
 ```json
 {
   "schema": "braid-catalog",
+  "catalogVersion": 1,
   "name": "Braid Official Plugins",
   "owner": "braid",
   "plugins": [
@@ -429,37 +430,21 @@ Marketplaces are distributed as lightweight catalog files (local directory, bund
       "description": "Multi-agent Agent Team workflows with automatic lead feedback and orchestrator agents.",
       "categories": ["agent-team", "agents"],
       "official": true,
+      "repository": "https://github.com/hengboy/braid-plugins/tree/main/plugins/agent-team",
       "source": {
-        "kind": "local-path",
+        "kind": "git",
+        "url": "https://github.com/hengboy/braid-plugins.git",
+        "ref": "main",
         "path": "plugins/agent-team"
       },
       "releases": [
         {
           "version": "1.1.0",
+          "commit": "<full 40-character commit SHA>",
           "contentHash": "<sha256 of the package tree>",
           "execution": "sidecar",
           "minimumBraid": "0.1.0",
           "changelog": "Add Team Agents, Playbooks, heterogeneous routing, three-tab settings and declarative settings command.",
-          "capabilities": [
-            "thread:read",
-            "thread:wakeup",
-            "agent:spawn",
-            "agent:orchestrate",
-            "worktree:manage",
-            "approval:request",
-            "workspace:read",
-            "providers:read",
-            "storage:own",
-            "settings:own",
-            "mcp:register",
-            "notifications:show"
-          ]
-        },
-        {
-          "version": "1.0.0",
-          "execution": "sidecar",
-          "minimumBraid": "0.1.0",
-          "changelog": "Add orchestration, automatic main-session feedback and runtime policy settings.",
           "capabilities": [
             "thread:read",
             "thread:wakeup",
@@ -481,34 +466,48 @@ Marketplaces are distributed as lightweight catalog files (local directory, bund
 }
 ```
 
-Release fields:
+Entry and release fields:
 
 | Field | Meaning |
 | --- | --- |
+| `id` | Qualified `<publisher>.<id>`; official catalog entries use the reserved `braid` publisher. |
+| `source` | Git source: `{ "kind": "git", "url", "ref", "path" }`; `path` is safe relative directory in the repository (empty for repository root). |
+| `license` / `repository` / `homepage` | Optional metadata; `repository` and `homepage` must be HTTPS URLs. |
 | `version` | SemVer release version; multiple releases form the catalog history and newest-first `release_notes`. |
-| `contentHash` | Deterministic package tree hash (5.1); required and matched for the release that matches the package manifest (the bundled 1.1.0 releases), optional on historical releases that are not installed. |
+| `commit` | Full 40-character SHA-1 of the committed plugin tree to check out for the release. |
+| `contentHash` | Deterministic package tree hash (5.1); required on every release and matched against the checked-out tree before install. |
 | `execution` | Closed execution profile spelling; used with `capabilities` for marketplace `access_growth` preview and the candidate `latest_execution`. |
-| `minimumBraid` | Minimum host version required, aligned with the running host version reported by `CARGO_PKG_VERSION` (`0.1.0` for this standard). |
+| `minimumBraid` | Minimum host version required (`x.y.z`); release selection offers the newest release compatible with the running host. |
 | `changelog` | Optional human-readable release notes; non-empty entries are projected newest-first into `PluginSummary.release_notes`. |
 | `capabilities` | Closed capability token list matching the release manifest (including privileged and newly gated capabilities such as `providers:read`); the latest release is projected as `latest_capabilities`. |
 
-The bundled official catalog carries release history (1.1.0 plus historical 1.0.0 and 0.9.0 changelog releases, with `contentHash` only on the 1.1.0 release) for `braid.agent-team` (`sidecar`, capabilities as above), plus `braid.quick-prompts` (`declarative`, `minimumBraid: "0.1.0"`, capabilities `["settings:own"]`) and `braid.workspace-notes` (`sandboxed-ui`, `minimumBraid: "0.1.0"`, capabilities `["settings:own", "storage:own"]`). Each official plugin therefore surfaces 2–3 release notes, and the 1.1.0 `contentHash` remains the authoritative deterministic tree hash. Catalog files are parsed strictly; `minimumBraid` is release metadata aligned with the running host's `CARGO_PKG_VERSION`, while the manifest `engines.braid` range is the enforced compatibility check during validation and activation.
+Catalog handling:
+
+- **Tolerant listing, strict install.** Runtime catalog parsing ignores unknown keys, skips invalid entries/releases with a warning, and keeps the first duplicate id, so one bad entry never hides the rest. Catalog CI and `braid plugin validate <catalog>` enforce strict schema validation. Installation still strictly validates the manifest, pinned commit, `contentHash`, execution profile and capability set.
+- **Local snapshot cache.** Braid fetches the catalog over the system `git` binary and stores a snapshot at `<data_dir>/plugin-catalog/snapshot.json` (source URL, ref, commit, fetch time, catalog and same-repository README/contribution enrichment). Listing never executes plugin code.
+- **Refresh.** Listing triggers a stale refresh when the snapshot is missing or older than 6 hours, bounded to an 8-second wait; `POST /api/plugins/refresh` and the marketplace Refresh button trigger a manual refresh. A failed refresh keeps the previous snapshot and reports the error in `PluginListResponse.catalog_status.error`.
+- **Pinned checkout and review guard.** Catalog installs check out the selected release's pinned `commit` from `source.url`, restrict the package root to `source.path`, reject symlinks, and verify manifest version, `contentHash`, execution and capabilities. `PluginInstallRequest`/`PluginUpdateRequest` carry `expected_catalog_commit`; if the catalog snapshot changed after the user reviewed the listing, the request is rejected with `409 invalid_state` and the UI asks for a fresh refresh/review.
+- **Origin binding.** Provenance and lockfile records keep `catalog_commit` and `catalog_source_url`; an installed catalog plugin resolves updates only from its recorded catalog entry.
+- **No bundled fallback.** Braid ships no plugin packages or local catalog copies; the official catalog comes from the Git repository. Authoring and catalog validation are offline (`braid plugin release-entry`, `braid plugin create`, `braid plugin inspect`, `braid plugin validate`).
 
 ---
 
 ## 5. Installation, Content Hashing, Updates & Rollback
 
-All installed plugins live under `<data_dir>/plugins/` and their isolated runtime state under `<data_dir>/plugins-data/`:
+All installed plugins live under `<data_dir>/plugins/`, their catalog snapshot under `<data_dir>/plugin-catalog/snapshot.json`, and their isolated runtime state under `<data_dir>/plugins-data/`:
 
 ```text
 <data_dir>/plugins/
-├── plugins.lock.json                # Authoritative lockfile (qualifiedKey, version, contentHash, consentFingerprint, enabled, source)
+├── plugins.lock.json                # Authoritative lockfile (qualifiedKey, version, contentHash, consentFingerprint, enabled, source, catalogCommit, catalogSourceUrl)
 └── <publisher>.<id>/
     ├── current                      # Atomically written active contentHash pointer
     ├── <contentHash>/               # Immutable verified plugin tree
     ├── <previousContentHash>/       # Retained previous version for one-click rollback
     └── .install-provenance/
-        └── <contentHash>.json       # Immutable provenance & consent snapshot
+        └── <contentHash>.json       # Immutable provenance & consent snapshot (including catalog commit/source)
+
+<data_dir>/plugin-catalog/
+└── snapshot.json                    # Cached official catalog snapshot (source URL/ref/commit/fetchedAt/catalog/entry details)
 
 <data_dir>/plugins-data/
 ├── audit.log                        # Append-only structured plugin lifecycle & RPC audit trail
@@ -528,7 +527,7 @@ All installed plugins live under `<data_dir>/plugins/` and their isolated runtim
 
 ### 5.3 Atomic Hot-Swap & Rollback
 
-1. **Install / Update**: stage into `.staging-<nonce>`, validate strict manifest + engine + tree hash, rename atomically to `<contentHash>`, write provenance, update `current`, persist `plugins.lock.json`, retain at most one previous version directory, and trigger serialized `reconcile()`.
+1. **Install / Update**: resolve the catalog entry from the cached snapshot, select the newest release compatible with `minimumBraid`, check out its pinned commit with system `git`, verify manifest version/contentHash/execution/capabilities/commit and any `expected_catalog_commit` guard, then stage into `.staging-<nonce>`, rename atomically to `<contentHash>`, write provenance, update `current`, persist `plugins.lock.json`, retain at most one previous version directory, and trigger serialized `reconcile()`. Local-path and archive installs retain the same staging/hash/consent pipeline without a catalog entry.
 2. **Rollback**: verify retained previous directory's provenance and tree hash, flip `current` atomically back to previous hash, update lockfile, and trigger `reconcile()`.
 3. **Uninstall**: deactivate immediately via `reconcile()`, remove `<data_dir>/plugins/<key>`, and preserve `<data_dir>/plugins-data/<key>` by default unless `purge_data = true` is explicitly passed.
 
@@ -626,7 +625,8 @@ Every `host.*` call is appended to `audit.log` with actor `sidecar`, action `hos
 
 ### 6.3 Host HTTP Surface (`/api/plugins/*`)
 
-- `GET /api/plugins` — Installed plugins, marketplace catalog entries, active capabilities, and current revision
+- `GET /api/plugins` — Installed plugins, marketplace catalog entries, active capabilities, current revision, and `catalog_status` (source URL/ref/commit/fetchedAt/cached/error; cached listings survive refresh failures)
+- `POST /api/plugins/refresh` — Refresh the configured Git catalog snapshot and return the refreshed `PluginListResponse`; failures keep the previous snapshot and report `catalog_status.error`
 - `POST /api/plugins/validate` — Validate a local plugin directory or archive and return itemized checks
 - `POST /api/plugins/install` — Install from catalog entry or local directory/archive (hot-activates immediately)
 - `POST /api/plugins/{key}/enable` / `disable` — Hot toggle without restart
@@ -640,7 +640,10 @@ Every `host.*` call is appended to `audit.log` with actor `sidecar`, action `hos
 
 ### 6.4 CLI Authoring & Management (`braid plugin ...`)
 
-- `braid plugin validate <path>` — Strict offline validation (exit 0 valid, non-zero with structured errors; never contacts a host). Prints itemized checks (`manifest_strict`, `execution_guards`, `main_entry`, `settings`, `settings_sections`, `contributions`, `tree_safety_hash`, …) plus `qualified_key`, `version`, `content_hash`, and `valid`; the `contributions` check covers commands, MCP servers, Team Agents, composer mentions and `contributes.skills`.
+- `braid plugin validate <path>` — Strict offline validation (exit 0 valid, non-zero with structured errors; never contacts a host). Accepts a plugin directory, archive, or `braid-catalog.json` (catalog checks: `catalog_schema`, `catalog_version`, `catalog_identity`, `catalog_entries`, `catalog_sources`, `catalog_releases`, `catalog_metadata`). Plugin checks include `manifest_strict`, `execution_guards`, `main_entry`, `settings`, `settings_sections`, `contributions`, `tree_safety_hash`, … plus `qualified_key`, `version`, `content_hash`, and `valid`.
+- `braid plugin release-entry <dir> [--json]` — Offline authoring helper: reads the committed `HEAD` tree of the enclosing Git repository (uncommitted changes are not included), validates the plugin directory, and prints the catalog release JSON with pinned `commit`, `contentHash`, `execution`, `minimumBraid` and `capabilities`, plus the `source.path` when not at the repository root.
+- `braid plugin inspect <path>` — Validate a local plugin offline and print `qualified_key`, `version`, `execution`, `content_hash` and the manifest as JSON.
+- `braid plugin create <dir> [--template declarative|sandboxed-ui|sidecar|data] [--id <id>] [--name <name>] [--publisher <publisher>]` — Create a valid starter package into an empty directory.
 - `braid plugin list` — Show installed plugins and statuses
 - `braid plugin install <path-or-id>` (`--approve-access-growth`) / `enable` / `disable` / `update` (`--approve-access-growth`) / `rollback` / `remove` (`--purge-data`)
 
@@ -673,7 +676,7 @@ There is no generic `timeline.items` plugin-contribution slot in the protocol. T
 
 ## 8. Reference Plugin: `braid.agent-team`
 
-`plugins/agent-team/` is the flagship standalone plugin adhering to this standard as a pure Level 3 (`sidecar`) plugin:
+`plugins/agent-team/` (in the external `hengboy/braid-plugins` repository) is the flagship standalone plugin adhering to this standard as a pure Level 3 (`sidecar`) plugin:
 
 1. **Hot-Pluggable Isolation**:
    - When `braid.agent-team` is installed and enabled: Composer Team Agent and Playbook mentions (`@scout`, `@implementer`, `@reviewer`, `@orchestrator`, `@feature-flow`, `@review-gate`, `@parallel-implement`), Timeline Agent Worker cards, Session Context Agent Workers section, Playbooks progress, the Settings `Plugins / Agent Team` section, `agent_team_*` RPC commands and `agent_team_*` MCP tools are all active.
@@ -702,7 +705,7 @@ Write only `braid-plugin.json` with `execution: "declarative"`, `engines.braid: 
 - If only `contributes.settings` is declared, the host automatically creates a Settings → Plugins entry at `plugin:<qualified_key>` titled with `plugin.name`, using the `blocks` icon and `mode: "form"`.
 - You get validation, type-checked persistence (`settings.json` / `secrets.json` overrides, with secret settings isolated), the native settings form (with `control`, `min`/`max`/`step`, `group`, `dependsOn`, `secret`), and a Marketplace `Configure` entry automatically.
 - No `main`, no panels, no privileged capabilities, and no runtime process. Commands may use declarative `action` navigation; commands without an action cannot be invoked on a non-sidecar profile.
-- Reference official package: `plugins/quick-prompts` (declarative; `settings`, `settingsSections`, `composerMentions`, and `settings:own`; its command entries are manifest-only declarations without `surfaces`/`action` and therefore are not offered on a host surface).
+- Reference official package: `braid-plugins/plugins/quick-prompts` (declarative; `settings`, `settingsSections`, `composerMentions`, and `settings:own`; its command entries are manifest-only declarations without `surfaces`/`action` and therefore are not offered on a host surface).
 
 Minimal shape:
 
@@ -737,7 +740,7 @@ Add static `ui/*.json` component trees and `execution: "sandboxed-ui"` when you 
 - Declare `contributes.panels` with `ui: "components"` and an `entry` file such as `ui/panel.json`. The entry file may be a single node array, an object with `{ title, nodes }`, or a single node object; the host validates it with `sanitize_ui_tree` before rendering.
 - Use `contributes.settingsSections` with `mode: "panel"` or `mode: "hybrid"` to render the panel as the settings page or beneath the declarative form. All `entry` files must exist as safe regular files inside the package.
 - No plugin JavaScript, HTML, or `ui: "html"` is allowed. Panel actions on a static panel are host-acknowledged and return the static tree again; there is no plugin process or `host.*` bridge, so capabilities such as `storage:own` are declarative consent entries rather than live host calls.
-- Reference official package: `plugins/workspace-notes` (sandboxed-ui; `panels` id `notes-board`, `settingsSections` mode `hybrid`, `settings`).
+- Reference official package: `braid-plugins/plugins/workspace-notes` (sandboxed-ui; `panels` id `notes-board`, `settingsSections` mode `hybrid`, `settings`).
 
 Example manifest excerpt:
 
@@ -771,7 +774,7 @@ Use `execution: "sidecar"` with a `main` entrypoint (executable, `.mjs`, `.js`, 
 - Use the native UI DSL for dynamic nodes: `panel.render` returns `{ title, nodes }`, `panel.action` may return a refreshed `nodes` plus `dialog` / `close_dialog` / `toast` / `navigation`. Use `on_change_action_id` for provider → model → reasoning linkage and other form-driven refreshes; use `confirm` on buttons for destructive operations.
 - Combine `settingsSections`, `panels`, `commands`, `mcpServers`, `agents` and `skills` in one manifest. Declarative commands with `action` still resolve in the host without a sidecar round-trip; commands without `action` forward to `command.invoke`.
 - Privileged capabilities (`agent:spawn`, `agent:orchestrate`, `worktree:manage`, `thread:wakeup`, `approval:request`) require `sidecar`. Non-privileged bridge capabilities (`settings:own`, `storage:own`, `providers:read`, `workspace:read`, `notifications:show`) still require an explicit manifest declaration plus runtime `capabilities_ack`.
-- Reference official package: `plugins/agent-team` (sidecar; localized three-tab `agent-team-settings` panel and read-only `agent-team-overview`, `host.agent_team.agents.*` / `playbooks.list` / `policy.*` host bridge usage, declarative `agent-team.open_settings` command, Team Agents, composer mentions and MCP declaration).
+- Reference official package: `braid-plugins/plugins/agent-team` (sidecar; localized three-tab `agent-team-settings` panel and read-only `agent-team-overview`, `host.agent_team.agents.*` / `playbooks.list` / `policy.*` host bridge usage, declarative `agent-team.open_settings` command, Team Agents, composer mentions and MCP declaration).
 
 ### 9.4 Choosing a Level
 
@@ -785,6 +788,7 @@ Use `execution: "sidecar"` with a `main` entrypoint (executable, `.mjs`, `.js`, 
 ### 9.5 Publishing Self-Check Checklist
 
 - [ ] `braid plugin validate <path>` exits 0 with `valid: true` and no failing checks (`manifest_strict`, `identity`, `version_semver`, `engine_host`, `execution_guards`, `main_entry`, `panel_entries`, `settings`, `settings_sections`, `contributions`, `tree_safety_hash`).
+- [ ] For official plugins, files are committed before running `braid plugin release-entry <dir>`; the catalog release pins the full `commit` and matching `contentHash`, `execution` and `capabilities`; `braid plugin validate braid-catalog.json` exits 0. Official entries use publisher `braid` and the Git source `https://github.com/hengboy/braid-plugins.git` at `main`.
 - [ ] `contributes.skills` has at most 32 unique entries; each `name` matches `^/[a-z0-9][a-z0-9-]{1,47}$`; each `description` is non-empty and ≤ 240 characters; skill objects contain no unknown fields.
 - [ ] Optional package `README.md` at the package root is a regular non-symlink UTF-8 file of at most 64 KiB (65536 bytes) so the detail page can project `readme` (CRLF normalized to LF, trimmed).
 - [ ] `engines.braid` is `>=0.1.0` (satisfied by the running host `CARGO_PKG_VERSION`); `version` is valid SemVer.
@@ -792,7 +796,7 @@ Use `execution: "sidecar"` with a `main` entrypoint (executable, `.mjs`, `.js`, 
 - [ ] Package contains at most 2,000 files and 50 MiB uncompressed, has no symlinks or traversal, `main` exists only for `sidecar` as an executable or `.mjs`/`.js`/`.sh` inside the package, and every panel `ui` is `"components"` with an existing relative `entry`.
 - [ ] Capabilities are minimal and use only the 12-token closed enum (including `agent:orchestrate` for Agent Team orchestration); privileged capabilities are declared only on `sidecar`; the sidecar's `capabilities_ack` is a subset of manifest capabilities.
 - [ ] Settings sections use valid fields (unique `id`, title ≤ 48, description ≤ 200, `order` 0–1000, `parentId` at most 2 levels, valid mode/`panelId`/`settingKeys`, `scopes` subset, ≤ 16 keywords of 1–32 chars) and icons/commands use only the 24 controlled icon tokens.
-- [ ] Catalog release records `version`, the deterministic `contentHash` computed by `hash_plugin_tree` (sorted relative paths excluding `.git`, domain `braid-plugin-tree\0`, `<path_len>\0<path>\0<byte_len>\0<bytes>` framing into SHA-256) on the release matching the package, `execution`, `minimumBraid: "0.1.0"`, optional `changelog`, and `capabilities` matching the manifest; historical releases may omit `contentHash` and carry their own `changelog` so release notes show newest-first.
+- [ ] Catalog release records `version`, full 40-character `commit`, the deterministic `contentHash` computed by `hash_plugin_tree` (sorted relative paths excluding `.git`, domain `braid-plugin-tree\0`, `<path_len>\0<path>\0<byte_len>\0<bytes>` framing into SHA-256), `execution`, `minimumBraid: "0.1.0"`, optional `changelog`, and `capabilities` matching the manifest; every release requires both `commit` and `contentHash`, and newer releases are kept first so release notes show newest-first.
 - [ ] Consent expectations are clear: sorted capabilities + execution + `main` presence + contentHash form `consent_fingerprint`; adding any capability (including `providers:read`) or raising execution triggers `access_growth` (HTTP 409 unless `approve_access_growth: true`), while adding settings sections/form fields does not.
 - [ ] Every returned UI tree respects `sanitize_ui_tree`: depth ≤ 32 (renderer fallback 64), ≤ 500 nodes, ≤ 64 KiB per rendered string field (node `text`/`value`/`label`/`description`/`error`/`placeholder`/`custom_placeholder`/`icon`/`tone`, option `label`/`description`, table column `key`/`label`, table row cells, suggestions entries, dialog `title`/`description`, toast `message`/`tone`, confirm `title`/`message`/`confirm_label`/`cancel_label`), ≤ 32 table columns, ≤ 200 table rows, ≤ 100 suggestions, ≤ 200 selector options, action ids matching `^[a-z0-9][a-z0-9._:-]{1,63}$`, and navigation targets only same-plugin declared sections/panels.
 - [ ] No plugin HTML/JS is injected anywhere (strict CSP `script-src 'self'`); dialogs use native `PluginUiDialog` nodes; static panels use only the component DSL.

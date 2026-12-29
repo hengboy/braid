@@ -2,10 +2,10 @@
 pub mod common;
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use braid_plugins::store::load_lockfile;
-use braid_plugins::{PluginService, PluginServiceConfig, load_catalog_file};
+use braid_plugins::{PluginService, PluginServiceConfig};
 use braid_protocol::plugin::{PluginInstallRequest, PluginInstallSource, PluginInstallSourceKind};
 use common::*;
 use serde_json::{Value, json};
@@ -19,6 +19,7 @@ fn local_request(path: &Path) -> PluginInstallRequest {
             location: path.to_string_lossy().to_string(),
         },
         approve_access_growth: true,
+        expected_catalog_commit: None,
     }
 }
 
@@ -29,108 +30,89 @@ fn catalog_request(location: &str) -> PluginInstallRequest {
             location: location.to_owned(),
         },
         approve_access_growth: true,
+        expected_catalog_commit: None,
     }
 }
 
-fn copy_dir(source: &Path, dest: &Path) {
-    fs::create_dir_all(dest).unwrap_or_else(|error| panic!("create {}: {error}", dest.display()));
-    for entry in fs::read_dir(source).unwrap() {
-        let entry = entry.unwrap();
-        let target = dest.join(entry.file_name());
-        if entry.file_type().unwrap().is_dir() {
-            copy_dir(&entry.path(), &target);
-        } else {
-            fs::copy(entry.path(), &target).unwrap();
-        }
-    }
-}
-
-fn write_catalog(path: &Path, plugins: Vec<Value>) {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).unwrap();
-    }
-    let catalog = json!({
-        "schema": "braid-catalog",
-        "name": "Regression Catalog",
-        "owner": "braid",
-        "plugins": plugins,
-    });
-    fs::write(path, serde_json::to_string_pretty(&catalog).unwrap()).unwrap();
-}
-
-/// Build a temp copy of the official Agent Team plugin rewound to the 1.0.0 manifest that
-/// lacks `providers:read`, together with a temp catalog publishing that old release.
-fn build_old_agent_team(root: &Path) -> (PathBuf, Vec<String>) {
-    let old_dir = root.join("old-agent-team");
-    copy_dir(&official_plugin_dir("agent-team"), &old_dir);
-    let manifest_path = old_dir.join("braid-plugin.json");
-    let mut manifest: Value =
-        serde_json::from_str(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
-    manifest["version"] = json!("1.0.0");
-    let old_capabilities: Vec<Value> = manifest["capabilities"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|value| value.as_str() != Some("providers:read"))
-        .cloned()
-        .collect();
-    manifest["capabilities"] = Value::Array(old_capabilities.clone());
-    fs::write(
-        &manifest_path,
-        serde_json::to_string_pretty(&manifest).unwrap(),
+fn sidecar_script(acks: &[&str]) -> String {
+    let acks = serde_json::to_string(acks).unwrap();
+    format!(
+        r#"
+let buffer = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk) => {{
+  buffer += chunk;
+  let index = buffer.indexOf("\n");
+  while (index !== -1) {{
+    const line = buffer.slice(0, index).trim();
+    buffer = buffer.slice(index + 1);
+    index = buffer.indexOf("\n");
+    if (!line) continue;
+    const message = JSON.parse(line);
+    let result = {{ ok: true }};
+    if (message.method === "activate") {{
+      result = {{ ok: true, capabilities_ack: {acks} }};
+    }} else if (message.method === "deactivate") {{
+      process.stdout.write(JSON.stringify({{ jsonrpc: "2.0", id: message.id, result: {{ ok: true }} }}) + "\n", () => process.exit(0));
+      continue;
+    }} else if (message.method === "panel.render") {{
+      result = {{ title: "Demo", nodes: [] }};
+    }} else if (message.method === "panel.action") {{
+      result = {{ ok: true, message: null, nodes: [], close_dialog: false }};
+    }} else if (message.method === "command.invoke") {{
+      result = {{ ok: true, message: "ok", result: null, close_dialog: false }};
+    }}
+    process.stdout.write(JSON.stringify({{ jsonrpc: "2.0", id: message.id, result }}) + "\n");
+  }}
+}});
+"#
     )
-    .unwrap();
+}
 
-    let sidecar_path = old_dir.join("bin").join("agent-team-sidecar.mjs");
-    let sidecar = fs::read_to_string(&sidecar_path).unwrap();
-    let trimmed = sidecar.replace("  \"providers:read\",\n", "");
-    assert_ne!(
-        trimmed, sidecar,
-        "old sidecar fixture must trim providers:read acknowledgment"
-    );
-    fs::write(&sidecar_path, trimmed).unwrap();
-
-    let capability_strings: Vec<String> = old_capabilities
-        .iter()
-        .map(|value| value.as_str().unwrap().to_owned())
-        .collect();
-
-    let catalog_path = root.join("catalog").join("braid-catalog.json");
-    write_catalog(
-        &catalog_path,
-        vec![json!({
-            "id": AGENT_TEAM_KEY,
-            "name": "Agent Team",
-            "description": "Old Agent Team release",
-            "categories": ["agent-team"],
-            "official": true,
-            "source": {
-                "kind": "local-path",
-                "path": old_dir.to_string_lossy()
-            },
-            "releases": [{
-                "version": "1.0.0",
-                "execution": "sidecar",
-                "minimumBraid": "0.1.0",
-                "changelog": "Old Agent Team release",
-                "capabilities": capability_strings
-            }]
-        })],
-    );
-    (catalog_path, capability_strings)
+fn sidecar_manifest(version: &str, capabilities: Value) -> Value {
+    let mut manifest = base_manifest("agent-team", "braid", "Agent Team", version, "sidecar");
+    manifest["main"] = json!("bin/sidecar.mjs");
+    manifest["capabilities"] = capabilities;
+    manifest
 }
 
 #[tokio::test]
 async fn installed_old_official_plugin_reports_update_and_enforces_access_growth() {
     let temp = tempfile::tempdir().unwrap();
     let data_dir = temp.path().join("data");
-    let root = temp.path().join("fixtures");
-    let (old_catalog_path, _) = build_old_agent_team(&root);
+    let repo = PluginRepo::new(&temp.path().join("catalog-repo"));
 
-    // Install the old 1.0.0 release through a real temp catalog so lockfile and store are real.
+    let old_manifest = sidecar_manifest("1.0.0", json!(["settings:own"]));
+    repo.write_plugin(
+        "plugins/agent-team",
+        &old_manifest,
+        &[
+            ("README.md", "# Agent Team\n"),
+            ("bin/sidecar.mjs", &sidecar_script(&["settings:own"])),
+        ],
+    );
+    repo.commit("add old agent-team");
+    let old_release = repo.release_entry(
+        "plugins/agent-team",
+        "sidecar",
+        &["settings:own"],
+        Some("Old Agent Team release"),
+    );
+    let old_entry = repo.catalog_entry(
+        AGENT_TEAM_KEY,
+        "Agent Team",
+        "Old Agent Team release",
+        &["agent-team"],
+        true,
+        "plugins/agent-team",
+        vec![old_release.clone()],
+    );
+    repo.write_catalog(vec![old_entry]);
+    let old_catalog_commit = repo.head();
+
     let old_service = PluginService::new(
         PluginServiceConfig::new(&data_dir)
-            .with_catalog_paths(vec![old_catalog_path])
+            .with_catalog_source(repo.url.clone(), repo.git_ref.clone())
             .with_bootstrap_official(true),
     )
     .await
@@ -149,27 +131,47 @@ async fn installed_old_official_plugin_reports_update_and_enforces_access_growth
     );
     drop(old_service);
 
-    // Start a fresh service against the real official 1.1.0 catalog on the same data dir.
+    // Publish the new release adding providers:read on the same repository.
+    let new_manifest = sidecar_manifest("1.1.0", json!(["settings:own", "providers:read"]));
+    repo.write_plugin(
+        "plugins/agent-team",
+        &new_manifest,
+        &[
+            ("README.md", "# Agent Team\n"),
+            (
+                "bin/sidecar.mjs",
+                &sidecar_script(&["settings:own", "providers:read"]),
+            ),
+        ],
+    );
+    repo.commit("add new agent-team");
+    let new_release = repo.release_entry(
+        "plugins/agent-team",
+        "sidecar",
+        &["settings:own", "providers:read"],
+        Some("New Agent Team release"),
+    );
+    let new_hash = new_release["contentHash"].as_str().unwrap().to_owned();
+    let new_entry = repo.catalog_entry(
+        AGENT_TEAM_KEY,
+        "Agent Team",
+        "New Agent Team release",
+        &["agent-team"],
+        true,
+        "plugins/agent-team",
+        vec![new_release, old_release],
+    );
+    repo.write_catalog(vec![new_entry]);
+    let new_catalog_commit = repo.head();
+
     let service = PluginService::new(
         PluginServiceConfig::new(&data_dir)
-            .with_catalog_paths(vec![official_catalog_path()])
+            .with_catalog_source(repo.url.clone(), repo.git_ref.clone())
             .with_bootstrap_official(false),
     )
     .await
     .expect("fresh service starts");
-
-    let official_catalog = load_catalog_file(&official_catalog_path()).unwrap();
-    let official_entry = official_catalog
-        .plugins
-        .iter()
-        .find(|entry| entry.id == AGENT_TEAM_KEY)
-        .unwrap();
-    let latest_release = official_entry
-        .releases
-        .iter()
-        .find(|release| release.version == "1.1.0")
-        .expect("official 1.1.0 release");
-    let latest_hash = latest_release.content_hash.clone().unwrap();
+    service.refresh_catalog().await.unwrap();
 
     let listed = service.list_plugins().await.unwrap();
     let summary = listed
@@ -181,14 +183,21 @@ async fn installed_old_official_plugin_reports_update_and_enforces_access_growth
     assert_eq!(summary.latest_version.as_deref(), Some("1.1.0"));
     assert_eq!(
         summary.latest_content_hash.as_deref(),
-        Some(latest_hash.as_str())
+        Some(new_hash.as_str())
+    );
+    assert_eq!(
+        summary.catalog_commit.as_deref(),
+        Some(new_catalog_commit.as_str())
     );
     assert!(
         summary.access_growth,
         "old manifest missing providers:read must report access growth"
     );
 
-    let blocked = service.update(AGENT_TEAM_KEY, false).await.unwrap_err();
+    let blocked = service
+        .update(AGENT_TEAM_KEY, false, None)
+        .await
+        .unwrap_err();
     assert_eq!(blocked.category(), "access_growth");
     assert!(
         blocked.to_string().contains("providers:read"),
@@ -196,7 +205,7 @@ async fn installed_old_official_plugin_reports_update_and_enforces_access_growth
     );
 
     let updated = service
-        .update(AGENT_TEAM_KEY, true)
+        .update(AGENT_TEAM_KEY, true, Some(&new_catalog_commit))
         .await
         .unwrap()
         .plugin
@@ -208,8 +217,16 @@ async fn installed_old_official_plugin_reports_update_and_enforces_access_growth
             .capabilities
             .contains(&braid_protocol::plugin::PluginCapability::ProvidersRead)
     );
+    assert_eq!(
+        updated.catalog_commit.as_deref(),
+        Some(new_catalog_commit.as_str())
+    );
     let (lockfile, _) = load_lockfile(&data_dir).unwrap();
     assert_eq!(lockfile.plugins[AGENT_TEAM_KEY].version, "1.1.0");
+    assert_eq!(
+        lockfile.plugins[AGENT_TEAM_KEY].catalog_commit.as_deref(),
+        Some(new_catalog_commit.as_str())
+    );
 
     let rolled = service
         .rollback(AGENT_TEAM_KEY)
@@ -221,6 +238,10 @@ async fn installed_old_official_plugin_reports_update_and_enforces_access_growth
     assert_eq!(rolled.previous_version.as_deref(), Some("1.1.0"));
     let (lockfile, _) = load_lockfile(&data_dir).unwrap();
     assert_eq!(lockfile.plugins[AGENT_TEAM_KEY].version, "1.0.0");
+    assert_eq!(
+        lockfile.plugins[AGENT_TEAM_KEY].catalog_commit.as_deref(),
+        Some(old_catalog_commit.as_str())
+    );
 }
 
 #[tokio::test]
@@ -240,7 +261,7 @@ async fn legacy_collaboration_plugin_migrates_to_agent_team_on_startup() {
 
     let old_service = PluginService::new(
         PluginServiceConfig::new(&data_dir)
-            .with_catalog_paths(Vec::new())
+            .without_catalog_source()
             .with_bootstrap_official(false),
     )
     .await
@@ -258,45 +279,38 @@ async fn legacy_collaboration_plugin_migrates_to_agent_team_on_startup() {
     fs::create_dir_all(&legacy_kv).unwrap();
     fs::write(legacy_kv.join("marker.txt"), "keep").unwrap();
 
-    let target_source = temp.path().join("agent-team-target");
+    let repo = PluginRepo::new(&temp.path().join("catalog-repo"));
     let mut target_manifest = declarative_manifest("agent-team", "1.1.0");
     target_manifest["publisher"] = json!("braid");
     target_manifest["name"] = json!("Agent Team");
-    write_plugin(
-        &target_source,
+    repo.write_plugin(
+        "plugins/agent-team",
         &target_manifest,
         &[("README.md", "# Agent Team\n")],
     );
-    let catalog_path = temp.path().join("catalog").join("braid-catalog.json");
-    write_catalog(
-        &catalog_path,
-        vec![json!({
-            "id": AGENT_TEAM_KEY,
-            "name": "Agent Team",
-            "description": "Renamed official plugin",
-            "categories": ["agent-team"],
-            "official": true,
-            "source": {
-                "kind": "local-path",
-                "path": target_source.to_string_lossy()
-            },
-            "releases": [{
-                "version": "1.1.0",
-                "execution": "declarative",
-                "minimumBraid": "0.1.0",
-                "changelog": "Agent Team renamed",
-                "capabilities": ["settings:own"]
-            }]
-        })],
+    repo.commit("add renamed agent-team");
+    let release = repo.release_entry(
+        "plugins/agent-team",
+        "declarative",
+        &["settings:own"],
+        Some("Agent Team renamed"),
     );
+    let entry = repo.catalog_entry(
+        AGENT_TEAM_KEY,
+        "Agent Team",
+        "Renamed official plugin",
+        &["agent-team"],
+        true,
+        "plugins/agent-team",
+        vec![release],
+    );
+    repo.write_catalog(vec![entry]);
 
-    let migrated = PluginService::new(
-        PluginServiceConfig::new(&data_dir)
-            .with_catalog_paths(vec![catalog_path])
-            .with_bootstrap_official(false),
-    )
-    .await
-    .expect("migrated service starts");
+    let migrated = PluginService::prepare(repo.config(&data_dir))
+        .await
+        .expect("prepare migrated service");
+    migrated.refresh_catalog().await.expect("refresh catalog");
+    migrated.start().await.expect("migrated service starts");
 
     let lockfile = load_lockfile(&data_dir).unwrap().0;
     assert!(
@@ -339,48 +353,37 @@ async fn same_version_content_hash_drift_reports_update() {
     manifest["name"] = json!("Agent Team");
     write_plugin(&source, &manifest, &[("README.md", "# Drift\n")]);
 
-    let service = PluginService::new(PluginServiceConfig::new(&data_dir))
-        .await
-        .unwrap();
+    let repo = PluginRepo::new(&temp.path().join("catalog-repo"));
+    let drifted_hash = "b".repeat(64);
+    let release = repo.release_entry_for(
+        "plugins/missing",
+        &"c".repeat(40),
+        "1.0.0",
+        &drifted_hash,
+        "declarative",
+        &["settings:own"],
+        Some("Same version republished"),
+    );
+    let entry = repo.catalog_entry(
+        AGENT_TEAM_KEY,
+        "Agent Team",
+        "Same version drift",
+        &["agent-team"],
+        true,
+        "plugins/missing",
+        vec![release],
+    );
+    repo.write_catalog(vec![entry]);
+
+    let service = PluginService::new(repo.config(&data_dir)).await.unwrap();
+    service.refresh_catalog().await.unwrap();
     service.install(local_request(&source)).await.unwrap();
     let installed_hash = load_lockfile(&data_dir).unwrap().0.plugins[AGENT_TEAM_KEY]
         .content_hash
         .clone();
 
-    let drifted_hash = "b".repeat(64);
     assert_ne!(installed_hash, drifted_hash);
-    let catalog_path = temp.path().join("catalog").join("braid-catalog.json");
-    write_catalog(
-        &catalog_path,
-        vec![json!({
-            "id": AGENT_TEAM_KEY,
-            "name": "Agent Team",
-            "description": "Same version drift",
-            "categories": ["agent-team"],
-            "official": true,
-            "source": {
-                "kind": "local-path",
-                "path": source.to_string_lossy()
-            },
-            "releases": [{
-                "version": "1.0.0",
-                "contentHash": drifted_hash,
-                "execution": "declarative",
-                "minimumBraid": "0.1.0",
-                "changelog": "Same version republished",
-                "capabilities": ["settings:own"]
-            }]
-        })],
-    );
-
-    let restarted = PluginService::new(
-        PluginServiceConfig::new(&data_dir)
-            .with_catalog_paths(vec![catalog_path])
-            .with_bootstrap_official(false),
-    )
-    .await
-    .unwrap();
-    let listed = restarted.list_plugins().await.unwrap();
+    let listed = service.list_plugins().await.unwrap();
     let summary = listed
         .plugins
         .iter()
@@ -411,74 +414,75 @@ async fn same_version_content_hash_drift_reports_update() {
 async fn catalog_release_verification_rejects_missing_version_and_capability_drift() {
     let temp = tempfile::tempdir().unwrap();
     let data_dir = temp.path().join("data");
+    let repo = PluginRepo::new(&temp.path().join("catalog-repo"));
 
-    // Manifest version absent from catalog releases.
-    let missing_source = temp.path().join("missing-release");
+    // Manifest version differs from the selected catalog release version.
+    let missing_package = repo.dir.join("packages/missing-release");
     write_plugin(
-        &missing_source,
+        &missing_package,
         &declarative_manifest("missing-release", "1.5.0"),
         &[("README.md", "# Missing\n")],
     );
+    repo.commit("add missing-release plugin");
+    let missing_hash = braid_plugins::validate_plugin_directory(&missing_package)
+        .content_hash
+        .expect("missing-release hash");
+    let missing_release = repo.release_entry_for(
+        "packages/missing-release",
+        &repo.head(),
+        "1.0.0",
+        &missing_hash,
+        "declarative",
+        &["settings:own"],
+        None,
+    );
 
     // Catalog release capabilities differ from the manifest (providers:read drift).
-    let drift_source = temp.path().join("capability-drift");
+    let drift_package = repo.dir.join("packages/capability-drift");
     let mut drift_manifest = base_manifest("capability-drift", "acme", "Drift", "1.0.0", "sidecar");
     drift_manifest["main"] = json!("bin/sidecar.mjs");
     drift_manifest["capabilities"] = json!(["providers:read"]);
     write_plugin(
-        &drift_source,
+        &drift_package,
         &drift_manifest,
         &[("bin/sidecar.mjs", "// noop\n")],
     );
-
-    let catalog_path = temp.path().join("catalog").join("braid-catalog.json");
-    write_catalog(
-        &catalog_path,
-        vec![
-            json!({
-                "id": "acme.missing-release",
-                "name": "Missing Release",
-                "description": "Manifest version absent from releases",
-                "categories": [],
-                "official": false,
-                "source": {
-                    "kind": "local-path",
-                    "path": missing_source.to_string_lossy()
-                },
-                "releases": [{
-                    "version": "1.0.0",
-                    "execution": "declarative",
-                    "minimumBraid": "0.1.0",
-                    "capabilities": ["settings:own"]
-                }]
-            }),
-            json!({
-                "id": "acme.capability-drift",
-                "name": "Capability Drift",
-                "description": "Catalog release missing providers:read",
-                "categories": [],
-                "official": false,
-                "source": {
-                    "kind": "local-path",
-                    "path": drift_source.to_string_lossy()
-                },
-                "releases": [{
-                    "version": "1.0.0",
-                    "execution": "sidecar",
-                    "minimumBraid": "0.1.0",
-                    "capabilities": []
-                }]
-            }),
-        ],
+    repo.commit("add capability-drift plugin");
+    let drift_hash = braid_plugins::validate_plugin_directory(&drift_package)
+        .content_hash
+        .expect("capability-drift hash");
+    let drift_release = repo.release_entry_for(
+        "packages/capability-drift",
+        &repo.head(),
+        "1.0.0",
+        &drift_hash,
+        "sidecar",
+        &[],
+        None,
     );
 
-    let service = PluginService::new(
-        PluginServiceConfig::new(&data_dir)
-            .with_catalog_paths(vec![catalog_path])
-            .with_bootstrap_official(false),
-    )
-    .await
-    .unwrap();
+    let catalog_entries = vec![
+        repo.catalog_entry(
+            "acme.missing-release",
+            "Missing Release",
+            "Manifest version absent from releases",
+            &[],
+            false,
+            "packages/missing-release",
+            vec![missing_release],
+        ),
+        repo.catalog_entry(
+            "acme.capability-drift",
+            "Capability Drift",
+            "Catalog release missing providers:read",
+            &[],
+            false,
+            "packages/capability-drift",
+            vec![drift_release],
+        ),
+    ];
+    repo.write_catalog(catalog_entries);
+    let service = repo.service(&data_dir).await;
 
     let missing_error = service
         .install(catalog_request("acme.missing-release"))
@@ -486,7 +490,9 @@ async fn catalog_release_verification_rejects_missing_version_and_capability_dri
         .expect_err("catalog install without matching release must be rejected");
     assert_eq!(missing_error.category(), "validation");
     assert!(
-        missing_error.to_string().contains("no release"),
+        missing_error
+            .to_string()
+            .contains("does not match manifest"),
         "{missing_error}"
     );
 

@@ -14,6 +14,7 @@ use braid_core::ports::ProviderRegistry;
 use braid_core::runtime::{Runtime, RuntimeConfig};
 use braid_core::storage::{Storage, StorageConfig};
 use braid_core::testing::{MockProvider, MockRegistry};
+use braid_plugins::{PluginService, PluginServiceConfig};
 use braid_protocol::domain::{InteractionMode, PermissionMode};
 use braid_protocol::host::ProviderCapabilities;
 use braid_protocol::rpc::{Command, CommandEnvelope, CommandStatus, ThreadCreateParams};
@@ -84,8 +85,13 @@ impl Rig {
         let pairing = PairingStore::new(dir.path().join("pairing_codes.json"));
         let identity =
             HostIdentity::load_or_create(&dir.path().join("host.json")).expect("identity");
-        let empty_plugins = dir.path().join("empty-plugins");
-        std::fs::create_dir_all(&empty_plugins).expect("empty plugins dir");
+        let plugin_service = PluginService::new(
+            PluginServiceConfig::new(dir.path())
+                .without_catalog_source()
+                .with_bootstrap_official(false),
+        )
+        .await
+        .expect("plugin service starts without a catalog");
         let state = ServerState::with_collaborators(
             storage,
             tokens,
@@ -97,7 +103,7 @@ impl Rig {
             ServerConfig::loopback(),
             ServerCollaborators {
                 data_dir: dir.path().to_path_buf(),
-                plugins_dir: Some(empty_plugins),
+                plugin_service: Some(plugin_service),
                 ..ServerCollaborators::default()
             },
         );

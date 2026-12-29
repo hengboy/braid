@@ -78,6 +78,38 @@ describe("HttpClient plugin surface", () => {
     expect(init.method).toBe("GET");
   });
 
+  it("refreshes the marketplace catalog over POST and returns catalog_status", async () => {
+    const catalogStatus = {
+      url: "https://github.com/hengboy/braid-plugins.git",
+      git_ref: "main",
+      commit: "abc123",
+      fetched_at: 10,
+      cached: true,
+      error: null,
+    };
+    const refreshed: PluginListResponse = {
+      revision: 4,
+      plugins: [pluginSummary({ catalog_commit: "abc123" })],
+      catalog_sources: ["https://github.com/hengboy/braid-plugins.git"],
+      catalog_status: catalogStatus,
+    };
+    const fetchImpl = vi.fn(async () => jsonResponse(refreshed));
+    const client = new HttpClient({
+      baseUrl: "http://127.0.0.1:9000",
+      fetchImpl,
+    });
+
+    await expect(client.refreshPlugins()).resolves.toEqual(refreshed);
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    const [url, init] = fetchImpl.mock.calls[0] as unknown as [
+      string,
+      RequestInit,
+    ];
+    expect(url).toBe("http://127.0.0.1:9000/api/plugins/refresh");
+    expect(init.method).toBe("POST");
+    expect(init.body).toBeUndefined();
+  });
+
   it("serializes plugin marketplace, settings and panel requests", async () => {
     const list: PluginListResponse = {
       revision: 2,
@@ -310,12 +342,22 @@ describe("plugin store projection", () => {
       loaded: false,
       items: [],
       catalogSources: [],
+      catalogStatus: null,
     });
 
+    const catalogStatus = {
+      url: "https://github.com/hengboy/braid-plugins.git",
+      git_ref: "main",
+      commit: "abc123",
+      fetched_at: 10,
+      cached: true,
+      error: null,
+    };
     const list: PluginListResponse = {
       revision: 3,
-      plugins: [pluginSummary()],
-      catalog_sources: ["bundled", "/plugins/catalog"],
+      plugins: [pluginSummary({ catalog_commit: "abc123" })],
+      catalog_sources: ["https://github.com/hengboy/braid-plugins.git"],
+      catalog_status: catalogStatus,
     };
     store.setPlugins(hostId, list);
     let plugins = store.getState().hosts[hostId]?.plugins;
@@ -324,7 +366,18 @@ describe("plugin store projection", () => {
       loaded: true,
       items: list.plugins,
       catalogSources: list.catalog_sources,
+      catalogStatus,
     });
+
+    // A response without catalog_status clears the remembered status.
+    store.setPlugins("host-no-catalog-status", {
+      revision: 1,
+      plugins: [],
+      catalog_sources: [],
+    });
+    expect(
+      store.getState().hosts["host-no-catalog-status"]?.plugins.catalogStatus,
+    ).toBeNull();
 
     const apply = (event: ServerEvent) => {
       store.applyEvent(hostId, { seq: 0, stream_id: "host", event });

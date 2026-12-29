@@ -447,6 +447,7 @@ export type AppHttp = {
   deleteThreadArtifact?: HttpClient["deleteThreadArtifact"];
   /** Plugin marketplace and plugin-panel HTTP surface. */
   listPlugins?: HttpClient["listPlugins"];
+  refreshPlugins?: HttpClient["refreshPlugins"];
   validatePlugin?: HttpClient["validatePlugin"];
   installPlugin?: HttpClient["installPlugin"];
   enablePlugin?: HttpClient["enablePlugin"];
@@ -1333,6 +1334,7 @@ function AppContent({
           revision: pluginsState.revision,
           plugins: [],
           catalog_sources: [],
+          catalog_status: null,
         } satisfies PluginListResponse;
       }
       const response = await client.http.listPlugins!();
@@ -1347,8 +1349,10 @@ function AppContent({
     const http = client.http;
     const missing = () =>
       Promise.reject(new Error("Plugin actions are unavailable on this host."));
+    const refreshPlugins = http.refreshPlugins;
     return {
       listPlugins: () => http.listPlugins?.() ?? missing(),
+      ...(refreshPlugins ? { refreshPlugins: () => refreshPlugins() } : {}),
       validatePlugin: (request) => http.validatePlugin?.(request) ?? missing(),
       installPlugin: (request) => http.installPlugin?.(request) ?? missing(),
       enablePlugin: (key) => http.enablePlugin?.(key) ?? missing(),
@@ -5448,6 +5452,7 @@ function AppContent({
         }
         revision={pluginsState.revision}
         catalogSources={pluginsState.catalogSources}
+        catalogStatus={pluginsState.catalogStatus}
         readOnly={!supportsPlugins || !client.http.listPlugins}
         onReload={() => void pluginsQuery.refetch()}
         onPluginsChanged={handlePluginsChanged}

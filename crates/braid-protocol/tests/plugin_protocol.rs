@@ -106,6 +106,9 @@ fn plugin_manifest_round_trips() {
                 description: "Review the current changes before completion.".into(),
             }],
         },
+        license: Some("MIT".into()),
+        repository: Some("https://github.com/acme/review-helper".into()),
+        homepage: Some("https://example.com/review-helper".into()),
     };
 
     let value = serde_json::to_value(&manifest).expect("manifest must serialize");
@@ -154,6 +157,11 @@ fn plugin_summary_and_catalog_round_trip() {
         }],
         latest_execution: Some(PluginExecutionProfile::Declarative),
         latest_capabilities: vec![PluginCapability::SettingsOwn],
+        catalog_commit: Some("0123456789abcdef0123456789abcdef01234567".into()),
+        catalog_source_url: Some("https://github.com/hengboy/braid-plugins.git".into()),
+        license: Some("MIT".into()),
+        repository: Some("https://github.com/acme/review-helper".into()),
+        homepage: None,
     };
     let value = serde_json::to_value(&summary).expect("summary must serialize");
     let back: PluginSummary = serde_json::from_value(value.clone()).expect("summary must decode");
@@ -162,6 +170,7 @@ fn plugin_summary_and_catalog_round_trip() {
 
     let catalog = PluginCatalog {
         schema: "braid-catalog".into(),
+        catalog_version: 1,
         name: "Official".into(),
         owner: "braid".into(),
         plugins: vec![PluginCatalogEntry {
@@ -170,25 +179,37 @@ fn plugin_summary_and_catalog_round_trip() {
             description: "Helps review".into(),
             categories: vec!["review".into()],
             official: true,
-            source: PluginInstallSource {
-                kind: PluginInstallSourceKind::Archive,
-                location: "https://example/review.tar.gz".into(),
+            source: braid_protocol::plugin::PluginCatalogSource {
+                kind: braid_protocol::plugin::PluginCatalogSourceKind::Git,
+                url: "https://github.com/hengboy/braid-plugins.git".into(),
+                git_ref: "main".into(),
+                path: "plugins/review-helper".into(),
             },
             releases: vec![PluginCatalogRelease {
                 version: "1.2.3".into(),
-                content_hash: Some("abc123".into()),
+                content_hash: "a".repeat(64),
+                commit: "0123456789abcdef0123456789abcdef01234567".into(),
                 execution: PluginExecutionProfile::Declarative,
                 minimum_braid: "1.0.0".into(),
                 changelog: None,
                 capabilities: vec![PluginCapability::McpRegister],
             }],
+            license: Some("MIT".into()),
+            repository: Some("https://github.com/acme/review-helper".into()),
+            homepage: None,
         }],
     };
     let value = serde_json::to_value(&catalog).expect("catalog must serialize");
     let back: PluginCatalog = serde_json::from_value(value.clone()).expect("catalog must decode");
     assert_eq!(back, catalog);
     assert_eq!(value["schema"], json!("braid-catalog"));
-    assert_eq!(value["plugins"][0]["source"]["kind"], json!("archive"));
+    assert_eq!(value["catalogVersion"], json!(1));
+    assert_eq!(value["plugins"][0]["source"]["kind"], json!("git"));
+    assert_eq!(value["plugins"][0]["source"]["git_ref"], json!("main"));
+    assert_eq!(
+        value["plugins"][0]["releases"][0]["commit"],
+        json!("0123456789abcdef0123456789abcdef01234567")
+    );
 }
 
 #[test]
@@ -316,6 +337,17 @@ fn unknown_plugin_enum_values_degrade_to_unknown() {
     let source_kind: PluginInstallSourceKind = serde_json::from_value(json!("git")).unwrap();
     assert_eq!(source_kind, PluginInstallSourceKind::Unknown);
     assert_eq!(serde_json::to_value(source_kind).unwrap(), json!("unknown"));
+
+    let catalog_source_kind: braid_protocol::plugin::PluginCatalogSourceKind =
+        serde_json::from_value(json!("http")).unwrap();
+    assert_eq!(
+        catalog_source_kind,
+        braid_protocol::plugin::PluginCatalogSourceKind::Unknown
+    );
+    assert_eq!(
+        serde_json::to_value(catalog_source_kind).unwrap(),
+        json!("unknown")
+    );
 
     let section_mode: PluginSettingsSectionMode = serde_json::from_value(json!("dialog"))
         .expect("unknown settings section mode degrades to Unknown");
@@ -452,6 +484,11 @@ fn plugin_enum_wire_values_round_trip() {
         assert_eq!(decoded, value);
         assert_eq!(serde_json::to_value(value).unwrap(), json!(wire));
     }
+    let (wire, value) = ("git", braid_protocol::plugin::PluginCatalogSourceKind::Git);
+    let decoded: braid_protocol::plugin::PluginCatalogSourceKind =
+        serde_json::from_value(json!(wire)).unwrap();
+    assert_eq!(decoded, value);
+    assert_eq!(serde_json::to_value(value).unwrap(), json!(wire));
     for (wire, value) in [
         (
             "palette",
@@ -1129,7 +1166,23 @@ fn generated_plugin_bindings_match_wire_names() {
         "contributions TS type must include skills"
     );
     assert!(
-        bindings.contains("readme?: string | null, release_notes: Array<PluginReleaseNote>, latest_execution?: PluginExecutionProfile | null, latest_capabilities: Array<PluginCapability>, };"),
-        "summary TS type must include readme, release_notes, latest_execution and latest_capabilities"
+        bindings.contains("readme?: string | null, release_notes: Array<PluginReleaseNote>, latest_execution?: PluginExecutionProfile | null, latest_capabilities: Array<PluginCapability>, catalog_commit?: string | null, catalog_source_url?: string | null, license?: string | null, repository?: string | null, homepage?: string | null, };"),
+        "summary TS type must include readme, release_notes, latest_execution, latest_capabilities and catalog metadata"
+    );
+    assert!(
+        bindings.contains(
+            "export type PluginCatalogSource = { kind: PluginCatalogSourceKind, url: string, git_ref: string, path: string, };"
+        ),
+        "catalog source TS type must be generated"
+    );
+    assert!(
+        bindings.contains(
+            "export type PluginCatalogStatus = { url: string, git_ref: string, commit?: string | null, fetched_at?: number | null, cached: boolean, error?: string | null, };"
+        ),
+        "catalog status TS type must be generated"
+    );
+    assert!(
+        bindings.contains("export type PluginCatalogSourceKind = \"git\" | \"unknown\";"),
+        "catalog source kind TS union must contain git"
     );
 }

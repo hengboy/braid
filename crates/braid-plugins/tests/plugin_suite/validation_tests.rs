@@ -4,13 +4,13 @@ use std::fs;
 use std::path::Path;
 
 use braid_plugins::{
-    hash_plugin_tree, host_version, load_catalog_file, load_validated_manifest,
-    parse_command_surface, parse_navigation_kind, validate_plugin_directory, validate_plugin_path,
+    hash_plugin_tree, load_catalog_file, load_validated_manifest, parse_command_surface,
+    parse_navigation_kind, validate_catalog_file, validate_plugin_directory, validate_plugin_path,
 };
 use braid_protocol::plugin::{
-    PluginCommandSurface, PluginExecutionProfile, PluginSettingControl, PluginSettingsScope,
-    PluginSettingsSectionMode, PluginSkillContribution, PluginUiNavigationKind,
-    PluginValidationReport,
+    PluginCatalogSourceKind, PluginCommandSurface, PluginExecutionProfile, PluginSettingControl,
+    PluginSettingsScope, PluginSettingsSectionMode, PluginSkillContribution,
+    PluginUiNavigationKind, PluginValidationReport,
 };
 use common::*;
 use serde_json::{Value, json};
@@ -25,88 +25,94 @@ fn failed_codes(report: &PluginValidationReport) -> Vec<String> {
 }
 
 #[test]
-fn official_packages_validate_and_catalog_hashes_match() {
-    let catalog = load_catalog_file(&official_catalog_path()).expect("official catalog must parse");
+fn synthetic_catalog_packages_validate_and_catalog_hashes_match() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = PluginRepo::new(&temp.path().join("repo"));
+    let mut manifest = declarative_manifest("quick-prompts", "1.1.0");
+    manifest["publisher"] = json!("braid");
+    manifest["name"] = json!("Quick Prompts");
+    repo.write_plugin(
+        "plugins/quick-prompts",
+        &manifest,
+        &[("README.md", "# Quick Prompts\n")],
+    );
+    repo.commit("add quick prompts");
+    let release = repo.release_entry(
+        "plugins/quick-prompts",
+        "declarative",
+        &["settings:own"],
+        Some("Release note"),
+    );
+    let hash = release["contentHash"].as_str().unwrap().to_owned();
+    let mut entry = repo.catalog_entry(
+        "braid.quick-prompts",
+        "Quick Prompts",
+        "Declarative plugin",
+        &["productivity", "prompts"],
+        true,
+        "plugins/quick-prompts",
+        vec![release],
+    );
+    entry["license"] = json!("MIT");
+    entry["repository"] = json!("https://github.com/example/braid-plugins");
+    let plugin_commit = repo.head();
+    repo.write_catalog(vec![entry]);
+    let catalog_path = repo.dir.join("braid-catalog.json");
+
+    let catalog = load_catalog_file(&catalog_path).expect("catalog must parse strictly");
     assert_eq!(catalog.schema, "braid-catalog");
-    assert_eq!(catalog.plugins.len(), 3);
+    assert_eq!(catalog.catalog_version, 1);
+    assert_eq!(catalog.plugins.len(), 1);
+    let entry = &catalog.plugins[0];
+    assert!(entry.official);
+    assert_eq!(entry.source.kind, PluginCatalogSourceKind::Git);
+    assert_eq!(entry.source.url, repo.url);
+    assert_eq!(entry.source.git_ref, "main");
+    assert_eq!(entry.source.path, "plugins/quick-prompts");
+    assert_eq!(entry.license.as_deref(), Some("MIT"));
+    let release = &entry.releases[0];
+    assert_eq!(release.version, "1.1.0");
+    assert_eq!(release.content_hash, hash);
+    assert_eq!(release.commit, plugin_commit);
+    assert_eq!(release.minimum_braid, "0.1.0");
+    assert_eq!(release.execution, PluginExecutionProfile::Declarative);
+    assert_eq!(
+        release.capabilities,
+        vec![braid_protocol::plugin::PluginCapability::SettingsOwn]
+    );
 
-    for (name, execution) in [
-        ("agent-team", PluginExecutionProfile::Sidecar),
-        ("quick-prompts", PluginExecutionProfile::Declarative),
-        ("workspace-notes", PluginExecutionProfile::SandboxedUi),
+    let dir = repo.dir.join("plugins/quick-prompts");
+    let report = validate_plugin_directory(&dir);
+    assert!(report.valid, "{:?}", report.checks);
+    assert_eq!(report.qualified_key.as_deref(), Some("braid.quick-prompts"));
+    assert_eq!(report.version.as_deref(), Some("1.1.0"));
+    assert_eq!(
+        report.content_hash.as_deref(),
+        Some(hash.as_str()),
+        "deterministic tree hash must match catalog contentHash"
+    );
+    assert_eq!(
+        hash_plugin_tree(&dir).unwrap(),
+        hash,
+        "package tree hash must be reproducible"
+    );
+    let catalog_report = validate_catalog_file(&catalog_path);
+    assert!(catalog_report.valid, "{:?}", catalog_report.checks);
+    for code in [
+        "catalog_schema",
+        "catalog_version",
+        "catalog_identity",
+        "catalog_entries",
+        "catalog_sources",
+        "catalog_releases",
+        "catalog_metadata",
     ] {
-        let dir = official_plugin_dir(name);
-        let report = validate_plugin_directory(&dir);
         assert!(
-            report.valid,
-            "official plugin {name} must validate: {:?}",
-            report.checks
+            catalog_report.checks.iter().any(|check| check.code == code),
+            "missing catalog check {code}: {:?}",
+            catalog_report.checks
         );
-        assert_eq!(
-            report.qualified_key.as_deref(),
-            Some(format!("braid.{name}").as_str())
-        );
-        assert_eq!(report.version.as_deref(), Some("1.1.0"));
-        assert_eq!(report.execution, Some(execution));
-        let hash = hash_plugin_tree(&dir).unwrap();
-        assert_eq!(report.content_hash.as_deref(), Some(hash.as_str()));
-
-        let entry = catalog
-            .plugins
-            .iter()
-            .find(|entry| entry.id == format!("braid.{name}"))
-            .unwrap_or_else(|| panic!("catalog entry for {name}"));
-        assert!(entry.official);
-        let release = entry
-            .releases
-            .iter()
-            .find(|release| release.version == "1.1.0")
-            .unwrap_or_else(|| panic!("catalog entry for {name} must retain the 1.1.0 release"));
-        assert!(
-            entry.releases.len() >= 2,
-            "catalog entry for {name} must carry release history"
-        );
-        assert_eq!(
-            release.content_hash.as_deref(),
-            Some(hash.as_str()),
-            "catalog contentHash for {name} must match the deterministic tree hash"
-        );
-        assert_eq!(
-            release.execution, execution,
-            "catalog 1.1.0 release execution for {name} must match the package"
-        );
-        assert_eq!(
-            entry.source.kind,
-            braid_protocol::plugin::PluginInstallSourceKind::LocalPath
-        );
-        assert_eq!(entry.source.location, format!("plugins/{name}"));
     }
-
-    let agent_team = validate_plugin_directory(&official_plugin_dir("agent-team"));
-    let catalog_entry = catalog
-        .plugins
-        .iter()
-        .find(|entry| entry.id == "braid.agent-team")
-        .unwrap();
-    assert!(
-        agent_team.checks.len() >= 12,
-        "validation must report itemized checks"
-    );
-    let latest_release = catalog_entry
-        .releases
-        .iter()
-        .find(|release| release.version == "1.1.0")
-        .unwrap();
-    assert_eq!(latest_release.minimum_braid, host_version());
-    let notes: Vec<&str> = catalog_entry
-        .releases
-        .iter()
-        .filter_map(|release| release.changelog.as_deref())
-        .collect();
-    assert!(
-        notes.len() >= 2 && notes.iter().all(|note| !note.trim().is_empty()),
-        "official catalog must carry release note changelogs"
-    );
 }
 
 #[test]

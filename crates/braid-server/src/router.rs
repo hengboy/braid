@@ -575,6 +575,7 @@ fn build_router_with_browser(state: Arc<ServerState>) -> (Router, Arc<BrowserGat
             patch(api_thread_artifacts::set_pinned).delete(api_thread_artifacts::delete),
         )
         .route("/plugins", get(api_plugins::list))
+        .route("/plugins/refresh", post(api_plugins::refresh))
         .route("/plugins/validate", post(api_plugins::validate))
         .route("/plugins/install", post(api_plugins::install))
         .route("/plugins/audit", get(api_plugins::audit))

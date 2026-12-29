@@ -3333,6 +3333,7 @@ impl BrowserService {
     ///
     /// Handoffs never create a [`BrowserApproval`] row; action permissions keep using the
     /// approval flow independently.
+    #[allow(clippy::too_many_arguments)]
     pub async fn request_human_handoff(
         &self,
         session_id: &str,

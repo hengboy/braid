@@ -148,6 +148,25 @@ wire_enum! {
     }
 }
 
+wire_enum! {
+    /// Where a marketplace catalog source is hosted.
+    #[ts(export_to = "../../packages/protocol-ts/src/plugin.d.ts")]
+    PluginCatalogSourceKind {
+        Git => "git",
+    }
+}
+
+/// Git repository source of one catalog plugin entry.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/plugin.d.ts")]
+pub struct PluginCatalogSource {
+    pub kind: PluginCatalogSourceKind,
+    pub url: String,
+    pub git_ref: String,
+    pub path: String,
+}
+
 /// Host engine ranges a plugin manifest declares compatibility with.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
 #[serde(default)]
@@ -428,6 +447,15 @@ pub struct PluginManifest {
     pub main: Option<String>,
     pub capabilities: Vec<PluginCapability>,
     pub contributes: PluginContributions,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub license: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub repository: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub homepage: Option<String>,
 }
 
 /// Result of one manifest validation check.
@@ -531,6 +559,21 @@ pub struct PluginSummary {
     #[ts(optional = nullable)]
     pub latest_execution: Option<PluginExecutionProfile>,
     pub latest_capabilities: Vec<PluginCapability>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub catalog_commit: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub catalog_source_url: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub license: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub repository: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub homepage: Option<String>,
 }
 
 /// One published version of a catalog plugin.
@@ -539,9 +582,9 @@ pub struct PluginSummary {
 #[ts(export_to = "../../packages/protocol-ts/src/plugin.d.ts")]
 pub struct PluginCatalogRelease {
     pub version: String,
-    #[serde(default)]
-    #[ts(optional = nullable)]
-    pub content_hash: Option<String>,
+    #[serde(alias = "contentHash")]
+    pub content_hash: String,
+    pub commit: String,
     pub execution: PluginExecutionProfile,
     pub minimum_braid: String,
     #[serde(default)]
@@ -560,19 +603,61 @@ pub struct PluginCatalogEntry {
     pub description: String,
     pub categories: Vec<String>,
     pub official: bool,
-    pub source: PluginInstallSource,
+    pub source: PluginCatalogSource,
     pub releases: Vec<PluginCatalogRelease>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub license: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub repository: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub homepage: Option<String>,
 }
 
-/// A signed marketplace catalog document listing plugin releases.
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+/// A marketplace catalog document listing plugin releases.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, TS)]
 #[serde(default)]
 #[ts(export_to = "../../packages/protocol-ts/src/plugin.d.ts")]
 pub struct PluginCatalog {
     pub schema: String,
+    #[serde(rename = "catalogVersion", alias = "catalog_version")]
+    pub catalog_version: u32,
     pub name: String,
     pub owner: String,
     pub plugins: Vec<PluginCatalogEntry>,
+}
+
+impl Default for PluginCatalog {
+    fn default() -> Self {
+        Self {
+            schema: String::new(),
+            catalog_version: 1,
+            name: String::new(),
+            owner: String::new(),
+            plugins: Vec::new(),
+        }
+    }
+}
+
+/// Cached catalog source status reported alongside the plugin list.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/plugin.d.ts")]
+pub struct PluginCatalogStatus {
+    pub url: String,
+    pub git_ref: String,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub commit: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub fetched_at: Option<i64>,
+    pub cached: bool,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub error: Option<String>,
 }
 
 /// Response to `plugin_list`: installed plugins, catalog entries and configured catalog sources.
@@ -583,6 +668,9 @@ pub struct PluginListResponse {
     pub revision: u64,
     pub plugins: Vec<PluginSummary>,
     pub catalog_sources: Vec<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub catalog_status: Option<PluginCatalogStatus>,
 }
 
 /// Request to validate a plugin manifest at a local path.
@@ -600,6 +688,9 @@ pub struct PluginValidateRequest {
 pub struct PluginInstallRequest {
     pub source: PluginInstallSource,
     pub approve_access_growth: bool,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub expected_catalog_commit: Option<String>,
 }
 
 /// Request to update an installed plugin.
@@ -608,6 +699,9 @@ pub struct PluginInstallRequest {
 #[ts(export_to = "../../packages/protocol-ts/src/plugin.d.ts")]
 pub struct PluginUpdateRequest {
     pub approve_access_growth: bool,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub expected_catalog_commit: Option<String>,
 }
 
 /// Result of a plugin install, update, enable, disable or removal action.

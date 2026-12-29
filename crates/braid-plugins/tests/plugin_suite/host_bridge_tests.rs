@@ -235,6 +235,7 @@ fn local_request(path: &Path, approve_access_growth: bool) -> PluginInstallReque
             location: path.to_string_lossy().to_string(),
         },
         approve_access_growth,
+        expected_catalog_commit: None,
     }
 }
 
@@ -486,7 +487,7 @@ async fn providers_read_access_growth_requires_approval() {
     // Overwrite the same local source with v2 adding providers:read.
     write_plugin(&source, &declarative_v2, &[("README.md", "# Growth\n")]);
     let growth_error = service
-        .update(key, false)
+        .update(key, false, None)
         .await
         .expect_err("access growth without approval must fail");
     assert_eq!(growth_error.category(), "access_growth");
@@ -507,7 +508,7 @@ async fn providers_read_access_growth_requires_approval() {
         audit.entries
     );
 
-    let approved = service.update(key, true).await.unwrap();
+    let approved = service.update(key, true, None).await.unwrap();
     let updated = approved.plugin.expect("updated summary");
     assert_eq!(updated.version, "1.1.0");
     assert!(

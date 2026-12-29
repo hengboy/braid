@@ -34,26 +34,11 @@ export function rendererDir(): string {
   return path.resolve(__dirname, "..", "..", "dist");
 }
 
-/** Official plugins directory: extraResources in packaged builds, repo plugins in dev. */
-export function pluginsDir(): string {
-  if (app.isPackaged) {
-    return path.join(process.resourcesPath, "plugins");
-  }
-  return path.resolve(__dirname, "..", "..", "plugins");
-}
-
-/** Build the environment passed to `braid-desktop-host`, defaulting `BRAID_PLUGINS_DIR` to the bundled plugins directory unless explicitly overridden. */
+/** Build the environment passed to `braid-desktop-host`; catalog overrides pass through unchanged. */
 export function buildSidecarEnv(
   baseEnv: NodeJS.ProcessEnv = process.env,
-  bundledPluginsDir: string = pluginsDir(),
 ): NodeJS.ProcessEnv {
-  if (baseEnv.BRAID_PLUGINS_DIR?.trim()) {
-    return { ...baseEnv };
-  }
-  return {
-    ...baseEnv,
-    BRAID_PLUGINS_DIR: bundledPluginsDir,
-  };
+  return { ...baseEnv };
 }
 
 /** Development renderer URL override; production always uses app://braid. */

@@ -880,9 +880,13 @@ mod tests {
 
     #[test]
     fn parses_plugin_validate_list_and_install() {
-        match parse_plugin(&["validate", "plugins/agent-team"]) {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let plugin_dir = temp.path().join("fixtures").join("agent-team");
+        std::fs::create_dir_all(&plugin_dir).expect("fixture dir");
+        let plugin_dir_arg = plugin_dir.to_string_lossy().to_string();
+        match parse_plugin(&["validate", plugin_dir_arg.as_str()]) {
             PluginAction::Validate { path } => {
-                assert_eq!(path.as_os_str(), "plugins/agent-team");
+                assert_eq!(path, plugin_dir);
             }
             other => panic!("unexpected action: {other:?}"),
         }
@@ -897,13 +901,74 @@ mod tests {
             }
             other => panic!("unexpected action: {other:?}"),
         }
-        match parse_plugin(&["install", "./plugins/agent-team", "--approve-access-growth"]) {
+        match parse_plugin(&[
+            "install",
+            plugin_dir_arg.as_str(),
+            "--approve-access-growth",
+        ]) {
             PluginAction::Install {
                 target,
                 approve_access_growth,
             } => {
-                assert_eq!(target, "./plugins/agent-team");
+                assert_eq!(target, plugin_dir_arg);
                 assert!(approve_access_growth);
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_plugin_offline_authoring_commands() {
+        match parse_plugin(&["release-entry", "plugin-dir", "--json"]) {
+            PluginAction::ReleaseEntry { dir, json } => {
+                assert_eq!(dir, std::path::PathBuf::from("plugin-dir"));
+                assert!(json);
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+        match parse_plugin(&["inspect", "plugin-dir"]) {
+            PluginAction::Inspect { path } => {
+                assert_eq!(path, std::path::PathBuf::from("plugin-dir"));
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+        match parse_plugin(&[
+            "create",
+            "new-plugin",
+            "--template",
+            "sidecar",
+            "--id",
+            "new-plugin",
+            "--name",
+            "New Plugin",
+            "--publisher",
+            "acme",
+        ]) {
+            PluginAction::Create {
+                dir,
+                template,
+                id,
+                name,
+                publisher,
+            } => {
+                assert_eq!(dir, std::path::PathBuf::from("new-plugin"));
+                assert_eq!(template, "sidecar");
+                assert_eq!(id.as_deref(), Some("new-plugin"));
+                assert_eq!(name.as_deref(), Some("New Plugin"));
+                assert_eq!(publisher.as_deref(), Some("acme"));
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+        match parse_plugin(&["create", "new-plugin"]) {
+            PluginAction::Create {
+                template,
+                id,
+                name,
+                publisher,
+                ..
+            } => {
+                assert_eq!(template, "declarative");
+                assert!(id.is_none() && name.is_none() && publisher.is_none());
             }
             other => panic!("unexpected action: {other:?}"),
         }

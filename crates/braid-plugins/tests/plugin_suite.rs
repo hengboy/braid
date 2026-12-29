@@ -1,3 +1,5 @@
+#[path = "plugin_suite/catalog_tests.rs"]
+mod catalog_tests;
 #[path = "plugin_suite/common/mod.rs"]
 mod common;
 #[path = "plugin_suite/host_bridge_tests.rs"]

@@ -1112,6 +1112,7 @@ struct SessionConfigContext<'a> {
     ctx: &'a TurnContext,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn apply_session_configuration(
     stdin: &mut ChildStdin,
     stdout: &mut BufReader<ChildStdout>,

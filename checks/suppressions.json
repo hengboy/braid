@@ -110,19 +110,11 @@
       "expires_on": "2027-05-26"
     },
     {
-      "path": "crates/braid-adapters/src/acp/client.rs",
-      "kind": "rust-allow",
-      "max_count": 1,
-      "owner": "backend",
-      "reason": "ACP session establishment passes the transport, resumable session state and negotiated browser MCP servers explicitly on one ordered handshake path.",
-      "expires_on": "2027-06-30"
-    },
-    {
       "path": "crates/braid-browser/src/service.rs",
       "kind": "rust-allow",
       "max_count": 2,
       "owner": "backend",
-      "reason": "BrowserService URL policy and action auditing pass each authoritative field explicitly so callers cannot omit actor, approval or host-fact bindings.",
+      "reason": "BrowserService URL policy, action auditing and human handoff creation pass each authoritative field explicitly so callers cannot omit actor, approval, deadline or host-fact bindings.",
       "expires_on": "2027-06-30"
     },
     {
@@ -147,6 +139,30 @@
       "max_count": 2,
       "owner": "backend",
       "reason": "Live provider update check and install tests require authenticated local agent CLIs opted in via BRAID_LIVE_CLI_SMOKE=1.",
+      "expires_on": "2027-06-30"
+    },
+    {
+      "path": "crates/braid-plugins/src/manifest.rs",
+      "kind": "rust-allow",
+      "max_count": 2,
+      "owner": "backend",
+      "reason": "Catalog entry and release builders take each validated field explicitly so strict catalog parsing and tolerant runtime parsing share one legible construction path.",
+      "expires_on": "2027-06-30"
+    },
+    {
+      "path": "crates/braid-plugins/tests/plugin_suite/common/mod.rs",
+      "kind": "rust-allow",
+      "max_count": 2,
+      "owner": "backend",
+      "reason": "The Git catalog fixture builders take each plugin and release field explicitly so test catalogs mirror the strict catalog shape without hidden builder state.",
+      "expires_on": "2027-06-30"
+    },
+    {
+      "path": "crates/braid-adapters/src/acp/client.rs",
+      "kind": "rust-allow",
+      "max_count": 2,
+      "owner": "backend",
+      "reason": "ACP session establishment and session configuration pass transport, resumable state, negotiated browser MCP servers and session config handles explicitly on ordered paths.",
       "expires_on": "2027-06-30"
     }
   ]

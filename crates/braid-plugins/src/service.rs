@@ -10,12 +10,12 @@ use std::time::{Duration, Instant};
 
 use braid_protocol::plugin::{
     PluginActionResponse, PluginAuditEntry, PluginAuditResponse, PluginCapability, PluginCatalog,
-    PluginCatalogEntry, PluginCatalogRelease, PluginCommandInvokeRequest,
-    PluginCommandInvokeResponse, PluginContributions, PluginExecutionProfile, PluginInstallRequest,
-    PluginInstallSource, PluginInstallSourceKind, PluginListResponse, PluginManifest,
-    PluginPanelActionRequest, PluginPanelActionResponse, PluginPanelRenderRequest,
-    PluginPanelRenderResponse, PluginReleaseNote, PluginSettingsResponse, PluginStatus,
-    PluginSummary, PluginUiNavigation, PluginUiTreeNode, PluginValidationReport,
+    PluginCatalogEntry, PluginCatalogRelease, PluginCatalogSourceKind, PluginCatalogStatus,
+    PluginCommandInvokeRequest, PluginCommandInvokeResponse, PluginContributions,
+    PluginExecutionProfile, PluginInstallRequest, PluginInstallSource, PluginInstallSourceKind,
+    PluginListResponse, PluginManifest, PluginPanelActionRequest, PluginPanelActionResponse,
+    PluginPanelRenderRequest, PluginPanelRenderResponse, PluginReleaseNote, PluginSettingsResponse,
+    PluginStatus, PluginSummary, PluginUiNavigation, PluginUiTreeNode, PluginValidationReport,
 };
 use serde_json::{Map, Value, json};
 use tokio::sync::Mutex;
@@ -25,9 +25,13 @@ use crate::bridge::{
     CAPABILITY_DENIED_CODE, CAPABILITY_DENIED_MESSAGE, HostBridge, HostBridgeError,
     MAX_KV_TOTAL_BYTES, required_capability,
 };
+use crate::catalog::{
+    CATALOG_REFRESH_TIMEOUT, CATALOG_STALE_AGE_MS, CatalogSnapshot, PluginCatalogSourceConfig,
+    checkout_pinned_commit, fetch_catalog_snapshot, load_catalog_snapshot, save_catalog_snapshot,
+};
 use crate::error::{PluginError, PluginResult};
 use crate::hash::{compute_consent_fingerprint, hash_plugin_tree};
-use crate::manifest::{load_catalog_file, parse_capability};
+use crate::manifest::parse_capability;
 use crate::sanitize::{
     sanitize_command_response, sanitize_panel_action_response, sanitize_ui_navigation,
     sanitize_ui_tree,
@@ -43,8 +47,9 @@ use crate::store::{
     write_settings_overrides,
 };
 use crate::validate::{
-    execution_privilege_rank, extract_archive_to, load_validated_manifest, read_package_readme,
-    resolve_extracted_root, validate_plugin_directory, validate_plugin_path,
+    execution_privilege_rank, extract_archive_to, host_version, load_validated_manifest,
+    parse_version, read_package_readme, resolve_extracted_root, validate_plugin_directory,
+    validate_plugin_path,
 };
 
 /// Callback invoked after a successful reconcile.
@@ -54,7 +59,7 @@ pub type ChangeListener = Arc<dyn Fn(u64, &str) + Send + Sync>;
 #[derive(Clone)]
 pub struct PluginServiceConfig {
     pub data_dir: PathBuf,
-    pub catalog_paths: Vec<PathBuf>,
+    pub catalog_source: Option<PluginCatalogSourceConfig>,
     pub bootstrap_official: bool,
     pub official_seed_plugins: Vec<String>,
     pub host_bridge: Option<Arc<dyn HostBridge>>,
@@ -65,7 +70,7 @@ impl fmt::Debug for PluginServiceConfig {
         formatter
             .debug_struct("PluginServiceConfig")
             .field("data_dir", &self.data_dir)
-            .field("catalog_paths", &self.catalog_paths)
+            .field("catalog_source", &self.catalog_source)
             .field("bootstrap_official", &self.bootstrap_official)
             .field("official_seed_plugins", &self.official_seed_plugins)
             .field("host_bridge", &self.host_bridge.is_some())
@@ -74,24 +79,33 @@ impl fmt::Debug for PluginServiceConfig {
 }
 
 impl PluginServiceConfig {
-    /// Create a configuration pointing at `<data_dir>` with the workspace catalog when present.
+    /// Create a configuration pointing at `<data_dir>` with the official Git catalog source.
     pub fn new(data_dir: impl Into<PathBuf>) -> Self {
-        let mut catalog_paths = Vec::new();
-        if let Some(path) = default_catalog_path() {
-            catalog_paths.push(path);
-        }
         Self {
             data_dir: data_dir.into(),
-            catalog_paths,
+            catalog_source: Some(PluginCatalogSourceConfig::official()),
             bootstrap_official: true,
             official_seed_plugins: vec!["braid.agent-team".into()],
             host_bridge: None,
         }
     }
 
-    /// Replace the configured catalog paths.
-    pub fn with_catalog_paths(mut self, paths: Vec<PathBuf>) -> Self {
-        self.catalog_paths = paths;
+    /// Replace the configured remote catalog source.
+    pub fn with_catalog_source(
+        mut self,
+        url: impl Into<String>,
+        git_ref: impl Into<String>,
+    ) -> Self {
+        self.catalog_source = Some(PluginCatalogSourceConfig {
+            url: url.into(),
+            git_ref: git_ref.into(),
+        });
+        self
+    }
+
+    /// Disable the remote catalog source entirely.
+    pub fn without_catalog_source(mut self) -> Self {
+        self.catalog_source = None;
         self
     }
 
@@ -112,40 +126,6 @@ impl PluginServiceConfig {
         self.host_bridge = Some(bridge);
         self
     }
-}
-
-/// Locate the workspace official catalog using an environment override, the crate source tree,
-/// or the current working directory.
-pub fn default_catalog_path() -> Option<PathBuf> {
-    if let Some(raw) = std::env::var_os("BRAID_PLUGIN_CATALOG") {
-        let path = PathBuf::from(raw);
-        if path.is_file() {
-            return Some(path);
-        }
-    }
-    let mut candidates = Vec::new();
-    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    candidates.push(
-        manifest_dir
-            .join("..")
-            .join("..")
-            .join("plugins")
-            .join("catalog")
-            .join("braid-catalog.json"),
-    );
-    if let Ok(cwd) = std::env::current_dir() {
-        candidates.push(
-            cwd.join("plugins")
-                .join("catalog")
-                .join("braid-catalog.json"),
-        );
-    }
-    for candidate in candidates {
-        if candidate.is_file() {
-            return Some(fs::canonicalize(&candidate).unwrap_or(candidate));
-        }
-    }
-    None
 }
 
 /// Default bridge used when the host has not installed one: every call fails closed.
@@ -174,6 +154,41 @@ struct PreparedSource {
     _temp: Option<tempfile::TempDir>,
     source_record: PluginInstallSource,
     catalog_entry: Option<PluginCatalogEntry>,
+    catalog_release: Option<PluginCatalogRelease>,
+    catalog_commit: Option<String>,
+    catalog_source_url: Option<String>,
+    git_commit: Option<String>,
+}
+
+/// Binding enforced when an installed plugin updates from the catalog.
+struct CatalogBinding<'a> {
+    key: &'a str,
+    source_url: Option<&'a str>,
+}
+
+/// In-memory runtime state for the configured remote catalog snapshot.
+struct CatalogRuntimeState {
+    snapshot: Option<CatalogSnapshot>,
+    error: Option<String>,
+}
+
+fn load_catalog_runtime_state(config: &PluginServiceConfig) -> CatalogRuntimeState {
+    let Some(source) = &config.catalog_source else {
+        return CatalogRuntimeState {
+            snapshot: None,
+            error: None,
+        };
+    };
+    match load_catalog_snapshot(&config.data_dir, &source.url, &source.git_ref) {
+        Ok(snapshot) => CatalogRuntimeState {
+            snapshot,
+            error: None,
+        },
+        Err(error) => CatalogRuntimeState {
+            snapshot: None,
+            error: Some(error),
+        },
+    }
 }
 
 /// Per-runtime sidecar callback handler enforcing granted capabilities and the host bridge.
@@ -251,6 +266,8 @@ pub struct PluginService {
     config: PluginServiceConfig,
     revision: AtomicU64,
     state: Mutex<ServiceState>,
+    catalog: Mutex<CatalogRuntimeState>,
+    catalog_refresh: Mutex<()>,
     lifecycle: Mutex<()>,
     active_keys: RwLock<HashSet<String>>,
     change_listener: RwLock<Option<ChangeListener>>,
@@ -276,6 +293,7 @@ impl PluginService {
             .host_bridge
             .clone()
             .unwrap_or_else(|| Arc::new(UnavailableHostBridge));
+        let catalog = load_catalog_runtime_state(&config);
         let service = Arc::new(Self {
             config,
             revision: AtomicU64::new(revision),
@@ -286,6 +304,8 @@ impl PluginService {
                 restart_history: HashMap::new(),
                 notification_history: HashMap::new(),
             }),
+            catalog: Mutex::new(catalog),
+            catalog_refresh: Mutex::new(()),
             lifecycle: Mutex::new(()),
             active_keys: RwLock::new(HashSet::new()),
             change_listener: RwLock::new(None),
@@ -296,7 +316,6 @@ impl PluginService {
             lockfile_existed: existed,
         });
         let _ = service.self_weak.set(Arc::downgrade(&service));
-        service.load_catalogs()?;
         Ok(service)
     }
 
@@ -350,8 +369,11 @@ impl PluginService {
             if legacy.dismissed || legacy.uninstalled {
                 continue;
             }
-            let catalogs = self.load_catalogs()?;
-            if find_catalog_entry(&catalogs, target_key).is_none() {
+            let snapshot = self.catalog_snapshot().await;
+            let Some(snapshot) = snapshot else {
+                continue;
+            };
+            if find_catalog_entry(&snapshot.catalog, target_key).is_none() {
                 continue;
             }
             let request = PluginInstallRequest {
@@ -360,6 +382,7 @@ impl PluginService {
                     location: target_key.to_owned(),
                 },
                 approve_access_growth: true,
+                expected_catalog_commit: Some(snapshot.commit.clone()),
             };
             self.install_with_actor(request, "migration", "host")
                 .await?;
@@ -410,21 +433,103 @@ impl PluginService {
         validate_plugin_path(&path)
     }
 
+    /// Refresh the configured Git catalog snapshot manually.
+    pub async fn refresh_catalog(&self) -> PluginResult<()> {
+        let Some(source) = self.config.catalog_source.clone() else {
+            return Err(PluginError::InvalidState(
+                "no plugin catalog source is configured".into(),
+            ));
+        };
+        let _guard = self.catalog_refresh.lock().await;
+        match fetch_catalog_snapshot(&source.url, &source.git_ref).await {
+            Ok(snapshot) => {
+                if let Err(error) = save_catalog_snapshot(&self.config.data_dir, &snapshot) {
+                    let mut runtime = self.catalog.lock().await;
+                    runtime.error = Some(error.to_string());
+                    return Err(error);
+                }
+                let mut runtime = self.catalog.lock().await;
+                runtime.snapshot = Some(snapshot);
+                runtime.error = None;
+                Ok(())
+            }
+            Err(error) => {
+                let mut runtime = self.catalog.lock().await;
+                runtime.error = Some(error.to_string());
+                Err(error)
+            }
+        }
+    }
+
+    async fn catalog_snapshot(&self) -> Option<CatalogSnapshot> {
+        self.catalog.lock().await.snapshot.clone()
+    }
+
+    async fn catalog_view(&self) -> (Option<CatalogSnapshot>, Option<PluginCatalogStatus>) {
+        let Some(source) = &self.config.catalog_source else {
+            return (None, None);
+        };
+        let runtime = self.catalog.lock().await;
+        let snapshot = runtime.snapshot.clone();
+        let status = PluginCatalogStatus {
+            url: source.url.clone(),
+            git_ref: source.git_ref.clone(),
+            commit: snapshot.as_ref().map(|snapshot| snapshot.commit.clone()),
+            fetched_at: snapshot.as_ref().map(|snapshot| snapshot.fetched_at),
+            cached: snapshot.is_some(),
+            error: runtime.error.clone(),
+        };
+        (snapshot, Some(status))
+    }
+
+    async fn maybe_refresh_stale_catalog(&self) {
+        let Some(source) = &self.config.catalog_source else {
+            return;
+        };
+        let needs_refresh = {
+            let runtime = self.catalog.lock().await;
+            match &runtime.snapshot {
+                Some(snapshot) => {
+                    snapshot.url != source.url
+                        || snapshot.git_ref != source.git_ref
+                        || now_millis().saturating_sub(snapshot.fetched_at) > CATALOG_STALE_AGE_MS
+                }
+                None => true,
+            }
+        };
+        if !needs_refresh {
+            return;
+        }
+        match tokio::time::timeout(CATALOG_REFRESH_TIMEOUT, self.refresh_catalog()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                tracing::warn!(target: "braid_plugins", "catalog refresh failed: {error}");
+            }
+            Err(_) => {
+                let mut runtime = self.catalog.lock().await;
+                runtime.error = Some("catalog refresh timed out".into());
+                tracing::warn!(target: "braid_plugins", "catalog refresh timed out");
+            }
+        }
+    }
+
     /// List installed plugins plus catalog-available entries.
     pub async fn list_plugins(&self) -> PluginResult<PluginListResponse> {
-        let catalogs = self.load_catalogs()?;
+        self.maybe_refresh_stale_catalog().await;
+        let (snapshot, catalog_status) = self.catalog_view().await;
         let state = self.state.lock().await;
-        let plugins = self.build_summaries(&state, &catalogs);
+        let plugins = self.build_summaries(&state, snapshot.as_ref());
         let revision = self.revision.load(Ordering::SeqCst);
         Ok(PluginListResponse {
             revision,
             plugins,
             catalog_sources: self
                 .config
-                .catalog_paths
+                .catalog_source
                 .iter()
-                .map(|path| path.to_string_lossy().to_string())
+                .map(|source| source.url.clone())
                 .collect(),
+            catalog_status,
         })
     }
 
@@ -467,10 +572,10 @@ impl PluginService {
             "ok",
             format!("enabled {}@{}", entry.qualified_key, entry.version),
         ));
+        let snapshot = self.catalog_snapshot().await;
         let summary = {
             let state = self.state.lock().await;
-            let catalogs = self.load_catalogs().unwrap_or_default();
-            self.build_summaries(&state, &catalogs)
+            self.build_summaries(&state, snapshot.as_ref())
                 .into_iter()
                 .find(|plugin| plugin.qualified_key == key)
         };
@@ -519,10 +624,10 @@ impl PluginService {
             "ok",
             format!("disabled {}@{}", entry.qualified_key, entry.version),
         ));
+        let snapshot = self.catalog_snapshot().await;
         let summary = {
             let state = self.state.lock().await;
-            let catalogs = self.load_catalogs().unwrap_or_default();
-            self.build_summaries(&state, &catalogs)
+            self.build_summaries(&state, snapshot.as_ref())
                 .into_iter()
                 .find(|plugin| plugin.qualified_key == key)
         };
@@ -546,7 +651,10 @@ impl PluginService {
         &self,
         key: &str,
         approve_access_growth: bool,
+        expected_catalog_commit: Option<&str>,
     ) -> PluginResult<PluginActionResponse> {
+        self.verify_expected_catalog_commit(expected_catalog_commit)
+            .await?;
         let lifecycle = self.lifecycle.lock().await;
         let entry = {
             let state = self.state.lock().await;
@@ -559,7 +667,15 @@ impl PluginService {
                 .ok_or_else(|| PluginError::NotFound(format!("plugin `{key}` is not installed")))?
         };
         let old_manifest = self.manifest_for_lock(&entry);
-        let prepared = self.prepare_source(&entry.source, Some(key))?;
+        let prepared = self
+            .prepare_source(
+                &entry.source,
+                Some(CatalogBinding {
+                    key,
+                    source_url: entry.catalog_source_url.as_deref(),
+                }),
+            )
+            .await?;
         let report = validate_plugin_directory(&prepared.root);
         if !report.valid {
             let detail = format_validation_failure(&report);
@@ -612,7 +728,10 @@ impl PluginService {
         let now = now_millis();
         let (official, categories, changelog) = match &prepared.catalog_entry {
             Some(catalog_entry) => {
-                let release = catalog_release_for_version(catalog_entry, &manifest.version);
+                let release = prepared
+                    .catalog_release
+                    .as_ref()
+                    .or_else(|| catalog_release_for_version(catalog_entry, &manifest.version));
                 (
                     catalog_entry.official,
                     catalog_entry.categories.clone(),
@@ -640,6 +759,8 @@ impl PluginService {
             official,
             categories: categories.clone(),
             changelog: changelog.clone(),
+            catalog_commit: prepared.catalog_commit.clone(),
+            catalog_source_url: prepared.catalog_source_url.clone(),
             installed_at: entry.installed_at,
         };
         write_provenance(&self.config.data_dir, &provenance)?;
@@ -675,6 +796,8 @@ impl PluginService {
                 target.categories = categories;
                 target.changelog = changelog;
                 target.source = prepared.source_record.clone();
+                target.catalog_commit = prepared.catalog_commit.clone();
+                target.catalog_source_url = prepared.catalog_source_url.clone();
                 target.updated_at = now;
             }
             state.errors.remove(key);
@@ -699,10 +822,10 @@ impl PluginService {
                 }
             ),
         ));
+        let snapshot = self.catalog_snapshot().await;
         let summary = {
             let state = self.state.lock().await;
-            let catalogs = self.load_catalogs().unwrap_or_default();
-            self.build_summaries(&state, &catalogs)
+            self.build_summaries(&state, snapshot.as_ref())
                 .into_iter()
                 .find(|plugin| plugin.qualified_key == key)
         };
@@ -784,6 +907,8 @@ impl PluginService {
                 target.categories = provenance.categories.clone();
                 target.changelog = provenance.changelog.clone();
                 target.source = provenance.source.clone();
+                target.catalog_commit = provenance.catalog_commit.clone();
+                target.catalog_source_url = provenance.catalog_source_url.clone();
                 target.updated_at = now_millis();
             }
             state.errors.remove(key);
@@ -800,10 +925,10 @@ impl PluginService {
                 key, old_version, provenance.version, previous_hash
             ),
         ));
+        let snapshot = self.catalog_snapshot().await;
         let summary = {
             let state = self.state.lock().await;
-            let catalogs = self.load_catalogs().unwrap_or_default();
-            self.build_summaries(&state, &catalogs)
+            self.build_summaries(&state, snapshot.as_ref())
                 .into_iter()
                 .find(|plugin| plugin.qualified_key == key)
         };
@@ -869,10 +994,10 @@ impl PluginService {
                 if purge_data { "purged" } else { "preserved" }
             ),
         ));
+        let snapshot = self.catalog_snapshot().await;
         let summary = {
             let state = self.state.lock().await;
-            let catalogs = self.load_catalogs().unwrap_or_default();
-            self.build_summaries(&state, &catalogs)
+            self.build_summaries(&state, snapshot.as_ref())
                 .into_iter()
                 .find(|plugin| plugin.qualified_key == key)
         };
@@ -1325,13 +1450,37 @@ impl PluginService {
         Ok(revision)
     }
 
+    async fn verify_expected_catalog_commit(
+        &self,
+        expected_catalog_commit: Option<&str>,
+    ) -> PluginResult<()> {
+        let Some(expected) = expected_catalog_commit else {
+            return Ok(());
+        };
+        let current = self
+            .catalog
+            .lock()
+            .await
+            .snapshot
+            .as_ref()
+            .map(|snapshot| snapshot.commit.clone());
+        if current.as_deref() != Some(expected) {
+            return Err(PluginError::InvalidState(
+                "catalog changed after review; refresh and review again".into(),
+            ));
+        }
+        Ok(())
+    }
+
     async fn install_with_actor(
         &self,
         request: PluginInstallRequest,
         actor: &str,
         reason: &str,
     ) -> PluginResult<PluginActionResponse> {
-        let prepared = self.prepare_source(&request.source, None)?;
+        self.verify_expected_catalog_commit(request.expected_catalog_commit.as_deref())
+            .await?;
+        let prepared = self.prepare_source(&request.source, None).await?;
         let report = validate_plugin_directory(&prepared.root);
         if !report.valid {
             let detail = format_validation_failure(&report);
@@ -1388,7 +1537,10 @@ impl PluginService {
         let now = now_millis();
         let (official, categories, changelog) = match &prepared.catalog_entry {
             Some(catalog_entry) => {
-                let release = catalog_release_for_version(catalog_entry, &manifest.version);
+                let release = prepared
+                    .catalog_release
+                    .as_ref()
+                    .or_else(|| catalog_release_for_version(catalog_entry, &manifest.version));
                 (
                     catalog_entry.official,
                     catalog_entry.categories.clone(),
@@ -1426,6 +1578,8 @@ impl PluginService {
             official,
             categories: categories.clone(),
             changelog: changelog.clone(),
+            catalog_commit: prepared.catalog_commit.clone(),
+            catalog_source_url: prepared.catalog_source_url.clone(),
             installed_at,
         };
         write_provenance(&self.config.data_dir, &provenance)?;
@@ -1466,6 +1620,8 @@ impl PluginService {
                 categories,
                 source: prepared.source_record.clone(),
                 changelog,
+                catalog_commit: prepared.catalog_commit.clone(),
+                catalog_source_url: prepared.catalog_source_url.clone(),
                 installed_at,
                 updated_at: now,
             };
@@ -1484,10 +1640,10 @@ impl PluginService {
                 key, manifest.version, content_hash, prepared.source_record.kind
             ),
         ));
+        let snapshot = self.catalog_snapshot().await;
         let summary = {
             let state = self.state.lock().await;
-            let catalogs = self.load_catalogs().unwrap_or_default();
-            self.build_summaries(&state, &catalogs)
+            self.build_summaries(&state, snapshot.as_ref())
                 .into_iter()
                 .find(|plugin| plugin.qualified_key == key)
         };
@@ -1511,10 +1667,29 @@ impl PluginService {
     }
 
     async fn bootstrap_official_seed(&self) -> PluginResult<()> {
-        let catalogs = self.load_catalogs()?;
+        if self.config.catalog_source.is_some() {
+            match tokio::time::timeout(CATALOG_REFRESH_TIMEOUT, self.refresh_catalog()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    tracing::warn!(
+                        target: "braid_plugins",
+                        "bootstrap catalog refresh failed: {error}"
+                    );
+                }
+                Err(_) => {
+                    let mut runtime = self.catalog.lock().await;
+                    runtime.error = Some("catalog refresh timed out".into());
+                    tracing::warn!(target: "braid_plugins", "bootstrap catalog refresh timed out");
+                }
+            }
+        }
+        let snapshot = self.catalog_snapshot().await;
+        let Some(snapshot) = snapshot else {
+            return Ok(());
+        };
         let seeds = self.config.official_seed_plugins.clone();
         for seed in seeds {
-            let Some((_, entry)) = find_catalog_entry(&catalogs, &seed) else {
+            let Some(entry) = find_catalog_entry(&snapshot.catalog, &seed) else {
                 continue;
             };
             let request = PluginInstallRequest {
@@ -1523,6 +1698,7 @@ impl PluginService {
                     location: entry.id.clone(),
                 },
                 approve_access_growth: true,
+                expected_catalog_commit: Some(snapshot.commit.clone()),
             };
             self.install_with_actor(request, "bootstrap", "bootstrap")
                 .await?;
@@ -1530,19 +1706,10 @@ impl PluginService {
         Ok(())
     }
 
-    fn load_catalogs(&self) -> PluginResult<Vec<(PathBuf, PluginCatalog)>> {
-        let mut catalogs = Vec::new();
-        for path in &self.config.catalog_paths {
-            let catalog = load_catalog_file(path)?;
-            catalogs.push((path.clone(), catalog));
-        }
-        Ok(catalogs)
-    }
-
-    fn prepare_source(
+    async fn prepare_source(
         &self,
         source: &PluginInstallSource,
-        key_hint: Option<&str>,
+        binding: Option<CatalogBinding<'_>>,
     ) -> PluginResult<PreparedSource> {
         match source.kind {
             PluginInstallSourceKind::LocalPath => {
@@ -1567,6 +1734,10 @@ impl PluginService {
                             location: canonical_to_string(&path),
                         },
                         catalog_entry: None,
+                        catalog_release: None,
+                        catalog_commit: None,
+                        catalog_source_url: None,
+                        git_commit: None,
                     })
                 } else if meta.is_file() {
                     self.prepare_archive_source(&path, PluginInstallSourceKind::LocalPath)
@@ -1581,16 +1752,42 @@ impl PluginService {
                 self.prepare_archive_source(&path, PluginInstallSourceKind::Archive)
             }
             PluginInstallSourceKind::Catalog => {
-                let catalogs = self.load_catalogs()?;
-                let found = find_catalog_entry(&catalogs, &source.location)
-                    .or_else(|| key_hint.and_then(|key| find_catalog_entry(&catalogs, key)));
-                let Some((catalog_path, entry)) = found else {
-                    return Err(PluginError::NotFound(format!(
-                        "catalog entry `{}` is not present in configured catalogs",
+                let snapshot = self.catalog_snapshot().await.ok_or_else(|| {
+                    PluginError::NotFound(format!(
+                        "catalog entry `{}` is not present in the configured catalog",
                         source.location
-                    )));
-                };
-                self.prepare_catalog_entry(&catalog_path, entry)
+                    ))
+                })?;
+                let entry = find_catalog_entry(&snapshot.catalog, &source.location)
+                    .or_else(|| {
+                        binding
+                            .as_ref()
+                            .and_then(|binding| find_catalog_entry(&snapshot.catalog, binding.key))
+                    })
+                    .cloned()
+                    .ok_or_else(|| {
+                        PluginError::NotFound(format!(
+                            "catalog entry `{}` is not present in the configured catalog",
+                            source.location
+                        ))
+                    })?;
+                if let Some(binding) = &binding {
+                    if entry.id != binding.key {
+                        return Err(PluginError::Validation(format!(
+                            "catalog entry `{}` does not match installed key `{}`",
+                            entry.id, binding.key
+                        )));
+                    }
+                    if let Some(stored) = binding.source_url
+                        && entry.source.url != stored
+                    {
+                        return Err(PluginError::Validation(format!(
+                            "catalog source for `{}` changed from `{stored}` to `{}`; uninstall and reinstall before updating",
+                            entry.id, entry.source.url
+                        )));
+                    }
+                }
+                self.prepare_catalog_entry(&snapshot, entry).await
             }
             PluginInstallSourceKind::Unknown => Err(PluginError::Validation(
                 "unknown install source kind".into(),
@@ -1625,64 +1822,46 @@ impl PluginService {
                 location: canonical_to_string(path),
             },
             catalog_entry: None,
+            catalog_release: None,
+            catalog_commit: None,
+            catalog_source_url: None,
+            git_commit: None,
         })
     }
 
-    fn prepare_catalog_entry(
+    async fn prepare_catalog_entry(
         &self,
-        catalog_path: &Path,
+        snapshot: &CatalogSnapshot,
         entry: PluginCatalogEntry,
     ) -> PluginResult<PreparedSource> {
-        match entry.source.kind {
-            PluginInstallSourceKind::LocalPath => {
-                let path = resolve_catalog_location(catalog_path, &entry.source.location);
-                let meta = fs::symlink_metadata(&path).map_err(|error| {
-                    PluginError::Validation(format!(
-                        "catalog plugin path {} is unavailable: {error}",
-                        path.display()
-                    ))
-                })?;
-                if meta.file_type().is_symlink() {
-                    return Err(PluginError::Validation(
-                        "catalog plugin path must not be a symlink".into(),
-                    ));
-                }
-                if meta.is_dir() {
-                    Ok(PreparedSource {
-                        root: path,
-                        _temp: None,
-                        source_record: PluginInstallSource {
-                            kind: PluginInstallSourceKind::Catalog,
-                            location: entry.id.clone(),
-                        },
-                        catalog_entry: Some(entry),
-                    })
-                } else if meta.is_file() {
-                    let mut prepared =
-                        self.prepare_archive_source(&path, PluginInstallSourceKind::Catalog)?;
-                    prepared.catalog_entry = Some(entry);
-                    Ok(prepared)
-                } else {
-                    Err(PluginError::Validation(format!(
-                        "catalog plugin path {} is not a directory or archive",
-                        path.display()
-                    )))
-                }
-            }
-            PluginInstallSourceKind::Archive => {
-                let path = resolve_catalog_location(catalog_path, &entry.source.location);
-                let mut prepared =
-                    self.prepare_archive_source(&path, PluginInstallSourceKind::Catalog)?;
-                prepared.catalog_entry = Some(entry);
-                Ok(prepared)
-            }
-            PluginInstallSourceKind::Catalog => Err(PluginError::Validation(
-                "catalog entries cannot reference another catalog".into(),
-            )),
-            PluginInstallSourceKind::Unknown => Err(PluginError::Validation(
-                "unknown catalog source kind".into(),
-            )),
+        if entry.source.kind != PluginCatalogSourceKind::Git {
+            return Err(PluginError::Validation(
+                "catalog entries must use a git source".into(),
+            ));
         }
+        let Some(release) = select_catalog_release(&entry) else {
+            return Err(PluginError::Validation(format!(
+                "catalog entry `{}` has no release compatible with braid {}",
+                entry.id,
+                host_version()
+            )));
+        };
+        let source_url = entry.source.url.clone();
+        let (temp, root, git_commit) =
+            checkout_pinned_commit(&entry.source.url, &release.commit, &entry.source.path).await?;
+        Ok(PreparedSource {
+            root,
+            _temp: Some(temp),
+            source_record: PluginInstallSource {
+                kind: PluginInstallSourceKind::Catalog,
+                location: entry.id.clone(),
+            },
+            catalog_entry: Some(entry),
+            catalog_release: Some(release),
+            catalog_commit: Some(snapshot.commit.clone()),
+            catalog_source_url: Some(source_url),
+            git_commit: Some(git_commit),
+        })
     }
 
     fn verify_catalog_release(
@@ -1694,15 +1873,8 @@ impl PluginService {
         let Some(entry) = &prepared.catalog_entry else {
             return Ok(());
         };
-        let Some(release) = entry
-            .releases
-            .iter()
-            .find(|release| release.version == manifest.version)
-        else {
-            let detail = format!(
-                "catalog entry {} has no release for manifest version {}",
-                entry.id, manifest.version
-            );
+        let Some(release) = prepared.catalog_release.as_ref() else {
+            let detail = format!("catalog entry {} has no selected release", entry.id);
             self.audit(make_audit_entry(
                 "operator",
                 &entry.id,
@@ -1712,12 +1884,53 @@ impl PluginService {
             ));
             return Err(PluginError::Validation(detail));
         };
-        if let Some(expected) = &release.content_hash
-            && expected != content_hash
-        {
+        if manifest.version != release.version {
             let detail = format!(
-                "catalog contentHash for {}@{} is {expected}, but package hash is {content_hash}",
-                entry.id, manifest.version
+                "catalog release version {} for {} does not match manifest version {}",
+                release.version, entry.id, manifest.version
+            );
+            self.audit(make_audit_entry(
+                "operator",
+                &entry.id,
+                "install",
+                "blocked",
+                detail.clone(),
+            ));
+            return Err(PluginError::Validation(detail));
+        }
+        if release.commit.is_empty() {
+            let detail = format!(
+                "catalog release {}@{} has no pinned commit",
+                entry.id, release.version
+            );
+            return Err(PluginError::Validation(detail));
+        }
+        if let Some(git_commit) = &prepared.git_commit {
+            if !git_commit.eq_ignore_ascii_case(&release.commit) {
+                let detail = format!(
+                    "catalog release {}@{} commit {} does not match checked out commit {}",
+                    entry.id, release.version, release.commit, git_commit
+                );
+                self.audit(make_audit_entry(
+                    "operator",
+                    &entry.id,
+                    "install",
+                    "blocked",
+                    detail.clone(),
+                ));
+                return Err(PluginError::Validation(detail));
+            }
+        } else {
+            let detail = format!(
+                "catalog git release {}@{} was not checked out at a pinned commit",
+                entry.id, release.version
+            );
+            return Err(PluginError::Validation(detail));
+        }
+        if release.content_hash != content_hash {
+            let detail = format!(
+                "catalog contentHash for {}@{} is {}, but package hash is {content_hash}",
+                entry.id, release.version, release.content_hash
             );
             self.audit(make_audit_entry(
                 "operator",
@@ -2242,7 +2455,7 @@ impl PluginService {
     fn build_summaries(
         &self,
         state: &ServiceState,
-        catalogs: &[(PathBuf, PluginCatalog)],
+        snapshot: Option<&CatalogSnapshot>,
     ) -> Vec<PluginSummary> {
         let mut summaries = Vec::new();
         let mut seen = HashSet::new();
@@ -2251,6 +2464,7 @@ impl PluginService {
             .read()
             .unwrap_or_else(|error| error.into_inner())
             .clone();
+        let catalog = snapshot.map(|snapshot| &snapshot.catalog);
 
         let mut keys: Vec<&String> = state.lockfile.plugins.keys().collect();
         keys.sort();
@@ -2280,16 +2494,11 @@ impl PluginService {
             } else {
                 PluginStatus::Installed
             };
-            let catalog_match = find_catalog_entry(catalogs, key);
-            let latest_release = catalog_match
-                .as_ref()
-                .and_then(|(_, catalog_entry)| latest_catalog_release(catalog_entry));
+            let catalog_match = catalog.and_then(|catalog| find_catalog_entry(catalog, key));
+            let latest_release =
+                catalog_match.and_then(|catalog_entry| latest_catalog_release(catalog_entry));
             let has_update = latest_release.is_some_and(|release| {
-                release.version != entry.version
-                    || release
-                        .content_hash
-                        .as_deref()
-                        .is_some_and(|hash| hash != entry.content_hash.as_str())
+                release.version != entry.version || release.content_hash != entry.content_hash
             });
             let latest_version = latest_release
                 .filter(|_| has_update)
@@ -2308,13 +2517,11 @@ impl PluginService {
                 ..PluginManifest::default()
             };
             let manifest = manifest.unwrap_or(default_manifest);
-            let changelog = match catalog_match.as_ref() {
-                Some((_, catalog_entry)) => {
-                    catalog_release_for_version(catalog_entry, &entry.version)
-                        .and_then(|release| release.changelog.clone())
-                        .or_else(|| latest_release.and_then(|release| release.changelog.clone()))
-                        .or_else(|| entry.changelog.clone())
-                }
+            let changelog = match catalog_match {
+                Some(catalog_entry) => catalog_release_for_version(catalog_entry, &entry.version)
+                    .and_then(|release| release.changelog.clone())
+                    .or_else(|| latest_release.and_then(|release| release.changelog.clone()))
+                    .or_else(|| entry.changelog.clone()),
                 None => entry.changelog.clone(),
             };
             let readme = read_package_readme(&version_dir(
@@ -2322,12 +2529,7 @@ impl PluginService {
                 &entry.qualified_key,
                 &entry.content_hash,
             ));
-            let release_notes = installed_release_notes(
-                entry,
-                catalog_match
-                    .as_ref()
-                    .map(|(_, catalog_entry)| catalog_entry),
-            );
+            let release_notes = installed_release_notes(entry, catalog_match);
             let latest_execution = if has_update {
                 latest_release.map(|release| release.execution)
             } else {
@@ -2340,6 +2542,21 @@ impl PluginService {
             } else {
                 Vec::new()
             };
+            let catalog_commit = catalog_match
+                .and_then(|_| snapshot.map(|snapshot| snapshot.commit.clone()))
+                .or_else(|| entry.catalog_commit.clone());
+            let catalog_source_url = catalog_match
+                .map(|catalog_entry| catalog_entry.source.url.clone())
+                .or_else(|| entry.catalog_source_url.clone());
+            let license = catalog_match
+                .and_then(|catalog_entry| catalog_entry.license.clone())
+                .or_else(|| manifest.license.clone());
+            let repository = catalog_match
+                .and_then(|catalog_entry| catalog_entry.repository.clone())
+                .or_else(|| manifest.repository.clone());
+            let homepage = catalog_match
+                .and_then(|catalog_entry| catalog_entry.homepage.clone())
+                .or_else(|| manifest.homepage.clone());
             summaries.push(PluginSummary {
                 qualified_key: entry.qualified_key.clone(),
                 id: entry.id.clone(),
@@ -2348,8 +2565,7 @@ impl PluginService {
                 description: manifest.description.clone().unwrap_or_default(),
                 version: entry.version.clone(),
                 latest_version,
-                latest_content_hash: latest_release
-                    .and_then(|release| release.content_hash.clone()),
+                latest_content_hash: latest_release.map(|release| release.content_hash.clone()),
                 previous_version: entry.previous_version.clone(),
                 execution: manifest.execution,
                 status,
@@ -2372,11 +2588,16 @@ impl PluginService {
                 release_notes,
                 latest_execution,
                 latest_capabilities,
+                catalog_commit,
+                catalog_source_url,
+                license,
+                repository,
+                homepage,
             });
         }
 
-        for (catalog_path, catalog) in catalogs {
-            for catalog_entry in &catalog.plugins {
+        if let Some(snapshot) = snapshot {
+            for catalog_entry in &snapshot.catalog.plugins {
                 if seen.contains(&catalog_entry.id) {
                     continue;
                 }
@@ -2391,7 +2612,7 @@ impl PluginService {
                         release.version.clone(),
                         release.execution,
                         release.capabilities.clone(),
-                        release.content_hash.clone(),
+                        Some(release.content_hash.clone()),
                         release.changelog.clone(),
                     ),
                     None => (
@@ -2404,17 +2625,12 @@ impl PluginService {
                 };
                 let mut contributes = PluginContributions::default();
                 let mut readme = None;
-                if catalog_entry.source.kind == PluginInstallSourceKind::LocalPath {
-                    let root =
-                        resolve_catalog_location(catalog_path, &catalog_entry.source.location);
-                    if is_real_directory(&root)
-                        && let Ok(manifest) = load_validated_manifest(&root)
-                        && format!("{}.{}", manifest.publisher, manifest.id) == catalog_entry.id
-                        && latest.is_some_and(|release| manifest.version == release.version)
-                    {
-                        contributes = manifest.contributes;
-                        readme = read_package_readme(&root);
-                    }
+                if catalog_entry.source.url == snapshot.url
+                    && let Some(details) = snapshot.entries.get(&catalog_entry.id)
+                    && latest.is_some_and(|release| release.version == details.manifest_version)
+                {
+                    contributes = details.contributes.clone();
+                    readme = details.readme.clone();
                 }
                 let release_notes = sorted_catalog_release_notes(catalog_entry);
                 let latest_execution = latest.map(|release| release.execution);
@@ -2455,6 +2671,11 @@ impl PluginService {
                     release_notes,
                     latest_execution,
                     latest_capabilities,
+                    catalog_commit: Some(snapshot.commit.clone()),
+                    catalog_source_url: Some(catalog_entry.source.url.clone()),
+                    license: catalog_entry.license.clone(),
+                    repository: catalog_entry.repository.clone(),
+                    homepage: catalog_entry.homepage.clone(),
                 });
             }
         }
@@ -2990,16 +3211,23 @@ fn canonical_to_string(path: &Path) -> String {
         .to_string()
 }
 
-fn find_catalog_entry(
-    catalogs: &[(PathBuf, PluginCatalog)],
+fn find_catalog_entry<'a>(
+    catalog: &'a PluginCatalog,
     id_or_key: &str,
-) -> Option<(PathBuf, PluginCatalogEntry)> {
-    for (path, catalog) in catalogs {
-        if let Some(entry) = catalog.plugins.iter().find(|entry| entry.id == id_or_key) {
-            return Some((path.clone(), entry.clone()));
-        }
-    }
-    None
+) -> Option<&'a PluginCatalogEntry> {
+    catalog.plugins.iter().find(|entry| entry.id == id_or_key)
+}
+
+fn select_catalog_release(entry: &PluginCatalogEntry) -> Option<PluginCatalogRelease> {
+    let host = parse_version(host_version()).ok()?;
+    entry
+        .releases
+        .iter()
+        .filter(|release| {
+            parse_version(&release.minimum_braid).is_ok_and(|minimum| host >= minimum)
+        })
+        .max_by(|left, right| compare_versions(&left.version, &right.version))
+        .cloned()
 }
 
 fn compare_versions(left: &str, right: &str) -> std::cmp::Ordering {
@@ -3066,12 +3294,6 @@ fn installed_release_notes(
     notes
 }
 
-fn is_real_directory(path: &Path) -> bool {
-    fs::symlink_metadata(path)
-        .map(|meta| meta.is_dir() && !meta.file_type().is_symlink())
-        .unwrap_or(false)
-}
-
 fn catalog_release_for_version<'a>(
     entry: &'a PluginCatalogEntry,
     version: &str,
@@ -3080,43 +3302,6 @@ fn catalog_release_for_version<'a>(
         .releases
         .iter()
         .find(|release| release.version == version)
-}
-
-fn resolve_catalog_location(catalog_path: &Path, location: &str) -> PathBuf {
-    let path = Path::new(location);
-    if path.is_absolute() {
-        return path.to_path_buf();
-    }
-    let mut candidates = Vec::new();
-    if let Some(parent) = catalog_path.parent() {
-        let mut cursor = Some(parent);
-        for _ in 0..4 {
-            let Some(directory) = cursor else {
-                break;
-            };
-            candidates.push(directory.join(path));
-            cursor = directory.parent();
-        }
-    }
-    if let Ok(cwd) = std::env::current_dir() {
-        candidates.push(cwd.join(path));
-    }
-    if let Some(catalog) = default_catalog_path()
-        && let Some(catalog_dir) = catalog.parent()
-        && let Some(plugins_dir) = catalog_dir.parent()
-        && let Some(repo_root) = plugins_dir.parent()
-    {
-        candidates.push(repo_root.join(path));
-    }
-    for candidate in &candidates {
-        if candidate.exists() {
-            return candidate.clone();
-        }
-    }
-    candidates
-        .into_iter()
-        .next()
-        .unwrap_or_else(|| path.to_path_buf())
 }
 
 fn format_validation_failure(report: &PluginValidationReport) -> String {

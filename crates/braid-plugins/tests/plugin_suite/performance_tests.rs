@@ -46,6 +46,7 @@ async fn performance_smoke_hash_validate_and_hot_reconcile_latency() {
                 location: source.to_string_lossy().to_string(),
             },
             approve_access_growth: true,
+            expected_catalog_commit: None,
         })
         .await
         .unwrap();

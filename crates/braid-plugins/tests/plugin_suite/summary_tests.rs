@@ -1,124 +1,88 @@
 use crate::common;
 
-use std::fs;
 use std::path::Path;
-use std::sync::Arc;
 
-use braid_plugins::{PluginService, PluginServiceConfig};
+use braid_plugins::PluginService;
 use braid_protocol::plugin::{
     PluginCapability, PluginExecutionProfile, PluginInstallRequest, PluginInstallSource,
     PluginInstallSourceKind, PluginSkillContribution, PluginStatus,
 };
 use common::*;
-use serde_json::{Value, json};
+use serde_json::json;
 
-fn write_package(root: &Path, manifest: &Value, readme: Option<&str>) {
+fn write_package(root: &Path, manifest: &serde_json::Value, readme: Option<&str>) {
     let files: Vec<(&str, &str)> = readme
         .map(|text| vec![("README.md", text)])
         .unwrap_or_default();
     write_plugin(root, manifest, &files);
 }
 
-fn release(
-    version: &str,
-    changelog: Option<&str>,
-    execution: &str,
-    capabilities: &[&str],
-) -> Value {
-    let mut value = json!({
-        "version": version,
-        "execution": execution,
-        "minimumBraid": "0.1.0",
-        "capabilities": capabilities,
-    });
-    if let Some(changelog) = changelog {
-        value["changelog"] = json!(changelog);
-    }
-    value
-}
-
-fn catalog_entry(id: &str, path: &str, releases: Vec<Value>) -> Value {
-    json!({
-        "id": id,
-        "name": "Demo",
-        "description": "Demo plugin",
-        "categories": ["test"],
-        "official": false,
-        "source": { "kind": "local-path", "path": path },
-        "releases": releases,
-    })
-}
-
-fn write_catalog(path: &Path, entries: Vec<Value>) {
-    let document = json!({
-        "schema": "braid-catalog",
-        "name": "Test Catalog",
-        "owner": "acme",
-        "plugins": entries,
-    });
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).unwrap();
-    }
-    fs::write(path, serde_json::to_string_pretty(&document).unwrap()).unwrap();
-}
-
-async fn service_with_catalog(data_dir: &Path, catalog: &Path) -> Arc<PluginService> {
-    PluginService::new(
-        PluginServiceConfig::new(data_dir)
-            .with_catalog_paths(vec![catalog.to_path_buf()])
-            .with_bootstrap_official(false),
-    )
-    .await
-    .expect("service must start")
+async fn service_with_catalog(data_dir: &Path, repo: &PluginRepo) -> std::sync::Arc<PluginService> {
+    repo.service(data_dir).await
 }
 
 #[tokio::test]
 async fn catalog_only_summary_enriches_manifest_contributes_and_readme() {
     let temp = tempfile::tempdir().unwrap();
     let data_dir = temp.path().join("data");
-    let catalog_path = temp.path().join("catalog").join("braid-catalog.json");
-    let package = temp.path().join("packages").join("notes");
+    let repo = PluginRepo::new(&temp.path().join("catalog-repo"));
+    let package = repo.dir.join("packages/notes");
     let mut manifest = declarative_manifest("notes", "1.0.0");
     manifest["contributes"]["skills"] = json!([
         { "name": "/notes-capture", "description": "Capture a workspace note." }
     ]);
     write_package(&package, &manifest, Some("  # Notes\r\n\r\nBody  \n"));
-
-    write_catalog(
-        &catalog_path,
-        vec![
-            catalog_entry(
-                "acme.notes",
-                "../packages/notes",
-                vec![
-                    release(
-                        "1.0.0",
-                        Some("Latest release"),
-                        "declarative",
-                        &["settings:own"],
-                    ),
-                    release(
-                        "0.9.0",
-                        Some("Initial release"),
-                        "declarative",
-                        &["settings:own"],
-                    ),
-                ],
-            ),
-            catalog_entry(
-                "acme.mismatch",
-                "../packages/notes",
-                vec![release(
-                    "2.0.0",
-                    Some("Version mismatch"),
-                    "declarative",
-                    &["settings:own"],
-                )],
-            ),
-        ],
+    repo.commit("add notes package");
+    let latest_release = repo.release_entry(
+        "packages/notes",
+        "declarative",
+        &["settings:own"],
+        Some("Latest release"),
     );
+    let hash = latest_release["contentHash"].as_str().unwrap().to_owned();
+    let commit = latest_release["commit"].as_str().unwrap().to_owned();
+    let initial_release = repo.release_entry_for(
+        "packages/notes",
+        &commit,
+        "0.9.0",
+        &hash,
+        "declarative",
+        &["settings:own"],
+        Some("Initial release"),
+    );
+    let mismatch_release = repo.release_entry_for(
+        "packages/notes",
+        &commit,
+        "2.0.0",
+        &hash,
+        "declarative",
+        &["settings:own"],
+        Some("Version mismatch"),
+    );
+    let entries = vec![
+        repo.catalog_entry(
+            "acme.notes",
+            "Demo",
+            "Demo plugin",
+            &["test"],
+            false,
+            "packages/notes",
+            vec![latest_release, initial_release],
+        ),
+        repo.catalog_entry(
+            "acme.mismatch",
+            "Mismatch",
+            "Mismatched plugin",
+            &["test"],
+            false,
+            "packages/notes",
+            vec![mismatch_release],
+        ),
+    ];
+    repo.write_catalog(entries);
+    let catalog_commit = repo.head();
 
-    let service = service_with_catalog(&data_dir, &catalog_path).await;
+    let service = service_with_catalog(&data_dir, &repo).await;
     let listed = service.list_plugins().await.unwrap();
     let notes = listed
         .plugins
@@ -136,6 +100,11 @@ async fn catalog_only_summary_enriches_manifest_contributes_and_readme() {
         }]
     );
     assert_eq!(notes.readme.as_deref(), Some("# Notes\n\nBody"));
+    assert_eq!(
+        notes.catalog_commit.as_deref(),
+        Some(catalog_commit.as_str())
+    );
+    assert_eq!(notes.catalog_source_url.as_deref(), Some(repo.url.as_str()));
     assert_eq!(
         notes
             .release_notes
@@ -184,42 +153,33 @@ async fn catalog_only_summary_enriches_manifest_contributes_and_readme() {
 async fn installed_summary_projects_readme_release_notes_and_update_candidates() {
     let temp = tempfile::tempdir().unwrap();
     let data_dir = temp.path().join("data");
-    let catalog_path = temp.path().join("catalog").join("braid-catalog.json");
-    let package = temp.path().join("packages").join("demo");
+    let repo = PluginRepo::new(&temp.path().join("catalog-repo"));
+    let package = repo.dir.join("packages/demo");
     let mut manifest = declarative_manifest("demo", "1.0.0");
     manifest["contributes"]["skills"] = json!([
         { "name": "/demo-skill", "description": "Demo skill." }
     ]);
     write_package(&package, &manifest, Some("# Demo\n\nOne\n"));
-    write_catalog(
-        &catalog_path,
-        vec![catalog_entry(
-            "acme.demo",
-            "../packages/demo",
-            vec![
-                release(
-                    "1.1.0",
-                    Some("Release two"),
-                    "declarative",
-                    &["settings:own"],
-                ),
-                release(
-                    "1.0.0",
-                    Some("Release one"),
-                    "declarative",
-                    &["settings:own"],
-                ),
-                release(
-                    "0.9.0",
-                    Some("Release zero"),
-                    "declarative",
-                    &["settings:own"],
-                ),
-            ],
-        )],
+    repo.commit("add demo 1.0.0");
+    let release_one = repo.release_entry(
+        "packages/demo",
+        "declarative",
+        &["settings:own"],
+        Some("Release one"),
     );
+    let entry_one = repo.catalog_entry(
+        "acme.demo",
+        "Demo",
+        "Demo plugin",
+        &["test"],
+        false,
+        "packages/demo",
+        vec![release_one.clone()],
+    );
+    repo.write_catalog(vec![entry_one]);
+    let first_catalog_commit = repo.head();
 
-    let service = service_with_catalog(&data_dir, &catalog_path).await;
+    let service = service_with_catalog(&data_dir, &repo).await;
     service
         .install(PluginInstallRequest {
             source: PluginInstallSource {
@@ -227,38 +187,48 @@ async fn installed_summary_projects_readme_release_notes_and_update_candidates()
                 location: "acme.demo".into(),
             },
             approve_access_growth: true,
+            expected_catalog_commit: Some(first_catalog_commit),
         })
         .await
         .expect("catalog install must succeed");
 
-    // A catalog rewrite for the installed version must not override the installed changelog.
-    write_catalog(
-        &catalog_path,
-        vec![catalog_entry(
-            "acme.demo",
-            "../packages/demo",
-            vec![
-                release(
-                    "1.1.0",
-                    Some("Release two"),
-                    "declarative",
-                    &["settings:own"],
-                ),
-                release(
-                    "1.0.0",
-                    Some("Catalog rewrite"),
-                    "declarative",
-                    &["settings:own"],
-                ),
-                release(
-                    "0.9.0",
-                    Some("Release zero"),
-                    "declarative",
-                    &["settings:own"],
-                ),
-            ],
-        )],
+    // Publish 1.1.0 at a newer commit while retaining the 1.0.0 release history.
+    let mut manifest = declarative_manifest("demo", "1.1.0");
+    manifest["contributes"]["skills"] = json!([
+        { "name": "/demo-skill-two", "description": "Updated skill." }
+    ]);
+    write_package(&package, &manifest, Some("# Demo\n\nTwo\n"));
+    repo.commit("add demo 1.1.0");
+    let release_two = repo.release_entry(
+        "packages/demo",
+        "declarative",
+        &["settings:own"],
+        Some("Release two"),
     );
+    let release_zero = repo.release_entry_for(
+        "packages/demo",
+        release_one["commit"].as_str().unwrap(),
+        "0.9.0",
+        release_one["contentHash"].as_str().unwrap(),
+        "declarative",
+        &["settings:own"],
+        Some("Release zero"),
+    );
+    let entry_two = repo.catalog_entry(
+        "acme.demo",
+        "Demo",
+        "Demo plugin",
+        &["test"],
+        false,
+        "packages/demo",
+        vec![
+            release_two.clone(),
+            release_one.clone(),
+            release_zero.clone(),
+        ],
+    );
+    repo.write_catalog(vec![entry_two]);
+    service.refresh_catalog().await.unwrap();
 
     let listed = service.list_plugins().await.unwrap();
     let installed = listed
@@ -307,13 +277,41 @@ async fn installed_summary_projects_readme_release_notes_and_update_candidates()
         "installed entries must not also appear as available"
     );
 
+    // A catalog rewrite for the installed version must not override the installed changelog.
+    let mut rewritten_one = release_one.clone();
+    rewritten_one["changelog"] = json!("Catalog rewrite");
+    let entry_rewritten = repo.catalog_entry(
+        "acme.demo",
+        "Demo",
+        "Demo plugin",
+        &["test"],
+        false,
+        "packages/demo",
+        vec![release_two.clone(), rewritten_one, release_zero.clone()],
+    );
+    repo.write_catalog(vec![entry_rewritten]);
+    service.refresh_catalog().await.unwrap();
+    let listed = service.list_plugins().await.unwrap();
+    let installed = listed
+        .plugins
+        .iter()
+        .find(|plugin| plugin.qualified_key == "acme.demo")
+        .expect("installed summary after rewrite");
+    assert_eq!(
+        installed
+            .release_notes
+            .iter()
+            .map(|note| (note.version.as_str(), note.changelog.as_str()))
+            .collect::<Vec<_>>(),
+        vec![
+            ("1.1.0", "Release two"),
+            ("1.0.0", "Release one"),
+            ("0.9.0", "Release zero"),
+        ]
+    );
+
     // Updating to the latest release refreshes the README and clears candidate fields.
-    let mut manifest = declarative_manifest("demo", "1.1.0");
-    manifest["contributes"]["skills"] = json!([
-        { "name": "/demo-skill-two", "description": "Updated skill." }
-    ]);
-    write_package(&package, &manifest, Some("# Demo\n\nTwo\n"));
-    service.update("acme.demo", false).await.unwrap();
+    service.update("acme.demo", false, None).await.unwrap();
     let listed = service.list_plugins().await.unwrap();
     let installed = listed
         .plugins
@@ -352,24 +350,30 @@ async fn installed_summary_projects_readme_release_notes_and_update_candidates()
 async fn installed_release_notes_fall_back_to_installed_changelog() {
     let temp = tempfile::tempdir().unwrap();
     let data_dir = temp.path().join("data");
-    let catalog_path = temp.path().join("catalog").join("braid-catalog.json");
-    let package = temp.path().join("packages").join("fallback");
+    let repo = PluginRepo::new(&temp.path().join("catalog-repo"));
+    let package = repo.dir.join("packages/fallback");
     let manifest = declarative_manifest("fallback", "1.0.0");
     write_package(&package, &manifest, None);
-    write_catalog(
-        &catalog_path,
-        vec![catalog_entry(
-            "acme.fallback",
-            "../packages/fallback",
-            vec![release(
-                "1.0.0",
-                Some("Only note"),
-                "declarative",
-                &["settings:own"],
-            )],
-        )],
+    repo.commit("add fallback plugin");
+    let release_one = repo.release_entry(
+        "packages/fallback",
+        "declarative",
+        &["settings:own"],
+        Some("Only note"),
     );
-    let service = service_with_catalog(&data_dir, &catalog_path).await;
+    let hash = release_one["contentHash"].as_str().unwrap().to_owned();
+    let commit = release_one["commit"].as_str().unwrap().to_owned();
+    let entry = repo.catalog_entry(
+        "acme.fallback",
+        "Fallback",
+        "Fallback plugin",
+        &["test"],
+        false,
+        "packages/fallback",
+        vec![release_one],
+    );
+    repo.write_catalog(vec![entry]);
+    let service = service_with_catalog(&data_dir, &repo).await;
     service
         .install(PluginInstallRequest {
             source: PluginInstallSource {
@@ -377,22 +381,41 @@ async fn installed_release_notes_fall_back_to_installed_changelog() {
                 location: "acme.fallback".into(),
             },
             approve_access_growth: true,
+            expected_catalog_commit: Some(repo.head()),
         })
         .await
         .expect("catalog install must succeed");
 
     // Catalog notes disappear, so the installed changelog projects as a single note.
-    write_catalog(
-        &catalog_path,
-        vec![catalog_entry(
-            "acme.fallback",
-            "../packages/fallback",
-            vec![
-                release("1.1.0", None, "declarative", &["settings:own"]),
-                release("1.0.0", None, "declarative", &["settings:own"]),
-            ],
-        )],
+    let release_next = repo.release_entry_for(
+        "packages/fallback",
+        &commit,
+        "1.1.0",
+        &hash,
+        "declarative",
+        &["settings:own"],
+        None,
     );
+    let release_current = repo.release_entry_for(
+        "packages/fallback",
+        &commit,
+        "1.0.0",
+        &hash,
+        "declarative",
+        &["settings:own"],
+        None,
+    );
+    let entry = repo.catalog_entry(
+        "acme.fallback",
+        "Fallback",
+        "Fallback plugin",
+        &["test"],
+        false,
+        "packages/fallback",
+        vec![release_next, release_current],
+    );
+    repo.write_catalog(vec![entry]);
+    service.refresh_catalog().await.unwrap();
     let listed = service.list_plugins().await.unwrap();
     let installed = &listed.plugins[0];
     assert_eq!(installed.readme, None);
@@ -411,29 +434,32 @@ async fn installed_release_notes_fall_back_to_installed_changelog() {
 async fn catalog_only_summary_rejects_symlinked_package_directory() {
     let temp = tempfile::tempdir().unwrap();
     let data_dir = temp.path().join("data");
-    let catalog_path = temp.path().join("catalog").join("braid-catalog.json");
-    let package = temp.path().join("packages").join("linked");
+    let repo = PluginRepo::new(&temp.path().join("catalog-repo"));
+    let package = repo.dir.join("packages/linked");
     let mut manifest = declarative_manifest("linked", "1.0.0");
     manifest["contributes"]["skills"] = json!([
         { "name": "/linked-skill", "description": "Linked skill." }
     ]);
     write_package(&package, &manifest, Some("# Linked\n"));
-    let link = temp.path().join("packages").join("linked-link");
-    std::os::unix::fs::symlink(&package, &link).unwrap();
-    write_catalog(
-        &catalog_path,
-        vec![catalog_entry(
-            "acme.linked",
-            "../packages/linked-link",
-            vec![release(
-                "1.0.0",
-                Some("Linked release"),
-                "declarative",
-                &["settings:own"],
-            )],
-        )],
+    std::os::unix::fs::symlink("linked", repo.dir.join("packages/linked-link")).unwrap();
+    repo.commit("add linked plugin and symlink");
+    let release = repo.release_entry(
+        "packages/linked",
+        "declarative",
+        &["settings:own"],
+        Some("Linked release"),
     );
-    let service = service_with_catalog(&data_dir, &catalog_path).await;
+    let entry = repo.catalog_entry(
+        "acme.linked",
+        "Linked",
+        "Linked plugin",
+        &["test"],
+        false,
+        "packages/linked-link",
+        vec![release],
+    );
+    repo.write_catalog(vec![entry]);
+    let service = service_with_catalog(&data_dir, &repo).await;
     let listed = service.list_plugins().await.unwrap();
     let linked = &listed.plugins[0];
     assert_eq!(linked.qualified_key, "acme.linked");
