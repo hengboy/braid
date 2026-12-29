@@ -16,7 +16,7 @@ import { AttachmentChip } from "@/components/agentic/attachment-chip";
 import { CopyButton } from "@/components/agentic/copy-button";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Dialog } from "@/components/ui/dialog";
+import { useEscapeDismiss } from "@/components/ui/escape-layer";
 import { Spinner } from "@/components/ui/spinner";
 import { describeError, failureOf } from "@/lib/errors";
 import { useT } from "@/lib/i18n";
@@ -67,12 +67,12 @@ const ROW_ACTION =
 
 /**
  * The queue of a thread: every queued turn can be edited, reordered and
- * promoted to a steer, confirmed before deletion, and a held queue can be
- * resumed. Reordering is optimistic: rows move immediately, the host reorder is
- * saved with a visible saving/saved status, and a failure rolls the order back
- * with a retryable error. Rows reorder by dragging the left handle, by the
- * hover/focus move buttons, or with Alt+Arrow keys. Attachments are carried
- * through inline edits by id and rendered as previewable chips.
+ * promoted to a steer, confirmed in place before deletion, and a held queue
+ * can be resumed. Reordering is optimistic: rows move immediately, the host
+ * reorder is saved with a visible saving/saved status, and a failure rolls the
+ * order back with a retryable error. Rows reorder by dragging the left handle,
+ * by the hover/focus move buttons, or with Alt+Arrow keys. Attachments are
+ * carried through inline edits by id and rendered as previewable chips.
  */
 export function QueueBar({
   thread,
@@ -107,6 +107,7 @@ export function QueueBar({
     after: boolean;
   } | null>(null);
   const [deleteTurnId, setDeleteTurnId] = useState<string | null>(null);
+  const cancelDeleteRef = useRef<HTMLButtonElement | null>(null);
 
   const turnsById = new Map(
     queuedTurns.map((turn) => [turn.turn_id, turn] as const),
@@ -124,9 +125,6 @@ export function QueueBar({
   const displayedOrderKey = displayedTurns
     .map((turn) => turn.turn_id)
     .join("|");
-  const deleteTarget = deleteTurnId
-    ? (turnsById.get(deleteTurnId) ?? null)
-    : null;
 
   useEffect(() => {
     if (!optimisticOrder) {
@@ -163,6 +161,14 @@ export function QueueBar({
       setDeleteTurnId(null);
     }
   }, [deleteTurnId, queuedTurns]);
+
+  useEffect(() => {
+    if (deleteTurnId) {
+      cancelDeleteRef.current?.focus();
+    }
+  }, [deleteTurnId]);
+
+  useEscapeDismiss(deleteTurnId !== null, () => setDeleteTurnId(null));
 
   useEffect(() => {
     const id = pendingFocusId.current;
@@ -217,6 +223,7 @@ export function QueueBar({
     : t("Promote to steer");
 
   const startEditing = (turn: Turn) => {
+    setDeleteTurnId(null);
     setUploadError(null);
     setSaveError(null);
     setSaving(false);
@@ -396,405 +403,389 @@ export function QueueBar({
   };
 
   return (
-    <>
-      <section
-        ref={sectionRef}
-        aria-label={t("Queued turns")}
-        aria-busy={syncing}
-        className="mx-auto mb-1 flex w-full max-w-3xl flex-col rounded-xl border border-border/70 bg-surface-muted/40 px-2 py-1.5"
-      >
-        <div className="flex items-center gap-1.5 px-1 pb-1">
-          <span className="text-[0.7rem] font-medium tracking-wide text-muted-foreground uppercase">
-            {t("Queued")}
+    <section
+      ref={sectionRef}
+      aria-label={t("Queued turns")}
+      aria-busy={syncing}
+      className="mx-auto mb-1 flex w-full max-w-3xl flex-col rounded-xl border border-border/70 bg-surface-muted/40 px-2 py-1.5"
+    >
+      <div className="flex items-center gap-1.5 px-1 pb-1">
+        <span className="text-[0.7rem] font-medium tracking-wide text-muted-foreground uppercase">
+          {t("Queued")}
+        </span>
+        <Badge tone="info">{queuedTurns.length}</Badge>
+        {syncing || saved ? (
+          <span
+            role="status"
+            className="flex items-center gap-1 text-xs text-muted-foreground"
+          >
+            {syncing ? (
+              <>
+                <Spinner size="sm" className="shrink-0" />
+                {t("Saving order…")}
+              </>
+            ) : (
+              t("Order saved")
+            )}
           </span>
-          <Badge tone="info">{queuedTurns.length}</Badge>
-          {syncing || saved ? (
-            <span
-              role="status"
-              className="flex items-center gap-1 text-xs text-muted-foreground"
-            >
-              {syncing ? (
-                <>
-                  <Spinner size="sm" className="shrink-0" />
-                  {t("Saving order…")}
-                </>
-              ) : (
-                t("Order saved")
-              )}
-            </span>
-          ) : null}
-          {thread.queue_held ? (
-            <Button
-              size="sm"
-              variant="ghost"
-              className={cn(ROW_ACTION, "ml-auto")}
-              aria-label={t("Resume queue")}
-              title={t("Resume queue")}
-              onClick={() =>
-                onCommand({
-                  method: "queue_resume",
-                  thread_id: thread.thread_id,
-                })
-              }
-            >
-              <Play aria-hidden="true" className="size-3.5" />
+        ) : null}
+        {thread.queue_held ? (
+          <Button
+            size="sm"
+            variant="ghost"
+            className={cn(ROW_ACTION, "ml-auto")}
+            aria-label={t("Resume queue")}
+            title={t("Resume queue")}
+            onClick={() =>
+              onCommand({
+                method: "queue_resume",
+                thread_id: thread.thread_id,
+              })
+            }
+          >
+            <Play aria-hidden="true" className="size-3.5" />
+          </Button>
+        ) : null}
+      </div>
+
+      {orderError ? (
+        <div
+          role="alert"
+          className="mx-1 mb-1 flex items-center gap-2 rounded-md border border-danger/40 bg-danger/10 px-2 py-1 text-xs text-danger"
+        >
+          <span className="min-w-0 flex-1 truncate">
+            {t("Order not saved: {error}", { error: orderError })}
+          </span>
+          {lastAttempt ? (
+            <Button size="sm" variant="outline" onClick={retryOrder}>
+              {t("Retry")}
             </Button>
           ) : null}
         </div>
+      ) : null}
 
-        {orderError ? (
-          <div
-            role="alert"
-            className="mx-1 mb-1 flex items-center gap-2 rounded-md border border-danger/40 bg-danger/10 px-2 py-1 text-xs text-danger"
-          >
-            <span className="min-w-0 flex-1 truncate">
-              {t("Order not saved: {error}", { error: orderError })}
-            </span>
-            {lastAttempt ? (
-              <Button size="sm" variant="outline" onClick={retryOrder}>
-                {t("Retry")}
-              </Button>
-            ) : null}
-          </div>
-        ) : null}
-
-        <ul className={cn("flex flex-col", syncing && "opacity-60")}>
-          {displayedTurns.map((turn, index) => {
-            const editing = editingTurnId === turn.turn_id;
-            return (
-              <li
-                key={turn.turn_id}
-                tabIndex={editing ? -1 : 0}
-                data-queue-turn-id={turn.turn_id}
-                onKeyDown={(event) => {
-                  if (editing || syncing || !event.altKey) {
-                    return;
-                  }
-                  if (event.key !== "ArrowUp" && event.key !== "ArrowDown") {
-                    return;
-                  }
-                  const to = index + (event.key === "ArrowUp" ? -1 : 1);
-                  if (to < 0 || to >= displayedTurns.length) {
-                    return;
-                  }
-                  event.preventDefault();
-                  pendingFocusId.current = turn.turn_id;
-                  move(index, to);
-                }}
-                onDragOver={(event) => {
-                  if (!draggingId || syncing) {
-                    return;
-                  }
-                  event.preventDefault();
-                  event.dataTransfer.dropEffect = "move";
-                  if (draggingId === turn.turn_id) {
-                    setDropTarget(null);
-                    return;
-                  }
-                  const rect = event.currentTarget.getBoundingClientRect();
-                  const after = event.clientY > rect.top + rect.height / 2;
-                  setDropTarget((current) =>
-                    current?.turnId === turn.turn_id && current.after === after
-                      ? current
-                      : { turnId: turn.turn_id, after },
-                  );
-                }}
-                onDrop={(event) => {
-                  if (!draggingId || syncing) {
-                    return;
-                  }
-                  event.preventDefault();
-                  const rect = event.currentTarget.getBoundingClientRect();
-                  const after =
-                    dropTarget?.turnId === turn.turn_id
-                      ? dropTarget.after
-                      : event.clientY > rect.top + rect.height / 2;
-                  drop(turn.turn_id, after);
-                  setDraggingId(null);
+      <ul className={cn("flex flex-col", syncing && "opacity-60")}>
+        {displayedTurns.map((turn, index) => {
+          const editing = editingTurnId === turn.turn_id;
+          return (
+            <li
+              key={turn.turn_id}
+              tabIndex={editing ? -1 : 0}
+              data-queue-turn-id={turn.turn_id}
+              onKeyDown={(event) => {
+                if (
+                  editing ||
+                  syncing ||
+                  deleteTurnId === turn.turn_id ||
+                  !event.altKey
+                ) {
+                  return;
+                }
+                if (event.key !== "ArrowUp" && event.key !== "ArrowDown") {
+                  return;
+                }
+                const to = index + (event.key === "ArrowUp" ? -1 : 1);
+                if (to < 0 || to >= displayedTurns.length) {
+                  return;
+                }
+                event.preventDefault();
+                pendingFocusId.current = turn.turn_id;
+                move(index, to);
+              }}
+              onDragOver={(event) => {
+                if (!draggingId || syncing) {
+                  return;
+                }
+                event.preventDefault();
+                event.dataTransfer.dropEffect = "move";
+                if (draggingId === turn.turn_id) {
                   setDropTarget(null);
-                }}
-                className={cn(
-                  "group/queue-row relative flex flex-col gap-1 rounded-lg px-1 py-1 transition-colors hover:bg-surface-muted/60",
-                  "focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-focus",
-                  draggingId === turn.turn_id && "opacity-50",
-                  dropTarget?.turnId === turn.turn_id &&
-                    (dropTarget.after
-                      ? "after:absolute after:inset-x-1 after:-bottom-px after:h-0.5 after:rounded-full after:bg-accent"
-                      : "before:absolute before:inset-x-1 before:-top-px before:h-0.5 before:rounded-full before:bg-accent"),
-                )}
-              >
-                {editing ? (
-                  <div className="flex flex-col gap-1.5 py-0.5">
-                    <textarea
-                      aria-label={t("Queued message")}
-                      className={cn(
-                        "min-h-16 w-full resize-y rounded-lg border border-border/70 bg-surface/60 px-2.5 py-1.5 text-sm text-foreground transition-colors",
-                        "hover:border-border-strong",
-                        "focus-visible:border-accent focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
-                        "aria-invalid:border-danger aria-invalid:focus-visible:outline-danger",
-                        "disabled:cursor-not-allowed disabled:opacity-45",
-                      )}
-                      value={draft.text}
-                      onChange={(event) =>
-                        setDraft((current) => ({
-                          ...current,
-                          text: event.target.value,
-                        }))
-                      }
-                    />
-                    <div className="flex items-center gap-1">
-                      {onUploadAttachment ? (
-                        <>
-                          <input
-                            ref={fileInput}
-                            type="file"
-                            aria-label={t("Attach file to queued message")}
-                            className="sr-only"
-                            onChange={(event) =>
-                              void upload(event.target.files)
-                            }
-                          />
-                          <Button
-                            size="sm"
-                            variant="ghost"
-                            className={ROW_ACTION}
-                            aria-label={t("Add attachment")}
-                            title={t("Attach file")}
-                            onClick={() => fileInput.current?.click()}
-                          >
-                            <Paperclip
-                              aria-hidden="true"
-                              className="size-3.5"
-                            />
-                          </Button>
-                        </>
-                      ) : null}
-                      <div className="ml-auto flex items-center gap-1">
-                        <Button
-                          size="sm"
-                          variant="ghost"
-                          className={ROW_ACTION}
-                          disabled={saving}
-                          aria-label={t("Save")}
-                          title={t("Save")}
-                          onClick={() => void save(turn)}
-                        >
-                          <Check aria-hidden="true" className="size-3.5" />
-                        </Button>
-                        <Button
-                          size="sm"
-                          variant="ghost"
-                          className={ROW_ACTION}
-                          aria-label={t("Cancel editing")}
-                          title={t("Cancel editing")}
-                          onClick={stopEditing}
-                        >
-                          <X aria-hidden="true" className="size-3.5" />
-                        </Button>
-                      </div>
-                    </div>
-                    {draft.attachments.length > 0 && onGetAttachment ? (
-                      <div className="flex flex-wrap items-center gap-1">
-                        {draft.attachments.map((attachment) => (
-                          <AttachmentChip
-                            key={attachment.attachment_id}
-                            attachment={attachment}
-                            getBlob={onGetAttachment}
-                            onOpenAttachment={onOpenAttachment}
-                            onRemove={(target) =>
-                              setDraft((current) => ({
-                                ...current,
-                                attachments: current.attachments.filter(
-                                  (candidate) =>
-                                    candidate.attachment_id !==
-                                    target.attachment_id,
-                                ),
-                              }))
-                            }
-                          />
-                        ))}
-                      </div>
-                    ) : null}
-                    {saveError ? (
-                      <p className="text-xs text-danger" role="alert">
-                        {saveError}
-                      </p>
-                    ) : null}
-                    {uploadError ? (
-                      <p className="text-xs text-danger" role="alert">
-                        {uploadError}
-                      </p>
-                    ) : null}
-                  </div>
-                ) : (
-                  <div className="flex items-center gap-1.5">
-                    <span
-                      draggable={!editing && !syncing}
-                      onDragStart={(event) => {
-                        if (syncing) {
-                          event.preventDefault();
-                          return;
-                        }
-                        event.dataTransfer.setData("text/plain", turn.turn_id);
-                        event.dataTransfer.effectAllowed = "move";
-                        setDraggingId(turn.turn_id);
-                        setDropTarget(null);
-                      }}
-                      onDragEnd={() => {
-                        setDraggingId(null);
-                        setDropTarget(null);
-                      }}
-                      title={t("Drag to reorder")}
-                      aria-hidden="true"
-                      className="flex shrink-0 cursor-grab items-center text-muted-foreground active:cursor-grabbing"
+                  return;
+                }
+                const rect = event.currentTarget.getBoundingClientRect();
+                const after = event.clientY > rect.top + rect.height / 2;
+                setDropTarget((current) =>
+                  current?.turnId === turn.turn_id && current.after === after
+                    ? current
+                    : { turnId: turn.turn_id, after },
+                );
+              }}
+              onDrop={(event) => {
+                if (!draggingId || syncing) {
+                  return;
+                }
+                event.preventDefault();
+                const rect = event.currentTarget.getBoundingClientRect();
+                const after =
+                  dropTarget?.turnId === turn.turn_id
+                    ? dropTarget.after
+                    : event.clientY > rect.top + rect.height / 2;
+                drop(turn.turn_id, after);
+                setDraggingId(null);
+                setDropTarget(null);
+              }}
+              className={cn(
+                "group/queue-row relative flex flex-col gap-1 rounded-lg px-1 py-1 transition-colors hover:bg-surface-muted/60",
+                "focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-focus",
+                draggingId === turn.turn_id && "opacity-50",
+                dropTarget?.turnId === turn.turn_id &&
+                  (dropTarget.after
+                    ? "after:absolute after:inset-x-1 after:-bottom-px after:h-0.5 after:rounded-full after:bg-accent"
+                    : "before:absolute before:inset-x-1 before:-top-px before:h-0.5 before:rounded-full before:bg-accent"),
+              )}
+            >
+              {deleteTurnId === turn.turn_id ? (
+                <div className="flex min-w-0 flex-wrap items-center gap-1.5 py-0.5">
+                  <span className="min-w-0 flex-1 truncate text-xs text-foreground">
+                    {turn.user_message.text || t("Attachment-only message")}
+                  </span>
+                  <span className="shrink-0 text-xs text-danger">
+                    {t("Delete queued message?")}
+                  </span>
+                  <div className="ml-auto flex shrink-0 items-center gap-1">
+                    <Button
+                      ref={cancelDeleteRef}
+                      size="sm"
+                      variant="ghost"
+                      className="h-6 px-2 text-xs"
+                      onClick={() => setDeleteTurnId(null)}
                     >
-                      <GripVertical aria-hidden="true" className="size-3.5" />
-                    </span>
-                    <span className="min-w-0 flex-1 truncate text-xs text-foreground">
-                      {turn.user_message.text}
-                    </span>
-                    {onGetAttachment
-                      ? turn.user_message.attachments.map((id) => (
-                          <AttachmentChip
-                            key={id}
-                            attachment={
-                              known.get(id) ?? placeholderAttachment(id)
-                            }
-                            getBlob={onGetAttachment}
-                            onOpenAttachment={onOpenAttachment}
-                          />
-                        ))
-                      : null}
-                    <div className="flex shrink-0 items-center gap-0.5">
-                      {turn.user_message.text ? (
-                        <CopyButton
-                          text={turn.user_message.text}
-                          label={t("Copy queued message")}
-                          iconOnly
+                      {t("Cancel")}
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="danger"
+                      className="h-6 px-2 text-xs"
+                      onClick={() => {
+                        setDeleteTurnId(null);
+                        void onCommand({
+                          method: "queued_turn_cancel",
+                          thread_id: thread.thread_id,
+                          turn_id: turn.turn_id,
+                        });
+                      }}
+                    >
+                      {t("Delete message")}
+                    </Button>
+                  </div>
+                </div>
+              ) : editing ? (
+                <div className="flex flex-col gap-1.5 py-0.5">
+                  <textarea
+                    aria-label={t("Queued message")}
+                    className={cn(
+                      "min-h-16 w-full resize-y rounded-lg border border-border/70 bg-surface/60 px-2.5 py-1.5 text-sm text-foreground transition-colors",
+                      "hover:border-border-strong",
+                      "focus-visible:border-accent focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
+                      "aria-invalid:border-danger aria-invalid:focus-visible:outline-danger",
+                      "disabled:cursor-not-allowed disabled:opacity-45",
+                    )}
+                    value={draft.text}
+                    onChange={(event) =>
+                      setDraft((current) => ({
+                        ...current,
+                        text: event.target.value,
+                      }))
+                    }
+                  />
+                  <div className="flex items-center gap-1">
+                    {onUploadAttachment ? (
+                      <>
+                        <input
+                          ref={fileInput}
+                          type="file"
+                          aria-label={t("Attach file to queued message")}
+                          className="sr-only"
+                          onChange={(event) => void upload(event.target.files)}
+                        />
+                        <Button
+                          size="sm"
+                          variant="ghost"
                           className={ROW_ACTION}
-                        />
-                      ) : null}
+                          aria-label={t("Add attachment")}
+                          title={t("Attach file")}
+                          onClick={() => fileInput.current?.click()}
+                        >
+                          <Paperclip aria-hidden="true" className="size-3.5" />
+                        </Button>
+                      </>
+                    ) : null}
+                    <div className="ml-auto flex items-center gap-1">
                       <Button
                         size="sm"
                         variant="ghost"
                         className={ROW_ACTION}
-                        aria-label={t("Edit")}
-                        title={t("Edit")}
-                        onClick={() => startEditing(turn)}
+                        disabled={saving}
+                        aria-label={t("Save")}
+                        title={t("Save")}
+                        onClick={() => void save(turn)}
                       >
-                        <Pencil aria-hidden="true" className="size-3.5" />
+                        <Check aria-hidden="true" className="size-3.5" />
                       </Button>
-                      <div className="flex shrink-0 items-center gap-0.5 opacity-0 transition-opacity group-hover/queue-row:opacity-100 group-focus-within:opacity-100">
-                        {index > 0 ? (
-                          <Button
-                            size="sm"
-                            variant="ghost"
-                            className={ROW_ACTION}
-                            disabled={syncing}
-                            aria-label={t("Move up")}
-                            title={t("Move up")}
-                            onClick={() => move(index, index - 1)}
-                          >
-                            <ArrowUp aria-hidden="true" className="size-3.5" />
-                          </Button>
-                        ) : null}
-                        {index < displayedTurns.length - 1 ? (
-                          <Button
-                            size="sm"
-                            variant="ghost"
-                            className={ROW_ACTION}
-                            disabled={syncing}
-                            aria-label={t("Move down")}
-                            title={t("Move down")}
-                            onClick={() => move(index, index + 1)}
-                          >
-                            <ArrowDown
-                              aria-hidden="true"
-                              className="size-3.5"
-                            />
-                          </Button>
-                        ) : null}
-                      </div>
                       <Button
                         size="sm"
                         variant="ghost"
                         className={ROW_ACTION}
-                        aria-label={promoteLabel}
-                        title={promoteTitle}
-                        onClick={() =>
-                          onCommand({
-                            method: "queued_turn_promote_to_steer",
-                            thread_id: thread.thread_id,
-                            turn_id: turn.turn_id,
-                          })
-                        }
+                        aria-label={t("Cancel editing")}
+                        title={t("Cancel editing")}
+                        onClick={stopEditing}
                       >
-                        <CornerRightUp
-                          aria-hidden="true"
-                          className="size-3.5"
-                        />
-                      </Button>
-                      <Button
-                        size="sm"
-                        variant="ghost"
-                        className={cn(ROW_ACTION, "hover:text-danger")}
-                        aria-label={t("Delete")}
-                        title={t("Delete queued message")}
-                        onClick={() => setDeleteTurnId(turn.turn_id)}
-                      >
-                        <Trash2 aria-hidden="true" className="size-3.5" />
+                        <X aria-hidden="true" className="size-3.5" />
                       </Button>
                     </div>
                   </div>
-                )}
-              </li>
-            );
-          })}
-        </ul>
-      </section>
-      <Dialog
-        open={deleteTarget !== null}
-        onOpenChange={(open) => {
-          if (!open) {
-            setDeleteTurnId(null);
-          }
-        }}
-        title={t("Delete queued message")}
-        description={t(
-          "This message is still waiting in the queue. Deleting it will not send it, and this cannot be undone.",
-        )}
-      >
-        {deleteTarget ? (
-          <>
-            <p className="max-h-24 overflow-y-auto break-words whitespace-pre-wrap rounded-md border border-border bg-surface/60 px-2 py-1.5 text-xs text-foreground">
-              {deleteTarget.user_message.text}
-            </p>
-            <div className="mt-3 flex justify-end gap-1.5">
-              <Button
-                size="sm"
-                variant="outline"
-                onClick={() => setDeleteTurnId(null)}
-              >
-                {t("Cancel")}
-              </Button>
-              <Button
-                size="sm"
-                variant="danger"
-                onClick={() => {
-                  setDeleteTurnId(null);
-                  void onCommand({
-                    method: "queued_turn_cancel",
-                    thread_id: thread.thread_id,
-                    turn_id: deleteTarget.turn_id,
-                  });
-                }}
-              >
-                {t("Delete message")}
-              </Button>
-            </div>
-          </>
-        ) : null}
-      </Dialog>
-    </>
+                  {draft.attachments.length > 0 && onGetAttachment ? (
+                    <div className="flex flex-wrap items-center gap-1">
+                      {draft.attachments.map((attachment) => (
+                        <AttachmentChip
+                          key={attachment.attachment_id}
+                          attachment={attachment}
+                          getBlob={onGetAttachment}
+                          onOpenAttachment={onOpenAttachment}
+                          onRemove={(target) =>
+                            setDraft((current) => ({
+                              ...current,
+                              attachments: current.attachments.filter(
+                                (candidate) =>
+                                  candidate.attachment_id !==
+                                  target.attachment_id,
+                              ),
+                            }))
+                          }
+                        />
+                      ))}
+                    </div>
+                  ) : null}
+                  {saveError ? (
+                    <p className="text-xs text-danger" role="alert">
+                      {saveError}
+                    </p>
+                  ) : null}
+                  {uploadError ? (
+                    <p className="text-xs text-danger" role="alert">
+                      {uploadError}
+                    </p>
+                  ) : null}
+                </div>
+              ) : (
+                <div className="flex items-center gap-1.5">
+                  <span
+                    draggable={!editing && !syncing}
+                    onDragStart={(event) => {
+                      if (syncing) {
+                        event.preventDefault();
+                        return;
+                      }
+                      event.dataTransfer.setData("text/plain", turn.turn_id);
+                      event.dataTransfer.effectAllowed = "move";
+                      setDraggingId(turn.turn_id);
+                      setDropTarget(null);
+                    }}
+                    onDragEnd={() => {
+                      setDraggingId(null);
+                      setDropTarget(null);
+                    }}
+                    title={t("Drag to reorder")}
+                    aria-hidden="true"
+                    className="flex shrink-0 cursor-grab items-center text-muted-foreground active:cursor-grabbing"
+                  >
+                    <GripVertical aria-hidden="true" className="size-3.5" />
+                  </span>
+                  <span className="min-w-0 flex-1 truncate text-xs text-foreground">
+                    {turn.user_message.text}
+                  </span>
+                  {onGetAttachment
+                    ? turn.user_message.attachments.map((id) => (
+                        <AttachmentChip
+                          key={id}
+                          attachment={
+                            known.get(id) ?? placeholderAttachment(id)
+                          }
+                          getBlob={onGetAttachment}
+                          onOpenAttachment={onOpenAttachment}
+                        />
+                      ))
+                    : null}
+                  <div className="flex shrink-0 items-center gap-0.5">
+                    {turn.user_message.text ? (
+                      <CopyButton
+                        text={turn.user_message.text}
+                        label={t("Copy queued message")}
+                        iconOnly
+                        className={ROW_ACTION}
+                      />
+                    ) : null}
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      className={ROW_ACTION}
+                      aria-label={t("Edit")}
+                      title={t("Edit")}
+                      onClick={() => startEditing(turn)}
+                    >
+                      <Pencil aria-hidden="true" className="size-3.5" />
+                    </Button>
+                    <div className="flex shrink-0 items-center gap-0.5 opacity-0 transition-opacity group-hover/queue-row:opacity-100 group-focus-within:opacity-100">
+                      {index > 0 ? (
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          className={ROW_ACTION}
+                          disabled={syncing}
+                          aria-label={t("Move up")}
+                          title={t("Move up")}
+                          onClick={() => move(index, index - 1)}
+                        >
+                          <ArrowUp aria-hidden="true" className="size-3.5" />
+                        </Button>
+                      ) : null}
+                      {index < displayedTurns.length - 1 ? (
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          className={ROW_ACTION}
+                          disabled={syncing}
+                          aria-label={t("Move down")}
+                          title={t("Move down")}
+                          onClick={() => move(index, index + 1)}
+                        >
+                          <ArrowDown aria-hidden="true" className="size-3.5" />
+                        </Button>
+                      ) : null}
+                    </div>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      className={ROW_ACTION}
+                      aria-label={promoteLabel}
+                      title={promoteTitle}
+                      onClick={() =>
+                        onCommand({
+                          method: "queued_turn_promote_to_steer",
+                          thread_id: thread.thread_id,
+                          turn_id: turn.turn_id,
+                        })
+                      }
+                    >
+                      <CornerRightUp aria-hidden="true" className="size-3.5" />
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      className={cn(ROW_ACTION, "hover:text-danger")}
+                      aria-label={t("Delete")}
+                      title={t("Delete queued message")}
+                      onClick={() => setDeleteTurnId(turn.turn_id)}
+                    >
+                      <Trash2 aria-hidden="true" className="size-3.5" />
+                    </Button>
+                  </div>
+                </div>
+              )}
+            </li>
+          );
+        })}
+      </ul>
+    </section>
   );
 }

@@ -55,6 +55,7 @@ export const zhThreadTimeline: Record<string, string> = {
   Delete: "删除",
   "Delete message": "删除消息",
   "Delete queued message": "删除排队消息",
+  "Delete queued message?": "删除排队消息？",
   "Describe the task below and the agent will work in this project.":
     "在下方描述任务，代理将在此项目中工作。",
   "Details come from the failure record persisted by the host.":
