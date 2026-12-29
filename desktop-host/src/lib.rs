@@ -2,8 +2,10 @@
 //!
 //! The sidecar binary runs the same embedded local Braid server the headless CLI runs, holds its
 //! loopback endpoint and in-memory credential in process, and exposes a stdin/stdout NDJSON
-//! control channel to the Electron shell. Persistence, authentication, provider dispatch and the
-//! wire protocol all stay in the shared crates.
+//! control channel to the Electron shell. During a desktop update the shell detaches the sidecar,
+//! which stays alive without a client until the replacement Electron process reattaches over its
+//! owner-only loopback control port. Persistence, authentication, provider dispatch and the wire
+//! protocol all stay in the shared crates.
 
 pub mod commands;
 pub mod control;
@@ -680,7 +682,9 @@ fn host_descriptor(
 }
 
 /// Run the sidecar: initialize logging and preferences, start the embedded host, announce the
-/// ready handshake and serve the stdio control channel until shutdown, stdin EOF or a signal.
+/// ready handshake and serve the stdio control channel until shutdown, stdin EOF or a signal. A
+/// sidecar detached for an application update keeps running across stdin EOF until the replacement
+/// desktop process reattaches (and later shuts it down), or a signal stops it.
 pub async fn run() -> std::result::Result<(), String> {
     let data_dir = default_data_dir();
     if let Err(error) = logging::init_for_data_dir(&data_dir) {

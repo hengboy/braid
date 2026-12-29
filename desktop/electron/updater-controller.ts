@@ -22,8 +22,10 @@ export type DesktopUpdaterOptions = {
     message: string,
     detail?: string,
   ) => void;
-  /** Stop the sidecar and allow the pending quit through the guard. */
-  prepareQuit: () => Promise<void>;
+  /** Keep the sidecar alive and allow the pending quit through the guard. */
+  prepareInstall: () => Promise<void>;
+  /** Restore the shell quit guard when the updater rejects the install. */
+  restoreQuitState?: () => void;
   onProgress?: (progress: AppUpdateProgress) => void;
 };
 
@@ -37,7 +39,7 @@ function errorMessage(error: unknown): string {
  * electron-updater wrapper implementing the release update state machine:
  * check -> available -> download -> restart. autoDownload and
  * autoInstallOnAppQuit stay false; installation only happens from the user's
- * restart action after the sidecar has been stopped.
+ * restart action after the sidecar is detached and kept alive for the next desktop process.
  */
 export class DesktopUpdater {
   private readonly options: DesktopUpdaterOptions;
@@ -163,10 +165,11 @@ export class DesktopUpdater {
     }
     this.installing = true;
     try {
-      await this.options.prepareQuit();
+      await this.options.prepareInstall();
       this.updater().quitAndInstall(false, true);
     } catch (error) {
       this.installing = false;
+      this.options.restoreQuitState?.();
       throw error;
     }
   }

@@ -137,6 +137,7 @@ async function start(): Promise<void> {
   const client = new SidecarClient({
     binaryPath: sidecarBinaryPath(),
     env: buildSidecarEnv(),
+    dataDir: dataDir(),
     onLog: (line) => process.stderr.write(`[braid-desktop-host] ${line}\n`),
   });
   sidecar = client;
@@ -275,9 +276,14 @@ async function start(): Promise<void> {
     log: (level, message, detail) => {
       void client.logWebview(level, message, detail).catch(() => undefined);
     },
-    prepareQuit: async () => {
+    prepareInstall: async () => {
+      await client.detachForUpdate();
       quitState = "installing";
-      await stopSidecar();
+    },
+    restoreQuitState: () => {
+      if (quitState === "installing") {
+        quitState = "idle";
+      }
     },
     onProgress: (progress) => {
       if (!win.isDestroyed()) {
@@ -464,6 +470,11 @@ app.on("window-all-closed", () => {
 });
 
 app.on("will-quit", () => {
+  if (quitState === "installing") {
+    // The updater replaces the desktop app; the detached sidecar keeps serving work.
+    tray?.dispose();
+    return;
+  }
   pushingShutdown();
 });
 

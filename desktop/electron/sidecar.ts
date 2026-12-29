@@ -1,5 +1,8 @@
 import { type ChildProcessWithoutNullStreams, spawn } from "node:child_process";
 import { EventEmitter } from "node:events";
+import fs from "node:fs";
+import net from "node:net";
+import path from "node:path";
 import type {
   ApprovalOpenTarget,
   DesktopEnvironmentWire,
@@ -16,25 +19,65 @@ type Pending = {
   timer: ReturnType<typeof setTimeout>;
 };
 
+type AttachInfo = {
+  version: number;
+  pid: number;
+  port: number;
+  attach_token: string;
+};
+
 const STARTUP_TIMEOUT_MS = 30_000;
 const REQUEST_TIMEOUT_MS = 15_000;
+const ATTACH_TIMEOUT_MS = 3_000;
+const ATTACH_FILE_NAME = "desktop-host-attach.json";
 
 export type SidecarOptions = {
   binaryPath: string;
   env?: NodeJS.ProcessEnv;
   onLog?: (line: string) => void;
+  /** Host data directory containing the detached-update attach record. */
+  dataDir?: string;
 };
+
+function readAttachInfo(dataDir: string | undefined): AttachInfo | null {
+  if (!dataDir) {
+    return null;
+  }
+  try {
+    const raw = fs.readFileSync(path.join(dataDir, ATTACH_FILE_NAME), "utf8");
+    const value = JSON.parse(raw) as Partial<AttachInfo>;
+    if (
+      value.version !== 1 ||
+      typeof value.pid !== "number" ||
+      typeof value.port !== "number" ||
+      !Number.isInteger(value.port) ||
+      value.port < 1 ||
+      value.port > 65535 ||
+      typeof value.attach_token !== "string" ||
+      value.attach_token.length === 0
+    ) {
+      return null;
+    }
+    return value as AttachInfo;
+  } catch {
+    return null;
+  }
+}
 
 /**
  * NDJSON control client for `braid-desktop-host`.
  *
- * stdout carries protocol lines only; stderr and protocol diagnostics go to
- * `onLog`. Any unexpected exit rejects pending requests and emits
+ * A freshly spawned sidecar speaks over stdin/stdout. When a desktop update
+ * detached the previous sidecar, the shell instead attaches to its authenticated
+ * loopback control port so the embedded host and its running turns never stop.
+ * Any unexpected transport exit rejects pending requests and emits
  * `unexpected-exit` so the shell can report a recoverable fatal state.
  */
 export class SidecarClient extends EventEmitter {
   private readonly options: SidecarOptions;
   private child: ChildProcessWithoutNullStreams | null = null;
+  private socket: net.Socket | null = null;
+  private transport: "child" | "socket" | null = null;
   private readyInfo: SidecarReady | null = null;
   private buffer = "";
   private pending = new Map<string, Pending>();
@@ -54,13 +97,154 @@ export class SidecarClient extends EventEmitter {
     return this.readyInfo;
   }
 
-  start(): Promise<SidecarReady> {
-    if (this.child) {
+  async start(): Promise<SidecarReady> {
+    if (this.child || this.socket) {
       return Promise.reject(new Error("sidecar already started"));
     }
     if (this.readyInfo) {
       return Promise.resolve(this.readyInfo);
     }
+    const attached = await this.tryAttach();
+    if (attached) {
+      return attached;
+    }
+    return this.spawnChild();
+  }
+
+  private clearAttachInfo(): void {
+    if (!this.options.dataDir) {
+      return;
+    }
+    try {
+      fs.rmSync(path.join(this.options.dataDir, ATTACH_FILE_NAME), {
+        force: true,
+      });
+    } catch {
+      // A stale attach record is best-effort cleanup.
+    }
+  }
+
+  private tryAttach(): Promise<SidecarReady | null> {
+    const info = readAttachInfo(this.options.dataDir);
+    if (!info) {
+      return Promise.resolve(null);
+    }
+    return new Promise<SidecarReady | null>((resolve) => {
+      let settled = false;
+      let buffer = "";
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      const id = this.nextId;
+      this.nextId += 1;
+      const socket = net.createConnection({
+        host: "127.0.0.1",
+        port: info.port,
+      });
+      socket.setEncoding("utf8");
+      const finish = (ready: SidecarReady | null) => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        if (timer) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        socket.removeListener("connect", onConnect);
+        socket.removeListener("data", onData);
+        socket.removeListener("error", onError);
+        socket.removeListener("close", onClose);
+        if (!ready) {
+          socket.destroy();
+          this.clearAttachInfo();
+          resolve(null);
+          return;
+        }
+        this.socket = socket;
+        this.transport = "socket";
+        this.buffer = "";
+        this.readyInfo = ready;
+        this.exitPromise = new Promise<void>((resolveExit) => {
+          socket.once("close", () => resolveExit());
+        });
+        socket.on("data", (chunk: string | Buffer) => {
+          this.consume(
+            typeof chunk === "string" ? chunk : chunk.toString("utf8"),
+          );
+        });
+        socket.on("error", (error) => {
+          this.options.onLog?.(
+            `sidecar control connection error: ${error.message}`,
+          );
+        });
+        socket.on("close", () => this.handleSocketClose());
+        const remaining = buffer;
+        buffer = "";
+        if (remaining.length > 0) {
+          this.consume(remaining);
+        }
+        resolve(ready);
+      };
+      const onConnect = () => {
+        socket.write(
+          `${JSON.stringify({
+            id,
+            command: "attach",
+            attach_token: info.attach_token,
+          })}\n`,
+          (error) => {
+            if (error) {
+              finish(null);
+            }
+          },
+        );
+      };
+      const onData = (chunk: string | Buffer) => {
+        buffer += typeof chunk === "string" ? chunk : chunk.toString("utf8");
+        const newline = buffer.indexOf("\n");
+        if (newline === -1) {
+          return;
+        }
+        const line = buffer.slice(0, newline).trim();
+        buffer = buffer.slice(newline + 1);
+        if (line.length === 0) {
+          return;
+        }
+        let value: Record<string, unknown>;
+        try {
+          value = JSON.parse(line) as Record<string, unknown>;
+        } catch {
+          finish(null);
+          return;
+        }
+        if (String(value.id) !== String(id) || value.ok !== true) {
+          finish(null);
+          return;
+        }
+        const ready = value.result as unknown as SidecarReady;
+        if (
+          ready?.type !== "ready" ||
+          !ready.endpoint ||
+          !ready.descriptor ||
+          !ready.desktop_environment ||
+          !ready.desktop_preferences
+        ) {
+          finish(null);
+          return;
+        }
+        finish(ready);
+      };
+      const onError = () => finish(null);
+      const onClose = () => finish(null);
+      timer = setTimeout(() => finish(null), ATTACH_TIMEOUT_MS);
+      socket.on("connect", onConnect);
+      socket.on("data", onData);
+      socket.on("error", onError);
+      socket.on("close", onClose);
+    });
+  }
+
+  private spawnChild(): Promise<SidecarReady> {
+    this.stopping = false;
     return new Promise<SidecarReady>((resolve, reject) => {
       this.readyResolve = resolve;
       this.readyReject = reject;
@@ -70,9 +254,14 @@ export class SidecarClient extends EventEmitter {
         env: this.options.env ?? process.env,
       });
       this.child = child;
+      this.transport = "child";
       this.exitPromise = new Promise<void>((resolveExit) => {
         child.on("exit", (code, signal) => {
-          this.handleExit(code, signal);
+          this.handleExit(
+            new Error(
+              `desktop host sidecar exited (code ${code ?? "null"}, signal ${signal ?? "none"})`,
+            ),
+          );
           resolveExit();
         });
       });
@@ -186,27 +375,51 @@ export class SidecarClient extends EventEmitter {
     }
   }
 
-  private handleExit(code: number | null, signal: NodeJS.Signals | null): void {
-    const error = new Error(
-      `desktop host sidecar exited (code ${code ?? "null"}, signal ${signal ?? "none"})`,
-    );
+  private handleExit(error: Error): void {
+    const wasReady = this.readyInfo !== null;
     this.child = null;
+    this.socket = null;
+    this.transport = null;
     this.failReady(error);
     for (const pending of this.pending.values()) {
       clearTimeout(pending.timer);
       pending.reject(error);
     }
     this.pending.clear();
-    if (!this.stopping) {
+    if (!this.stopping && wasReady) {
       this.emit("unexpected-exit", error);
     }
+  }
+
+  private handleSocketClose(): void {
+    this.handleExit(new Error("desktop host sidecar connection closed"));
+  }
+
+  private rejectPending(id: string, error: Error): void {
+    const pending = this.pending.get(id);
+    if (!pending) {
+      return;
+    }
+    this.pending.delete(id);
+    clearTimeout(pending.timer);
+    pending.reject(error);
+  }
+
+  private isRunning(): boolean {
+    if (this.transport === "socket") {
+      return this.socket !== null && !this.socket.destroyed;
+    }
+    if (this.transport === "child") {
+      return this.child !== null && this.child.exitCode === null;
+    }
+    return false;
   }
 
   request<T>(
     command: string,
     fields: Record<string, unknown> = {},
   ): Promise<T> {
-    if (!this.child || this.child.exitCode !== null) {
+    if (!this.isRunning()) {
       return Promise.reject(new Error("desktop host sidecar is not running"));
     }
     const id = this.nextId;
@@ -222,16 +435,26 @@ export class SidecarClient extends EventEmitter {
         timer,
       });
       const line = `${JSON.stringify({ id, command, ...fields })}\n`;
-      this.child?.stdin.write(line, (error) => {
-        if (error) {
-          const pending = this.pending.get(String(id));
-          if (pending) {
-            this.pending.delete(String(id));
-            clearTimeout(pending.timer);
-            pending.reject(error);
+      const onWriteError = (error: Error) =>
+        this.rejectPending(String(id), error);
+      if (this.socket && !this.socket.destroyed) {
+        this.socket.write(line, (error) => {
+          if (error) {
+            onWriteError(error);
           }
-        }
-      });
+        });
+      } else if (this.child && this.child.exitCode === null) {
+        this.child.stdin.write(line, (error) => {
+          if (error) {
+            onWriteError(error);
+          }
+        });
+      } else {
+        this.rejectPending(
+          String(id),
+          new Error("desktop host sidecar is not running"),
+        );
+      }
     });
   }
 
@@ -271,9 +494,14 @@ export class SidecarClient extends EventEmitter {
     return this.request<void>("set_window_focused", { focused });
   }
 
+  /** Keep the sidecar alive across the desktop restart that installs an update. */
+  detachForUpdate(): Promise<void> {
+    return this.request<void>("detach_for_update");
+  }
+
   /** Ask the sidecar to stop, close stdin and wait for exit, then kill. */
   async shutdown(): Promise<void> {
-    if (!this.child) {
+    if (!this.child && !this.socket) {
       return;
     }
     this.stopping = true;
@@ -298,19 +526,29 @@ export class SidecarClient extends EventEmitter {
       exited.then(() => "exited" as const),
       timeout,
     ]);
-    if (result === "timeout" && this.child) {
-      this.child.kill("SIGTERM");
-      const afterTerm = await Promise.race([
-        this.exitPromise ?? Promise.resolve(),
-        new Promise<"timeout">((resolve) =>
-          setTimeout(() => resolve("timeout"), 1_500),
-        ),
-      ]);
-      if (afterTerm === "timeout") {
-        this.child?.kill("SIGKILL");
+    if (result === "timeout") {
+      if (this.child) {
+        this.child.kill("SIGTERM");
+        const afterTerm = await Promise.race([
+          this.exitPromise ?? Promise.resolve(),
+          new Promise<"timeout">((resolve) =>
+            setTimeout(() => resolve("timeout"), 1_500),
+          ),
+        ]);
+        if (afterTerm === "timeout") {
+          this.child?.kill("SIGKILL");
+        }
+      } else if (this.socket) {
+        this.socket.destroy();
+        await Promise.race([
+          this.exitPromise ?? Promise.resolve(),
+          new Promise<void>((resolve) => setTimeout(resolve, 1_000)),
+        ]);
       }
     }
     this.child = null;
+    this.socket = null;
+    this.transport = null;
   }
 }
 
