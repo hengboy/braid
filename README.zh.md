@@ -230,10 +230,12 @@ role/run 线协议与数据库命名以及旧的 role 提及语法全部移除�
   运行中 Worker steer 或对终态 Worker 发送 follow-up；行内提及仍作为普通 Main Session 消息处理，
   行内 worker 引用并入 `upstream_worker_ids`。Task Packet 抽屉默认折叠在撰写器上方，按需展开并通过
   共享 Escape 层关闭。
-- **隔离、评审与验证。** 权限矩阵由 Agent 能力与会话权限上限共同决定：`scout` 与 `reviewer` 始终只读，
-  `implementer` 在 Supervised 与 `AutoAcceptEdits` 下解析为 `isolated_write`（仅在会话授予时映射为
-  `auto_write`/`full_access`），子 Worker 权限再按父级钳制。`@reviewer` 通过
-  `workspace_from_worker_id` 只读挂载未合并的隔离 Worker worktree，并在提示中附带确定性的
+- **隔离、评审与验证。** 团队 Agent 默认继承主会话权限模式：`FullAccess` 下 `scout`、`reviewer`、
+  `implementer`、自定义 Agent 以及全部 playbook 阶段都获得 `full_access`；Supervised 下
+  `scout`/`reviewer` 默认只读、`implementer` 解析为 `isolated_write`，`AutoAcceptEdits` 默认
+  `isolated_write`，`Auto` 默认 `auto_write`，子 Worker 权限再按父级钳制。Worker 派发与 playbook
+  启动都会把调用方的 `permission_mode` 持久化到线程，因此 playbook 阶段 Worker 继承同一权限模式。
+  `@reviewer` 通过 `workspace_from_worker_id` 只读挂载未合并的隔离 Worker worktree，并在提示中附带确定性的
   `git diff --stat` 基线；Worker 完成时回填 `changed_files`、解析结构化 `VERDICT:`
   （`approved`、`changes_requested`、`blocked`、`gap`、`done`），并由宿主执行验证命令，记录真实退出码
   与有界输出预览。

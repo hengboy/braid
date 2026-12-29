@@ -651,6 +651,7 @@ export function useProjectActions(input: {
           playbook_id: dispatch.playbookId,
           parent_turn_id: null,
           goal: dispatch.goal,
+          permission_mode: permissionMode,
         });
         if (isRejectedCommandResult(result)) {
           setCommandError(

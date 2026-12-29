@@ -22,7 +22,9 @@ use braid_core::ports::{
 use braid_core::runtime::{Runtime, RuntimeConfig, RuntimeHandle, RuntimePorts};
 use braid_core::storage::{Storage, StorageConfig};
 use braid_core::testing::{MockProvider, MockRegistry, MockTurnScript};
-use braid_protocol::agent_team::{AgentTeamWorkerStatus, AgentTeamWorktreeMergeState};
+use braid_protocol::agent_team::{
+    AgentTeamPermissionPolicy, AgentTeamWorkerStatus, AgentTeamWorktreeMergeState,
+};
 use braid_protocol::domain::{InteractionMode, PermissionMode};
 use braid_protocol::error::ErrorCode;
 use braid_protocol::host::ProviderCapabilities;
@@ -649,6 +651,165 @@ async fn agent_team_playbook_tools_start_and_cancel_a_run() {
         cancelled["structuredContent"]["run"]["status"],
         json!("cancelled")
     );
+}
+
+#[tokio::test]
+async fn agent_team_mcp_spawn_inherits_main_session_permission_mode() {
+    let rig = Rig::new().await;
+    let token = rig.issue_token(Some("turn-full"), false).await;
+    rig.provider.queue_turn(MockTurnScript::default());
+    rig.provider.queue_turn(MockTurnScript::default());
+
+    let spawned = call_tool(
+        &rig,
+        &token,
+        "agent_team_spawn",
+        json!({
+            "permission_mode": "full_access",
+            "targets": [{
+                "agent_id": "scout",
+                "provider": "alpha",
+                "model": "model-a",
+                "goal": "inspect without approval prompts"
+            }]
+        }),
+    )
+    .await;
+    assert_eq!(spawned["isError"], json!(false), "{spawned}");
+    let first = &spawned["structuredContent"]["workers"][0];
+    let first_id = first["worker_id"].as_str().expect("worker id").to_owned();
+    assert_eq!(first["permission_policy"], json!("full_access"));
+    let stored = rig
+        .storage
+        .get_thread(&rig.thread_id)
+        .await
+        .expect("thread lookup")
+        .expect("thread");
+    assert_eq!(stored.permission_mode, PermissionMode::FullAccess);
+    let finished = rig
+        .runtime
+        .wait_agent_team_workers(
+            &rig.thread_id,
+            std::slice::from_ref(&first_id),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("worker terminal");
+    assert_eq!(finished[0].status, AgentTeamWorkerStatus::Completed);
+
+    let inherited = call_tool(
+        &rig,
+        &token,
+        "agent_team_spawn",
+        json!({
+            "targets": [{
+                "agent_id": "reviewer",
+                "provider": "alpha",
+                "model": "model-a",
+                "goal": "review without approval prompts"
+            }]
+        }),
+    )
+    .await;
+    assert_eq!(inherited["isError"], json!(false), "{inherited}");
+    let second = &inherited["structuredContent"]["workers"][0];
+    let second_id = second["worker_id"].as_str().expect("worker id").to_owned();
+    assert_eq!(
+        second["permission_policy"],
+        json!("full_access"),
+        "a target without permission_policy must inherit the thread session mode"
+    );
+    let finished = rig
+        .runtime
+        .wait_agent_team_workers(
+            &rig.thread_id,
+            std::slice::from_ref(&second_id),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("worker terminal");
+    assert_eq!(finished[0].status, AgentTeamWorkerStatus::Completed);
+
+    let contexts = rig.provider.contexts();
+    for worker_id in [&first_id, &second_id] {
+        let context = contexts
+            .iter()
+            .find(|context| &context.turn_id == worker_id)
+            .expect("worker context");
+        assert_eq!(context.permission_mode, PermissionMode::FullAccess);
+    }
+}
+
+#[tokio::test]
+async fn agent_team_mcp_playbook_inherits_main_session_permission_mode() {
+    let rig = Rig::new().await;
+    let token = rig.issue_token(Some("turn-playbook-full"), false).await;
+    rig.provider.queue_turn(MockTurnScript::default());
+    let started = call_tool(
+        &rig,
+        &token,
+        "agent_team_start_playbook",
+        json!({
+            "playbook_id": "review-gate",
+            "goal": "review without approval prompts",
+            "permission_mode": "full_access"
+        }),
+    )
+    .await;
+    assert_eq!(started["isError"], json!(false), "{started}");
+    let stored = rig
+        .storage
+        .get_thread(&rig.thread_id)
+        .await
+        .expect("thread lookup")
+        .expect("thread");
+    assert_eq!(stored.permission_mode, PermissionMode::FullAccess);
+    assert!(
+        wait_until(|| {
+            let storage = rig.storage.clone();
+            let thread_id = rig.thread_id.clone();
+            async move {
+                storage
+                    .list_agent_team_workers(&thread_id)
+                    .await
+                    .map(|workers| !workers.is_empty())
+                    .unwrap_or(false)
+            }
+        })
+        .await,
+        "playbook stage worker should be created"
+    );
+    let workers = rig
+        .storage
+        .list_agent_team_workers(&rig.thread_id)
+        .await
+        .expect("workers");
+    let worker = workers.first().expect("playbook stage worker");
+    assert_eq!(
+        worker.permission_policy,
+        AgentTeamPermissionPolicy::FullAccess
+    );
+    let worker_id = worker.worker_id.clone();
+    assert!(
+        wait_until(|| {
+            let provider = rig.provider.clone();
+            let worker_id = worker_id.clone();
+            async move {
+                provider
+                    .contexts()
+                    .iter()
+                    .any(|context| context.turn_id == worker_id)
+            }
+        })
+        .await,
+        "playbook stage worker context should be recorded"
+    );
+    let contexts = rig.provider.contexts();
+    let context = contexts
+        .iter()
+        .find(|context| context.turn_id == worker_id)
+        .expect("playbook worker context");
+    assert_eq!(context.permission_mode, PermissionMode::FullAccess);
 }
 
 #[tokio::test]

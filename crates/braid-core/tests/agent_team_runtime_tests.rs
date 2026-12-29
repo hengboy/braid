@@ -768,8 +768,8 @@ async fn role_runs_inherit_session_permission_mode() {
     let run = spawn_result(&response).workers.remove(0);
     assert_eq!(
         run.permission_policy,
-        AgentTeamPermissionPolicy::ReadOnly,
-        "scout stays read-only even in a full-access session"
+        AgentTeamPermissionPolicy::FullAccess,
+        "scout inherits full_access from a full-access session"
     );
     let stored_thread = rig
         .storage
@@ -794,8 +794,51 @@ async fn role_runs_inherit_session_permission_mode() {
         .iter()
         .find(|context| context.turn_id == run.worker_id)
         .expect("full-access worker context");
-    assert_eq!(context.permission_mode, PermissionMode::Supervised);
+    assert_eq!(context.permission_mode, PermissionMode::FullAccess);
     assert!(context.agent_team_leaf);
+
+    alpha.queue_turn(MockTurnScript::default());
+    let response = rig
+        .submit(
+            "spawn-full-access-reviewer",
+            Command::AgentTeamWorkerSpawn(AgentTeamWorkerSpawnParams {
+                thread_id: rig.thread_id.clone(),
+                parent_turn_id: None,
+                trigger_source: AgentTeamTriggerSource::UserMention,
+                permission_mode: Some(PermissionMode::FullAccess),
+                targets: vec![target(
+                    Some("reviewer"),
+                    Some("alpha"),
+                    Some("m"),
+                    None,
+                    "review without approval prompts",
+                )],
+            }),
+        )
+        .await;
+    assert_eq!(response.status, CommandStatus::Accepted);
+    let reviewer = spawn_result(&response).workers.remove(0);
+    assert_eq!(
+        reviewer.permission_policy,
+        AgentTeamPermissionPolicy::FullAccess,
+        "reviewer inherits full_access from a full-access session"
+    );
+    let finished = rig
+        .handle
+        .wait_agent_team_workers(
+            &rig.thread_id,
+            std::slice::from_ref(&reviewer.worker_id),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("full-access reviewer run finishes");
+    assert_eq!(finished[0].status, AgentTeamWorkerStatus::Completed);
+    let contexts = alpha.contexts();
+    let reviewer_context = contexts
+        .iter()
+        .find(|context| context.turn_id == reviewer.worker_id)
+        .expect("full-access reviewer context");
+    assert_eq!(reviewer_context.permission_mode, PermissionMode::FullAccess);
 
     alpha.queue_turn(MockTurnScript::default());
     let response = rig

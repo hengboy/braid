@@ -16,7 +16,7 @@
       "releases": [
         {
           "version": "1.1.0",
-          "contentHash": "b710d5d625945b9ee23466bacc4940441ba1ba368a91d6885570b34463e4922c",
+          "contentHash": "f6e12eb1f0903cfafc69f4fb66f88e4b60309fca1bfe0202b5d05b4e57fba564",
           "execution": "sidecar",
           "minimumBraid": "0.1.0",
           "changelog": "Add Team Agents, Playbooks, heterogeneous routing, three-tab settings and declarative settings command.",

@@ -274,14 +274,17 @@ compatibility shim; migration `0042_agent_team_v5.sql` renames the profile/worke
   Main Session messages with worker references folded into `upstream_worker_ids`. The Task Packet
   drawer sits collapsed above the composer, expands on demand and dismisses through the shared
   Escape layer.
-- **Isolation, review and verification.** The permission matrix combines Agent capability with the
-  session permission ceiling: `scout` and `reviewer` are always read-only, `implementer` resolves to
-  `isolated_write` under Supervised and `AutoAcceptEdits` (and `auto_write`/`full_access` only when
-  the session grants them), and child workers clamp to their parent. `@reviewer` mounts an unmerged
-  isolated worker worktree read-only via `workspace_from_worker_id` and receives the deterministic
-  `git diff --stat` baseline; worker completions backfill `changed_files`, parse a structured
-  `VERDICT:` (`approved`, `changes_requested`, `blocked`, `gap`, `done`) and run host-executed
-  verification commands with real exit codes and bounded output previews.
+- **Isolation, review and verification.** Team Agents inherit the Main Session permission mode by
+  default: `FullAccess` grants full access to `scout`, `reviewer`, `implementer`, custom Agents and
+  every playbook stage, while under Supervised `scout`/`reviewer` default to `read_only` and
+  `implementer` resolves to `isolated_write`; under `AutoAcceptEdits` the default policy is
+  `isolated_write` and under `Auto` it is `auto_write`, and child workers still clamp to their
+  parent. Worker spawn and playbook start persist the caller's `permission_mode` on the thread so
+  playbook stage workers inherit it. `@reviewer` mounts an unmerged isolated worker worktree
+  read-only via `workspace_from_worker_id` and receives the deterministic `git diff --stat`
+  baseline; worker completions backfill `changed_files`, parse a structured `VERDICT:`
+  (`approved`, `changes_requested`, `blocked`, `gap`, `done`) and run host-executed verification
+  commands with real exit codes and bounded output previews.
 - **Structured worker conversations and relay.** Each worker conversation is stored as structured
   turns reusing the Main Session item, tool and usage shapes, with segment-merged in-memory hot
   snapshots throttled by delta count and time. The worker detail tab renders those turns with the

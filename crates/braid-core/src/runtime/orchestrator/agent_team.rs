@@ -8,8 +8,8 @@ use braid_protocol::agent_team::{
 };
 use braid_protocol::domain::{
     Approval, ApprovalDecision, ApprovalKind, ApprovalOutcome, ApprovalRequest, ApprovalStatus,
-    DeliveryIntent, DispatchMode, MergeConflict, ServerEvent, ToolCallCategory, TurnItemKind,
-    TurnStatus, UserMessage,
+    DeliveryIntent, DispatchMode, MergeConflict, PermissionMode, ServerEvent, ToolCallCategory,
+    TurnItemKind, TurnStatus, UserMessage,
 };
 use braid_protocol::rpc::{
     AgentTeamAgentDeleteParams, AgentTeamAgentListParams, AgentTeamAgentListResult,
@@ -81,6 +81,33 @@ fn validate_optional_non_empty<'a>(
             }
         }
     }
+}
+
+/// Persist a caller-selected Main Session permission mode on the thread when it changed.
+///
+/// Shared by worker spawn and playbook start so every Team Agent surface applies the same session
+/// permission inheritance before workers are resolved.
+pub(super) async fn apply_thread_permission_mode_in_tx(
+    transaction: &mut Transaction<'_, Sqlite>,
+    thread: &mut Thread,
+    permission_mode: Option<PermissionMode>,
+    now: i64,
+) -> Result<bool, CoreError> {
+    let Some(mode) = permission_mode else {
+        return Ok(false);
+    };
+    if mode == thread.permission_mode {
+        return Ok(false);
+    }
+    sqlx::query("UPDATE proj_threads SET permission_mode = ?, updated_at = ? WHERE thread_id = ?")
+        .bind(mode.as_str())
+        .bind(now)
+        .bind(&thread.thread_id)
+        .execute(&mut **transaction)
+        .await?;
+    thread.permission_mode = mode;
+    thread.updated_at = now;
+    Ok(true)
 }
 
 async fn list_agent_records_in_tx(
@@ -2140,22 +2167,13 @@ impl Actor {
                 "at least one Agent Team worker target is required",
             ));
         }
-        let permission_mode_changed = match params.permission_mode {
-            Some(mode) if mode != thread.permission_mode => {
-                sqlx::query(
-                    "UPDATE proj_threads SET permission_mode = ?, updated_at = ? WHERE thread_id = ?",
-                )
-                .bind(mode.as_str())
-                .bind(now)
-                .bind(&thread.thread_id)
-                .execute(&mut **transaction)
-                .await?;
-                thread.permission_mode = mode;
-                thread.updated_at = now;
-                true
-            }
-            _ => false,
-        };
+        let permission_mode_changed = apply_thread_permission_mode_in_tx(
+            transaction,
+            &mut thread,
+            params.permission_mode,
+            now,
+        )
+        .await?;
         let summaries = self.providers.summaries();
         let records = list_agent_records_in_tx(transaction).await?;
         let caller_parent = match caller_run_id.as_deref() {

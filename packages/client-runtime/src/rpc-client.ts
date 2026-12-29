@@ -611,6 +611,7 @@ export class RpcClient {
       playbook_id: params.playbook_id,
       parent_turn_id: params.parent_turn_id ?? null,
       goal: params.goal ?? null,
+      permission_mode: params.permission_mode ?? null,
     });
   }
 

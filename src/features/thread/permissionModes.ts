@@ -130,32 +130,15 @@ export function permissionModeDisabledReason(
 }
 
 /**
- * Agent ids that can only observe the workspace, regardless of the composer
- * permission mode.
- */
-const READ_ONLY_AGENT_IDS: ReadonlySet<string> = new Set(["scout", "reviewer"]);
-
-/** Whether one Agent Team agent id is hard-wired to read-only work. */
-export function agentTeamAgentIsReadOnly(
-  agentId: string | null | undefined,
-): boolean {
-  return agentId !== null && agentId !== undefined
-    ? READ_ONLY_AGENT_IDS.has(agentId.trim().toLowerCase())
-    : false;
-}
-
-/**
  * Maps the composer permission mode and target agent to the Agent Team worker
- * permission policy. Scout and reviewer stay read-only; implementer under
- * Supervised (and Auto-Accept Edits) writes inside an isolated worktree.
+ * permission policy. Every Agent follows the Main Session mode; implementer
+ * under Supervised keeps its default isolated worktree write, and reviewer
+ * still mounts an unmerged worktree read-only through its isolation mode.
  */
 export function agentTeamPermissionPolicyForMode(
   mode: PermissionMode,
   agentId?: string | null,
 ): AgentTeamPermissionPolicy {
-  if (agentTeamAgentIsReadOnly(agentId)) {
-    return "read_only";
-  }
   const normalizedAgent = agentId?.trim().toLowerCase() ?? "";
   switch (mode) {
     case "full_access":

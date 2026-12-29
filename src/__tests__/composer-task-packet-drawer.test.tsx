@@ -678,6 +678,7 @@ describe("Agent Team dual-semantic routing in useProjectActions", () => {
         thread_id: "thread-1",
         playbook_id: "feature-flow",
         goal: "ship it",
+        permission_mode: "supervised",
       }),
     );
 

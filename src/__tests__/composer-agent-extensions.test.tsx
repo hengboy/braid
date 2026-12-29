@@ -744,7 +744,10 @@ describe("Agent Team mention parsing and permissions", () => {
       "read_only",
     );
     expect(agentTeamPermissionPolicyForMode("full_access", "reviewer")).toBe(
-      "read_only",
+      "full_access",
+    );
+    expect(agentTeamPermissionPolicyForMode("full_access", "scout")).toBe(
+      "full_access",
     );
     expect(agentTeamPermissionPolicyForMode("supervised", "implementer")).toBe(
       "isolated_write",

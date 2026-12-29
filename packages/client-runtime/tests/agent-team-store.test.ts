@@ -1221,6 +1221,7 @@ describe("agent-team v5 client-runtime store", () => {
       playbook_id: "feature-flow",
       parent_turn_id: null,
       goal: null,
+      permission_mode: null,
     });
     expect(frames[19]?.params).toEqual({
       thread_id: "t1",

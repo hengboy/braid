@@ -8,7 +8,7 @@ Multi-agent Agent Team workflows for Braid with Team Agents, collaboration Playb
 - Built-in Team Agents: `scout`, `implementer`, `reviewer` and `orchestrator` (delegation depth 1). Their metadata and default prompts live once in host core; the manifest only declares contribution metadata and never duplicates prompts.
 - Built-in Playbooks with explicit stages and human gates: `@feature-flow`, `@review-gate` and `@parallel-implement`.
 - Heterogeneous routing avoidance against upstream Agent Workers and the Main Session provider, configurable per Agent.
-- Permission matrix: `scout` and `reviewer` are always read-only; `implementer` defaults to `isolated_worktree` under Supervised, and merging requires explicit confirmation.
+- Permission matrix: Team Agents inherit the Main Session permission mode; `scout` and `reviewer` default to read-only under Supervised, `implementer` defaults to `isolated_worktree` under Supervised, and merging requires explicit confirmation.
 - Automatic idempotent feedback from completed Agent Workers to the Main Session, controlled only by the global collaboration policy.
 - Dynamic component-tree panels served by the bundled sidecar process.
 - Settings → Plugins / Agent Team panel with three tabs: Team Agents, Collaboration Policy and Playbooks.

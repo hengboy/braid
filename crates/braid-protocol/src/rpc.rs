@@ -1875,6 +1875,11 @@ pub struct AgentTeamPlaybookRunStartParams {
     #[serde(default)]
     #[ts(optional = nullable)]
     pub goal: Option<String>,
+    /// Main Session permission mode selected by the caller; persisted on the thread and inherited
+    /// by every stage worker of this playbook run.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub permission_mode: Option<PermissionMode>,
 }
 
 /// Playbook run created by a start command.

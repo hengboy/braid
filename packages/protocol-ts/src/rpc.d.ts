@@ -142,7 +142,12 @@ export type AgentTeamPlaybookRunListResult = { runs: Array<AgentTeamPlaybookRun>
 /**
  * Parameters for starting one Agent Team playbook run on a thread.
  */
-export type AgentTeamPlaybookRunStartParams = { thread_id: string, playbook_id: string, parent_turn_id?: string | null, goal?: string | null, };
+export type AgentTeamPlaybookRunStartParams = { thread_id: string, playbook_id: string, parent_turn_id?: string | null, goal?: string | null, 
+/**
+ * Main Session permission mode selected by the caller; persisted on the thread and inherited
+ * by every stage worker of this playbook run.
+ */
+permission_mode?: PermissionMode | null, };
 
 /**
  * Playbook run created by a start command.

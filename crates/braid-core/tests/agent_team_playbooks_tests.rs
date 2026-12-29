@@ -13,8 +13,8 @@ use braid_core::runtime::{Runtime, RuntimeConfig, RuntimeHandle, RuntimePorts};
 use braid_core::storage::{Storage, StorageConfig};
 use braid_core::testing::{MockProvider, MockRegistry, MockTurnScript};
 use braid_protocol::agent_team::{
-    AgentTeamPlaybookGateKind, AgentTeamPlaybookRunStatus, AgentTeamPlaybookStageStatus,
-    AgentTeamWorkerStatus,
+    AgentTeamPermissionPolicy, AgentTeamPlaybookGateKind, AgentTeamPlaybookRunStatus,
+    AgentTeamPlaybookStageStatus, AgentTeamWorkerStatus,
 };
 use braid_protocol::domain::{InteractionMode, PermissionMode, ServerEvent};
 use braid_protocol::error::ErrorCode;
@@ -309,6 +309,7 @@ async fn feature_flow_advances_through_automatic_and_human_gates_with_budget() {
                 playbook_id: "feature-flow".to_owned(),
                 parent_turn_id: None,
                 goal: Some("ship feature".to_owned()),
+                permission_mode: None,
             }),
         )
         .await;
@@ -477,6 +478,7 @@ async fn feature_flow_advances_through_automatic_and_human_gates_with_budget() {
                 playbook_id: "review-gate".to_owned(),
                 parent_turn_id: None,
                 goal: None,
+                permission_mode: None,
             }),
         )
         .await;
@@ -515,6 +517,7 @@ async fn playbook_cancel_cancels_active_stage_worker_and_rejects_terminal_advanc
                 playbook_id: "feature-flow".to_owned(),
                 parent_turn_id: None,
                 goal: Some("cancel me".to_owned()),
+                permission_mode: None,
             }),
         )
         .await;
@@ -596,6 +599,109 @@ async fn playbook_cancel_cancels_active_stage_worker_and_rejects_terminal_advanc
 }
 
 #[tokio::test]
+async fn playbook_stages_inherit_session_permission_mode() {
+    let alpha = provider();
+    alpha.queue_turn(MockTurnScript::default());
+    alpha.queue_turn(MockTurnScript::default());
+    let rig = Rig::new(alpha.clone(), RuntimeConfig::default()).await;
+    let response = rig
+        .submit(
+            "start-full-access-playbook",
+            Command::AgentTeamPlaybookRunStart(AgentTeamPlaybookRunStartParams {
+                thread_id: rig.thread_id.clone(),
+                playbook_id: "feature-flow".to_owned(),
+                parent_turn_id: None,
+                goal: Some("ship with full access".to_owned()),
+                permission_mode: Some(PermissionMode::FullAccess),
+            }),
+        )
+        .await;
+    assert_eq!(
+        response.status,
+        CommandStatus::Accepted,
+        "{:?}",
+        response.error
+    );
+    let started: AgentTeamPlaybookRunStartResult =
+        serde_json::from_value(response.data).expect("start result");
+    let run_id = started.run.playbook_run_id.clone();
+    let stored_thread = rig
+        .storage
+        .get_thread(&rig.thread_id)
+        .await
+        .expect("thread lookup")
+        .expect("thread");
+    assert_eq!(stored_thread.permission_mode, PermissionMode::FullAccess);
+
+    rig.wait_worker_count(1).await;
+    let workers = rig
+        .storage
+        .list_agent_team_workers(&rig.thread_id)
+        .await
+        .expect("workers");
+    let scout = workers.first().expect("scout worker");
+    assert_eq!(scout.agent_id.as_deref(), Some("scout"));
+    assert_eq!(
+        scout.permission_policy,
+        AgentTeamPermissionPolicy::FullAccess
+    );
+    rig.wait_worker_terminal(&scout.worker_id).await;
+    rig.wait_run(&run_id, |run| {
+        run.status == AgentTeamPlaybookRunStatus::WaitingGate && run.current_stage_index == 1
+    })
+    .await;
+
+    let advanced = rig
+        .submit(
+            "confirm-plan",
+            Command::AgentTeamPlaybookRunAdvance(AgentTeamPlaybookRunAdvanceParams {
+                thread_id: rig.thread_id.clone(),
+                playbook_run_id: run_id.clone(),
+                note: None,
+            }),
+        )
+        .await;
+    assert_eq!(
+        advanced.status,
+        CommandStatus::Accepted,
+        "{:?}",
+        advanced.error
+    );
+    rig.wait_worker_count(2).await;
+    let workers = rig
+        .storage
+        .list_agent_team_workers(&rig.thread_id)
+        .await
+        .expect("workers");
+    let implementer = workers
+        .iter()
+        .find(|worker| worker.agent_id.as_deref() == Some("implementer"))
+        .expect("implementer worker");
+    assert_eq!(
+        implementer.permission_policy,
+        AgentTeamPermissionPolicy::FullAccess
+    );
+
+    assert!(
+        wait_until(|| {
+            let alpha = alpha.clone();
+            async move { alpha.contexts().len() >= 2 }
+        })
+        .await,
+        "playbook stage contexts recorded"
+    );
+    let contexts = alpha.contexts();
+    for worker_id in [&scout.worker_id, &implementer.worker_id] {
+        let context = contexts
+            .iter()
+            .find(|context| &context.turn_id == worker_id)
+            .expect("stage worker context");
+        assert_eq!(context.permission_mode, PermissionMode::FullAccess);
+    }
+    rig.handle.shutdown().await;
+}
+
+#[tokio::test]
 async fn playbook_commands_are_gated_by_the_agent_team_plugin() {
     let open = Arc::new(AtomicBool::new(true));
     let config = RuntimeConfig {
@@ -623,6 +729,7 @@ async fn playbook_commands_are_gated_by_the_agent_team_plugin() {
                 playbook_id: "feature-flow".to_owned(),
                 parent_turn_id: None,
                 goal: None,
+                permission_mode: None,
             }),
         )
         .await;

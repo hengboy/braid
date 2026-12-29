@@ -698,7 +698,7 @@ async fn official_agent_team_sidecar_activate_render_action_command_deactivate()
     for expected in [
         "Manage Team Agents, model overrides, collaboration policies and Playbooks.",
         "Built-in and custom Team Agents are shown together; click any card to view details and edit in a dialog.",
-        "Permission matrix: @scout and @reviewer are always read-only",
+        "Permission matrix: Team Agents inherit the Main Session permission mode",
         "Supervised → isolated_worktree",
         "Heterogeneous avoidance (Upstream + Main)",
         "Heterogeneous avoidance switches away from Upstream Agent Worker and Main Session providers",
@@ -1601,7 +1601,7 @@ async fn official_agent_team_sidecar_activate_render_action_command_deactivate()
     for expected in [
         "管理团队 Agent、模型覆盖、协作策略与 Playbooks。",
         "内置与自定义团队 Agent 统一展示",
-        "权限矩阵：@scout 与 @reviewer 恒定只读",
+        "权限矩阵：团队 Agent 默认继承主会话权限模式",
         "异构路由避让（Upstream + Main）",
         "Supervised → 隔离工作树 (isolated_worktree)",
         "标准需求研发闭环",

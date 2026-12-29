@@ -40,7 +40,7 @@ use braid_protocol::browser::{
     BrowserSubagentMessageRequest, BrowserSubagentRun, BrowserUploadStageRequest, LeaseOwnerKind,
     LeaseStatus, NavigateBrowserRequest, OpenBrowserSessionRequest, StartBrowserSubagentRequest,
 };
-use braid_protocol::domain::ServerEvent;
+use braid_protocol::domain::{PermissionMode, ServerEvent};
 use braid_protocol::rpc::{
     AgentTeamAgentListParams, AgentTeamPlaybookListParams, AgentTeamPlaybookRunAdvanceParams,
     AgentTeamPlaybookRunCancelParams, AgentTeamPlaybookRunListParams,
@@ -2118,6 +2118,24 @@ fn parse_permission_policy(
     }
 }
 
+fn parse_permission_mode(value: Option<&Value>) -> Result<Option<PermissionMode>, ToolFailure> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(raw)) => match raw.as_str() {
+            "supervised" => Ok(Some(PermissionMode::Supervised)),
+            "auto_accept_edits" => Ok(Some(PermissionMode::AutoAcceptEdits)),
+            "auto" => Ok(Some(PermissionMode::Auto)),
+            "full_access" => Ok(Some(PermissionMode::FullAccess)),
+            _ => Err(invalid(
+                "permission_mode must be supervised, auto_accept_edits, auto or full_access",
+            )),
+        },
+        Some(_) => Err(invalid(
+            "permission_mode must be supervised, auto_accept_edits, auto or full_access",
+        )),
+    }
+}
+
 fn parse_isolation_mode(
     value: Option<&Value>,
 ) -> Result<Option<AgentTeamIsolationMode>, ToolFailure> {
@@ -2196,6 +2214,7 @@ async fn agent_team_spawn(
     thread_id: &str,
     arguments: &Value,
 ) -> Result<Value, ToolFailure> {
+    let permission_mode = parse_permission_mode(arguments.get("permission_mode"))?;
     let raw_targets = arguments
         .get("targets")
         .and_then(Value::as_array)
@@ -2262,7 +2281,7 @@ async fn agent_team_spawn(
                 thread_id: thread_id.to_owned(),
                 parent_turn_id: token.turn_id.clone(),
                 trigger_source: AgentTeamTriggerSource::LeadMcp,
-                permission_mode: None,
+                permission_mode,
                 targets,
             },
             token.agent_team_run_id.clone(),
@@ -2463,6 +2482,7 @@ async fn agent_team_start_playbook(
 ) -> Result<Value, ToolFailure> {
     let playbook_id = require_string(arguments, "playbook_id")?;
     let goal = optional_string(arguments, "goal");
+    let permission_mode = parse_permission_mode(arguments.get("permission_mode"))?;
     submit_command(
         gateway,
         Command::AgentTeamPlaybookRunStart(AgentTeamPlaybookRunStartParams {
@@ -2470,6 +2490,7 @@ async fn agent_team_start_playbook(
             playbook_id: playbook_id.to_owned(),
             parent_turn_id: token.turn_id.clone(),
             goal,
+            permission_mode,
         }),
     )
     .await
@@ -3012,6 +3033,11 @@ pub fn agent_team_tool_definitions() -> Vec<Value> {
                 "type": "object",
                 "required": ["targets"],
                 "properties": {
+                    "permission_mode": {
+                        "type": "string",
+                        "description": "Optional Main Session permission mode persisted on the thread and inherited by targets without an explicit permission_policy.",
+                        "enum": ["supervised", "auto_accept_edits", "auto", "full_access"]
+                    },
                     "targets": {
                         "type": "array",
                         "items": {
@@ -3117,7 +3143,12 @@ pub fn agent_team_tool_definitions() -> Vec<Value> {
                 "required": ["playbook_id"],
                 "properties": {
                     "playbook_id": { "type": "string" },
-                    "goal": { "type": "string" }
+                    "goal": { "type": "string" },
+                    "permission_mode": {
+                        "type": "string",
+                        "description": "Optional Main Session permission mode persisted on the thread and inherited by every playbook stage worker.",
+                        "enum": ["supervised", "auto_accept_edits", "auto", "full_access"]
+                    }
                 }
             }),
         ),

@@ -299,7 +299,7 @@ impl Actor {
         params: AgentTeamPlaybookRunStartParams,
         now: i64,
     ) -> Result<Outcome, CoreError> {
-        let Some(thread) = load_thread(transaction, &params.thread_id).await? else {
+        let Some(mut thread) = load_thread(transaction, &params.thread_id).await? else {
             return Ok(thread_not_found(&params.thread_id));
         };
         if thread.archived_at.is_some() {
@@ -309,6 +309,13 @@ impl Actor {
                 "an archived thread cannot start a playbook run",
             ));
         }
+        let permission_mode_changed = super::agent_team::apply_thread_permission_mode_in_tx(
+            transaction,
+            &mut thread,
+            params.permission_mode,
+            now,
+        )
+        .await?;
         let Some(definition) = find_playbook(params.playbook_id.trim()) else {
             return Ok(Outcome::rejected_with(
                 &params.thread_id,
@@ -330,6 +337,14 @@ impl Actor {
         );
         crate::storage::agent_team::insert_agent_team_playbook_run_on(transaction, &run).await?;
         let mut progression = PlaybookProgression::default();
+        if permission_mode_changed {
+            progression.events.push((
+                "thread_updated",
+                ServerEvent::ThreadUpdated {
+                    thread: thread.clone(),
+                },
+            ));
+        }
         progression.events.push((
             "agent_team_playbook_run_updated",
             ServerEvent::AgentTeamPlaybookRunUpdated { run: run.clone() },

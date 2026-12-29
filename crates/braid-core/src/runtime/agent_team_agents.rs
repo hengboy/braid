@@ -427,25 +427,20 @@ pub fn clamp_child_permission(
     }
 }
 
-/// Apply the Agent Team permission matrix: agent capability x session permission ceiling.
+/// Resolve one Agent Team worker's permission policy.
 ///
-/// * `scout` and `reviewer` are always read-only;
-/// * `implementer` defaults to isolated writes under the default Supervised session and under
-///   AutoAcceptEdits, maps to auto-write under Auto and keeps FullAccess when granted;
-/// * requested policies are capped by the session ceiling, then by the delegating parent worker.
+/// * Every Agent follows the Main Session permission mode by default, so a Full Access session
+///   grants `full_access` to `scout`, `reviewer`, `orchestrator`, playbook stages and custom
+///   agents instead of downgrading them to supervised approvals;
+/// * `implementer` defaults to isolated writes under the Supervised and AutoAcceptEdits sessions,
+///   maps to auto-write under Auto and keeps FullAccess when granted;
+/// * an explicit target policy is clamped only by the delegating parent worker.
 pub fn resolve_worker_permission(
     agent_id: Option<&str>,
     requested: Option<AgentTeamPermissionPolicy>,
     session_mode: PermissionMode,
     parent_policy: Option<AgentTeamPermissionPolicy>,
 ) -> AgentTeamPermissionPolicy {
-    if matches!(
-        agent_id,
-        Some(BUILTIN_AGENT_SCOUT) | Some(BUILTIN_AGENT_REVIEWER)
-    ) {
-        return AgentTeamPermissionPolicy::ReadOnly;
-    }
-
     let base = match requested {
         Some(AgentTeamPermissionPolicy::Unknown) => AgentTeamPermissionPolicy::ReadOnly,
         Some(policy) => policy,

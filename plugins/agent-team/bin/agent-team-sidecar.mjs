@@ -1629,8 +1629,8 @@ async function renderSettingsNodes(context) {
     id: "agent-team-agents-permission-note",
     text: tr(
       locale,
-      "Permission matrix: @scout and @reviewer are always read-only; @implementer defaults to Supervised → isolated_worktree and requires confirmation before merging.",
-      "权限矩阵：@scout 与 @reviewer 恒定只读；@implementer 在 Supervised 模式下默认使用 isolated_worktree 在隔离工作树写入，合并前需人工确认。",
+      "Permission matrix: Team Agents inherit the Main Session permission mode; @scout and @reviewer default to read-only under Supervised, @implementer defaults to Supervised → isolated_worktree, and merging requires confirmation.",
+      "权限矩阵：团队 Agent 默认继承主会话权限模式；@scout 与 @reviewer 在 Supervised 下默认只读，@implementer 在 Supervised 模式下默认使用 isolated_worktree 在隔离工作树写入，合并前需人工确认。",
     ),
   });
   const heterogeneousNote = child("text", {

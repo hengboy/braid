@@ -2339,7 +2339,7 @@ describe("agent-team sidecar localization", () => {
         "协作策略",
         "Playbooks (3)",
         "内置与自定义团队 Agent 统一展示",
-        "权限矩阵：@scout 与 @reviewer 恒定只读",
+        "权限矩阵：团队 Agent 默认继承主会话权限模式",
         "Supervised → 隔离工作树 (isolated_worktree)",
         "异构路由避让（Upstream + Main）",
         "查看 / 编辑 →",
