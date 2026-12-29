@@ -825,6 +825,25 @@ async fn agent_team_workers_insert_update_status_filters_and_cascade_delete() {
         vec!["worker-1"]
     );
 
+    let every_worker = storage
+        .list_all_agent_team_workers()
+        .await
+        .expect("list_all_agent_team_workers should succeed");
+    assert_eq!(
+        every_worker
+            .iter()
+            .map(|worker| worker.worker_id.as_str())
+            .collect::<Vec<_>>(),
+        vec![
+            "worker-1",
+            "worker-2",
+            "worker-3",
+            "worker-4",
+            "worker-child",
+            "worker-5"
+        ]
+    );
+
     let children = storage
         .list_agent_team_child_workers("t-1", "worker-1")
         .await

@@ -193,6 +193,7 @@ async fn sidebar_read_routes_require_authentication() {
     let rig = rig(None).await;
     let paths = [
         "/api/threads/search?q=needle",
+        "/api/agent-team-workers",
         "/api/usage?days=7",
         &format!("/api/projects/{}/pull-requests", rig.project_id),
         &format!("/api/projects/{}/issues", rig.project_id),
@@ -212,6 +213,111 @@ async fn sidebar_read_routes_require_authentication() {
             .expect("router responds");
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{path}");
     }
+}
+
+#[tokio::test]
+async fn agent_team_workers_route_lists_every_thread_and_status() {
+    use braid_protocol::agent_team::{
+        AgentTeamIsolationMode, AgentTeamPermissionPolicy, AgentTeamTaskPacket,
+        AgentTeamTriggerSource, AgentTeamWorkerStatus, AgentTeamWorkerSummary,
+        AgentTeamWorktreeMergeState,
+    };
+
+    let rig = rig(None).await;
+    seed_global_project(&rig.storage).await;
+    seed_thread(&rig.storage, "t-workers-a", "a", 1).await;
+    seed_thread(&rig.storage, "t-workers-b", "b", 2).await;
+
+    let worker = |worker_id: &str,
+                  parent_thread_id: &str,
+                  status: AgentTeamWorkerStatus,
+                  created_at: i64| AgentTeamWorkerSummary {
+        worker_id: worker_id.to_owned(),
+        short_id: worker_id.to_owned(),
+        parent_thread_id: parent_thread_id.to_owned(),
+        parent_turn_id: None,
+        trigger_source: AgentTeamTriggerSource::LeadMcp,
+        agent_id: Some("scout".to_owned()),
+        title: format!("Worker {worker_id}"),
+        provider: "codex".to_owned(),
+        provider_session_id: None,
+        model: "gpt-5".to_owned(),
+        reasoning_effort: None,
+        permission_policy: AgentTeamPermissionPolicy::ReadOnly,
+        isolation_mode: AgentTeamIsolationMode::SharedRead,
+        workspace_id: "ws-seed".to_owned(),
+        worktree_branch: None,
+        worktree_merge_state: AgentTeamWorktreeMergeState::None,
+        merge_conflict: None,
+        task_packet: AgentTeamTaskPacket {
+            goal: "inspect".to_owned(),
+            ..Default::default()
+        },
+        status,
+        verdict: None,
+        reported_verdict: None,
+        result_summary: None,
+        error_code: None,
+        error_message: None,
+        usage: None,
+        total_usage: None,
+        changed_files: Vec::new(),
+        verification_results: Vec::new(),
+        routing_note: None,
+        review_round: 0,
+        summarized_to_lead: false,
+        consumed_by_wait: false,
+        item_count: 0,
+        turn_count: 0,
+        last_sequence: 0,
+        created_at,
+        started_at: None,
+        finished_at: None,
+        parent_worker_id: None,
+        depth: 1,
+        auto_feedback: true,
+        playbook_run_id: None,
+    };
+
+    for row in [
+        worker(
+            "w-a-running",
+            "t-workers-a",
+            AgentTeamWorkerStatus::Running,
+            10,
+        ),
+        worker(
+            "w-a-done",
+            "t-workers-a",
+            AgentTeamWorkerStatus::Completed,
+            20,
+        ),
+        worker(
+            "w-b-failed",
+            "t-workers-b",
+            AgentTeamWorkerStatus::Failed,
+            30,
+        ),
+    ] {
+        rig.storage
+            .insert_agent_team_worker(&row)
+            .await
+            .expect("worker inserts");
+    }
+
+    let (status, body) = get(&rig, "/api/agent-team-workers").await;
+    assert_eq!(status, StatusCode::OK);
+    let workers = body["workers"].as_array().expect("workers array");
+    let ids: Vec<&str> = workers
+        .iter()
+        .map(|row| row["worker_id"].as_str().expect("worker_id"))
+        .collect();
+    assert_eq!(ids, vec!["w-a-running", "w-a-done", "w-b-failed"]);
+    let statuses: Vec<&str> = workers
+        .iter()
+        .map(|row| row["status"].as_str().expect("status"))
+        .collect();
+    assert_eq!(statuses, vec!["running", "completed", "failed"]);
 }
 
 #[tokio::test]

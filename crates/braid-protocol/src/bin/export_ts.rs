@@ -525,6 +525,7 @@ fn http_module(cfg: &Config) -> String {
         chunk::<ResearchResponse>(cfg),
         chunk::<ReviewNotesResponse>(cfg),
         chunk::<RunningBackgroundTasksResponse>(cfg),
+        chunk::<AgentTeamWorkersResponse>(cfg),
         chunk::<SetThreadArtifactPinnedRequest>(cfg),
         chunk::<TextGenerationSource>(cfg),
         chunk::<ThreadMatchKind>(cfg),

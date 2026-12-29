@@ -239,6 +239,19 @@ describe("shouldAcceptHostFrame", () => {
     );
   });
 
+  it("keeps agent team worker summaries from another thread or draft", () => {
+    const workerUpdated = {
+      type: "agent_team_worker_updated",
+      worker: { worker_id: "worker-1", parent_thread_id: "other" },
+    } as unknown as EventEnvelope["event"];
+    expect(shouldAcceptHostFrame("thread:other", "t1", workerUpdated)).toBe(
+      true,
+    );
+    expect(shouldAcceptHostFrame("thread:other", null, workerUpdated)).toBe(
+      true,
+    );
+  });
+
   it("still drops non-summary frames from another thread or draft", () => {
     const toolProgress = {
       type: "tool_progress",

@@ -704,6 +704,10 @@ fn build_router_with_browser(state: Arc<ServerState>) -> (Router, Arc<BrowserGat
             "/background-tasks/running",
             get(api_threads::list_running_background_tasks),
         )
+        .route(
+            "/agent-team-workers",
+            get(api_threads::list_agent_team_workers),
+        )
         .route("/usage", get(api_usage::usage))
         .route(
             "/hooks",

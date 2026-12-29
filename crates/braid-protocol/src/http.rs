@@ -3,7 +3,9 @@
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-use crate::agent_team::{ThreadArtifact, ThreadArtifactKind, ThreadArtifactSource};
+use crate::agent_team::{
+    AgentTeamWorkerSummary, ThreadArtifact, ThreadArtifactKind, ThreadArtifactSource,
+};
 use crate::domain::{
     ActionApproval, BackgroundTaskSummary, CheckpointRecord, Project, QuickActionCommand,
     QuickActionSummary, ReviewNote, Thread, TrustWarning, Turn, TurnUsage, Workspace, WorktreeRisk,
@@ -275,6 +277,14 @@ pub struct ThreadsResponse {
 #[ts(export_to = "../../packages/protocol-ts/src/http.d.ts")]
 pub struct RunningBackgroundTasksResponse {
     pub background_tasks: Vec<BackgroundTaskSummary>,
+}
+
+/// Agent Team worker listing returned by `GET /api/agent-team-workers`.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/http.d.ts")]
+pub struct AgentTeamWorkersResponse {
+    pub workers: Vec<AgentTeamWorkerSummary>,
 }
 
 /// Turn listing returned by `GET /api/threads/:id/turns`.

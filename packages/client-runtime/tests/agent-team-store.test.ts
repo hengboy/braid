@@ -835,6 +835,14 @@ describe("agent-team v5 client-runtime store", () => {
             status: 200,
           });
         }
+        if (url.endsWith("/api/agent-team-workers")) {
+          return new Response(
+            JSON.stringify({
+              workers: [worker("w-1"), worker("w-2", { status: "completed" })],
+            }),
+            { status: 200 },
+          );
+        }
         if (url.includes("/agent-team-workers/w-1/diff")) {
           return new Response(
             JSON.stringify({ files: [], patches: [], has_more: false }),
@@ -966,6 +974,12 @@ describe("agent-team v5 client-runtime store", () => {
     const usage = await http.getUsage(7);
     expect(usage.sources[0]?.source).toBe("agent_team");
     expect(usage.by_agent[0]?.key).toBe("scout");
+    const workers = await http.listAgentTeamWorkers();
+    expect(workers.map((entry) => entry.worker_id)).toEqual(["w-1", "w-2"]);
+    expect(calls.at(-1)).toMatchObject({
+      url: "https://host.example/api/agent-team-workers",
+      method: "GET",
+    });
 
     expect(agentTeamKeys.agents("h").queryKey).toEqual([
       "h",

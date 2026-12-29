@@ -6,7 +6,9 @@ use std::sync::Arc;
 use axum::Json;
 use axum::extract::{Query, State};
 use braid_protocol::error::ErrorCode;
-use braid_protocol::http::{RunningBackgroundTasksResponse, ThreadSearchResponse};
+use braid_protocol::http::{
+    AgentTeamWorkersResponse, RunningBackgroundTasksResponse, ThreadSearchResponse,
+};
 
 use crate::router::ApiError;
 use crate::state::ServerState;
@@ -61,4 +63,12 @@ pub(crate) async fn list_running_background_tasks(
 ) -> Result<Json<RunningBackgroundTasksResponse>, ApiError> {
     let background_tasks = state.storage.list_running_background_tasks().await?;
     Ok(Json(RunningBackgroundTasksResponse { background_tasks }))
+}
+
+/// Every Agent Team worker across all threads on this host, including finished ones.
+pub(crate) async fn list_agent_team_workers(
+    State(state): State<Arc<ServerState>>,
+) -> Result<Json<AgentTeamWorkersResponse>, ApiError> {
+    let workers = state.storage.list_all_agent_team_workers().await?;
+    Ok(Json(AgentTeamWorkersResponse { workers }))
 }

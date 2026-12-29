@@ -395,6 +395,18 @@ impl Storage {
         rows.iter().map(agent_team_worker_from_row).collect()
     }
 
+    /// List every Agent Team worker across all parent threads, oldest first.
+    pub async fn list_all_agent_team_workers(
+        &self,
+    ) -> Result<Vec<AgentTeamWorkerSummary>, CoreError> {
+        let sql = format!(
+            "SELECT {AGENT_TEAM_WORKER_COLUMNS} FROM proj_agent_team_workers \
+             ORDER BY parent_thread_id ASC, created_at ASC, worker_id ASC"
+        );
+        let rows = self.fetch_all_read(sqlx::query(AssertSqlSafe(sql))).await?;
+        rows.iter().map(agent_team_worker_from_row).collect()
+    }
+
     /// List every direct child Agent Team worker spawned by one delegating worker, oldest first.
     pub async fn list_agent_team_child_workers(
         &self,

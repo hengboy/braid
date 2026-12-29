@@ -4,6 +4,8 @@ import type {
   AgentTeamAgentProfile,
   AgentTeamPlaybookDefinition,
   AgentTeamPlaybookListResult,
+  AgentTeamWorkerSummary,
+  AgentTeamWorkersResponse,
   ArchivedSessionCleanupResponse,
   ArchivedSessionCleanupRules,
   AttachmentInfo,
@@ -711,6 +713,15 @@ export class HttpClient {
       background_tasks: BackgroundTaskSummary[];
     }>("GET", "/api/background-tasks/running");
     return response.background_tasks;
+  }
+
+  /** Agent Team workers across every thread of the host, including finished ones. */
+  async listAgentTeamWorkers(): Promise<AgentTeamWorkerSummary[]> {
+    const response = await this.send<AgentTeamWorkersResponse>(
+      "GET",
+      "/api/agent-team-workers",
+    );
+    return response.workers;
   }
 
   /**

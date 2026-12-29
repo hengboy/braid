@@ -303,6 +303,21 @@ async function bootstrap(): Promise<void> {
       } catch {
         // Older peers may not expose the running-task summary; live events still work.
       }
+      // Seed every Agent Team Worker across threads so sidebar cards for
+      // threads this tab has not subscribed to still list all of their
+      // workers, including finished ones. Live summary events keep them fresh.
+      try {
+        const workers = await connection.http.listAgentTeamWorkers();
+        for (const worker of workers) {
+          store.applyEvent(connection.hostId, {
+            seq: 0,
+            stream_id: `thread:${worker.parent_thread_id}`,
+            event: { type: "agent_team_worker_updated", worker },
+          });
+        }
+      } catch {
+        // Older peers may not expose the worker listing; snapshots and live events still work.
+      }
     })();
   };
 
