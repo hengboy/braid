@@ -260,7 +260,7 @@ describe("HooksSettingsPanel", () => {
     const nav = screen.getByRole("navigation", {
       name: "Settings categories",
     });
-    expect(within(nav).getAllByRole("button")).toHaveLength(11);
+    expect(within(nav).getAllByRole("button")).toHaveLength(12);
     expect(within(nav).queryByRole("button", { name: "Hooks" })).toBeNull();
   });
 

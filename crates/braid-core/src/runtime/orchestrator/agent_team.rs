@@ -40,10 +40,6 @@ use crate::storage::agent_team::{
     resolved_worker_short_id, short_id_from_worker_id,
 };
 
-/// Explicit rejection message returned when the Agent Team plugin is inactive.
-pub(super) const PLUGIN_DISABLED_MESSAGE: &str =
-    "plugin_disabled: Agent Team plugin is disabled or not installed";
-
 const MIN_AGENT_TEAM_MAX_CONCURRENCY: u32 = 1;
 const MAX_AGENT_TEAM_MAX_CONCURRENCY: u32 = 16;
 const MIN_AGENT_TEAM_REVIEW_ROUNDS_LIMIT: u32 = 1;
@@ -3714,14 +3710,6 @@ impl Actor {
         caller_run_id: Option<String>,
         reply: oneshot::Sender<Result<CommandResponse, CoreError>>,
     ) {
-        if !self.agent_team_plugin_active() {
-            let _ = reply.send(Ok(rejected_response(
-                command_id,
-                ErrorCode::InvalidRequest,
-                PLUGIN_DISABLED_MESSAGE,
-            )));
-            return;
-        }
         let now = crate::now_ms();
         let Some(reply) = self.enter_command(&command_id, reply).await else {
             return;
@@ -4044,14 +4032,6 @@ impl Actor {
         caller_run_id: Option<String>,
         reply: oneshot::Sender<Result<CommandResponse, CoreError>>,
     ) {
-        if !self.agent_team_plugin_active() {
-            let _ = reply.send(Ok(rejected_response(
-                command_id,
-                ErrorCode::InvalidRequest,
-                PLUGIN_DISABLED_MESSAGE,
-            )));
-            return;
-        }
         let now = crate::now_ms();
         let Some(reply) = self.enter_command(&command_id, reply).await else {
             return;

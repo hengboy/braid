@@ -165,8 +165,6 @@ export type WorkbenchPanelProps = {
   agentTeamApprovals?: Approval[];
   /** Agent Team policy of the thread whose worker is open. */
   agentTeamPolicy?: AgentTeamPolicy | null;
-  /** Whether the Agent Team plugin is active; false renders worker tabs read-only. */
-  agentTeamPluginActive?: boolean;
   /** Client used to render generic plugin-contributed panels. */
   pluginPanelClient?: PluginPanelClient | null;
   /** Host plugin revision; a change refreshes open plugin panels in place. */
@@ -402,7 +400,6 @@ export function WorkbenchPanel({
   agentTeamWorkerHotSnapshots = {},
   agentTeamApprovals = [],
   agentTeamPolicy = null,
-  agentTeamPluginActive = true,
   pluginPanelClient = null,
   pluginRevision,
   onPluginNavigation,
@@ -829,7 +826,6 @@ export function WorkbenchPanel({
             turns={agentTeamWorkerTurns[activeTab.workerId] ?? []}
             hot={agentTeamWorkerHotSnapshots[activeTab.workerId] ?? null}
             approvals={agentTeamApprovals}
-            pluginEnabled={agentTeamPluginActive}
             onCommand={onCommand ?? (() => undefined)}
             onLoadTurns={onLoadAgentTeamWorkerTurns ?? onLoadAgentTeamHistory}
             onOpenWorkerDiff={
@@ -855,7 +851,6 @@ export function WorkbenchPanel({
             workerId={activeTab.workerId}
             title={activeTab.title}
             client={client}
-            pluginEnabled={agentTeamPluginActive}
             onCommand={onCommand ?? (() => undefined)}
           />
         ) : null}

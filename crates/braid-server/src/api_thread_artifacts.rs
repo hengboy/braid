@@ -1,8 +1,8 @@
 //! Generic persisted thread artifact HTTP endpoints.
 //!
-//! Thread artifacts belong to the generic thread/session model, so these endpoints stay available
-//! even while the `braid.agent-team` plugin is disabled. Reads list persisted rows, upserts merge
-//! by explicit id or path, PATCH toggles the pinned flag and DELETE removes one row.
+//! Thread artifacts belong to the generic thread/session model and are independent of Agent Team.
+//! Reads list persisted rows, upserts merge by explicit id or path, PATCH toggles the pinned flag
+//! and DELETE removes one row.
 
 use std::sync::Arc;
 

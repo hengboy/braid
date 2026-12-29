@@ -1,7 +1,4 @@
-//! Authenticated HTTP endpoints for Agent Team agents, playbooks and worker worktrees.
-//!
-//! Every endpoint here belongs to the `braid.agent-team` plugin surface and is refused while the
-//! plugin is disabled or not installed.
+//! Authenticated HTTP endpoints for core Agent Team agents, playbooks and worker worktrees.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -24,22 +21,10 @@ use crate::api_git;
 use crate::router::{ApiError, RateLimitClass, RateLimiter};
 use crate::state::ServerState;
 
-fn ensure_agent_team_plugin_active(state: &ServerState) -> Result<(), ApiError> {
-    if state.agent_team_plugin_active() {
-        return Ok(());
-    }
-    Err(ApiError::new(
-        StatusCode::CONFLICT,
-        ErrorCode::InvalidState,
-        "plugin_disabled: Agent Team plugin is disabled or not installed",
-    ))
-}
-
 /// List the effective global Agent Team agent profiles.
 pub(crate) async fn list_agents(
     State(state): State<Arc<ServerState>>,
 ) -> Result<Json<AgentTeamAgentListResult>, ApiError> {
-    ensure_agent_team_plugin_active(&state)?;
     let agents = agent_team_agents::load_effective_agents(&state.storage, state.providers.as_ref())
         .await?
         .into_iter()
@@ -50,13 +35,10 @@ pub(crate) async fn list_agents(
 }
 
 /// List the built-in and custom Agent Team playbooks.
-pub(crate) async fn list_playbooks(
-    State(state): State<Arc<ServerState>>,
-) -> Result<Json<AgentTeamPlaybookListResult>, ApiError> {
-    ensure_agent_team_plugin_active(&state)?;
-    Ok(Json(AgentTeamPlaybookListResult {
+pub(crate) async fn list_playbooks() -> Json<AgentTeamPlaybookListResult> {
+    Json(AgentTeamPlaybookListResult {
         playbooks: agent_team_playbooks::builtin_playbook_definitions(),
-    }))
+    })
 }
 
 /// Read the changed files and unified patches of one Agent Worker's worktree.
@@ -67,7 +49,6 @@ pub(crate) async fn agent_team_worker_diff(
     UrlPath((thread_id, worker_id)): UrlPath<(String, String)>,
     Query(params): Query<HashMap<String, String>>,
 ) -> Result<Json<PaginatedDiffResponse>, ApiError> {
-    ensure_agent_team_plugin_active(&state)?;
     limiter.check(RateLimitClass::Diff, &context)?;
     let thread = state
         .storage

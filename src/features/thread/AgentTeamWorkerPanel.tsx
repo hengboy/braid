@@ -9,7 +9,7 @@ import type {
   TurnStatus,
   TurnUsage,
 } from "@braid/protocol-ts";
-import { ArrowLeft, ArrowUp, ChevronRight, Lock, Square } from "lucide-react";
+import { ArrowLeft, ArrowUp, ChevronRight, Square } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { AgentLogo } from "@/components/agentic/agent-logo";
 import { ApprovalCard } from "@/components/agentic/approval-card";
@@ -62,8 +62,6 @@ export type AgentTeamWorkerPanelProps = {
   /** Live merged hot snapshot of the streaming turn, when any. */
   hot?: AgentTeamWorkerHotSnapshot | null;
   approvals?: readonly Approval[];
-  /** Whether the Agent Team plugin is enabled; false is a read-only view. */
-  pluginEnabled?: boolean;
   embedded?: boolean;
   onClose?: () => void;
   onCommand: (command: Record<string, unknown>) => unknown;
@@ -500,7 +498,6 @@ export function AgentTeamWorkerPanel({
   turns = [],
   hot = null,
   approvals = [],
-  pluginEnabled = true,
   embedded = true,
   onClose,
   onCommand,
@@ -583,7 +580,7 @@ export function AgentTeamWorkerPanel({
   );
   const { errors: approvalErrors, respond: respondToApproval } =
     useApprovalResponder(onCommand, {
-      canRespond: pluginEnabled,
+      canRespond: true,
       fallback: "The decision could not be sent.",
       includePayload: true,
       resetKey: workerId,
@@ -637,7 +634,7 @@ export function AgentTeamWorkerPanel({
 
   const sendSteer = async () => {
     const text = draft.trim();
-    if (!pluginEnabled || !active || !text) {
+    if (!active || !text) {
       return;
     }
     const ok = await sendCommand(
@@ -659,7 +656,7 @@ export function AgentTeamWorkerPanel({
 
   const sendFollowup = async () => {
     const text = draft.trim();
-    if (!pluginEnabled || !terminal || !text) {
+    if (!terminal || !text) {
       return;
     }
     const ok = await sendCommand(
@@ -701,7 +698,6 @@ export function AgentTeamWorkerPanel({
     >
       <div
         data-agent-team-view={workerId}
-        data-agent-worker-readonly={!pluginEnabled ? "true" : undefined}
         data-testid="agent-team-worker-panel"
         className="flex min-h-0 min-w-0 flex-1 flex-col"
       >
@@ -812,7 +808,7 @@ export function AgentTeamWorkerPanel({
                   {t("View diff")}
                 </Button>
               ) : null}
-              {worker?.status === "failed" && pluginEnabled ? (
+              {worker?.status === "failed" ? (
                 <Button
                   size="sm"
                   variant="outline"
@@ -832,10 +828,7 @@ export function AgentTeamWorkerPanel({
                   {t("Retry")}
                 </Button>
               ) : null}
-              {worker &&
-              terminal &&
-              pluginEnabled &&
-              !worker.summarized_to_lead ? (
+              {worker && terminal && !worker.summarized_to_lead ? (
                 <Button
                   size="sm"
                   variant="ghost"
@@ -1046,27 +1039,18 @@ export function AgentTeamWorkerPanel({
                 >
                   {workerApprovals.map((approval) =>
                     approval.status === "pending" ? (
-                      pluginEnabled ? (
-                        <ApprovalCard
-                          key={approval.approval_id}
-                          approval={approval}
-                          error={approvalErrors[approval.approval_id] ?? null}
-                          onRespond={(outcome: ApprovalOutcome) =>
-                            respondToApproval(approval, {
-                              outcome,
-                              modified_input: null,
-                              answer: null,
-                            })
-                          }
-                        />
-                      ) : (
-                        <p
-                          key={approval.approval_id}
-                          className="rounded-md border border-warning/40 bg-warning-surface px-2 py-1 text-xs text-warning"
-                        >
-                          {`${approval.kind} · ${approval.status}`}
-                        </p>
-                      )
+                      <ApprovalCard
+                        key={approval.approval_id}
+                        approval={approval}
+                        error={approvalErrors[approval.approval_id] ?? null}
+                        onRespond={(outcome: ApprovalOutcome) =>
+                          respondToApproval(approval, {
+                            outcome,
+                            modified_input: null,
+                            answer: null,
+                          })
+                        }
+                      />
                     ) : (
                       <p
                         key={approval.approval_id}
@@ -1095,18 +1079,7 @@ export function AgentTeamWorkerPanel({
           </div>
         </div>
 
-        {!pluginEnabled ? (
-          <div
-            data-testid="worker-readonly-notice"
-            role="status"
-            className="flex shrink-0 items-center gap-1.5 border-t border-border bg-surface-muted px-3 py-2 text-[11px] text-muted-foreground"
-          >
-            <Lock aria-hidden="true" className="size-3.5 shrink-0" />
-            {t(
-              "Agent Team plugin is disabled. This worker conversation is read-only.",
-            )}
-          </div>
-        ) : worker && active ? (
+        {worker && active ? (
           <div className="shrink-0 px-3 pt-2 pb-3 sm:px-4">
             <form
               className="mx-auto flex w-full max-w-3xl flex-col rounded-2xl border border-border/80 bg-surface-raised/95 px-3 py-2 shadow-sm focus-within:border-border-strong"

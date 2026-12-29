@@ -113,7 +113,8 @@ async fn installed_old_official_plugin_reports_update_and_enforces_access_growth
     let old_service = PluginService::new(
         PluginServiceConfig::new(&data_dir)
             .with_catalog_source(repo.url.clone(), repo.git_ref.clone())
-            .with_bootstrap_official(true),
+            .with_bootstrap_official(true)
+            .with_official_seed_plugins(vec![AGENT_TEAM_KEY.into()]),
     )
     .await
     .expect("old agent-team service starts");
@@ -245,7 +246,7 @@ async fn installed_old_official_plugin_reports_update_and_enforces_access_growth
 }
 
 #[tokio::test]
-async fn legacy_collaboration_plugin_migrates_to_agent_team_on_startup() {
+async fn legacy_collaboration_plugin_is_retired_on_startup() {
     let temp = tempfile::tempdir().unwrap();
     let data_dir = temp.path().join("data");
 
@@ -279,38 +280,14 @@ async fn legacy_collaboration_plugin_migrates_to_agent_team_on_startup() {
     fs::create_dir_all(&legacy_kv).unwrap();
     fs::write(legacy_kv.join("marker.txt"), "keep").unwrap();
 
-    let repo = PluginRepo::new(&temp.path().join("catalog-repo"));
-    let mut target_manifest = declarative_manifest("agent-team", "1.1.0");
-    target_manifest["publisher"] = json!("braid");
-    target_manifest["name"] = json!("Agent Team");
-    repo.write_plugin(
-        "plugins/agent-team",
-        &target_manifest,
-        &[("README.md", "# Agent Team\n")],
-    );
-    repo.commit("add renamed agent-team");
-    let release = repo.release_entry(
-        "plugins/agent-team",
-        "declarative",
-        &["settings:own"],
-        Some("Agent Team renamed"),
-    );
-    let entry = repo.catalog_entry(
-        AGENT_TEAM_KEY,
-        "Agent Team",
-        "Renamed official plugin",
-        &["agent-team"],
-        true,
-        "plugins/agent-team",
-        vec![release],
-    );
-    repo.write_catalog(vec![entry]);
-
-    let migrated = PluginService::prepare(repo.config(&data_dir))
-        .await
-        .expect("prepare migrated service");
-    migrated.refresh_catalog().await.expect("refresh catalog");
-    migrated.start().await.expect("migrated service starts");
+    let retired = PluginService::prepare(
+        PluginServiceConfig::new(&data_dir)
+            .without_catalog_source()
+            .with_bootstrap_official(false),
+    )
+    .await
+    .expect("prepare retired service");
+    retired.start().await.expect("retired service starts");
 
     let lockfile = load_lockfile(&data_dir).unwrap().0;
     assert!(
@@ -318,12 +295,6 @@ async fn legacy_collaboration_plugin_migrates_to_agent_team_on_startup() {
         "legacy plugin key must be removed: {:?}",
         lockfile.plugins.keys().collect::<Vec<_>>()
     );
-    let entry = lockfile
-        .plugins
-        .get(AGENT_TEAM_KEY)
-        .expect("renamed plugin must be installed");
-    assert!(entry.enabled && entry.is_installed());
-    assert!(migrated.is_plugin_active(AGENT_TEAM_KEY));
     assert!(
         !data_dir
             .join("plugins")
@@ -331,14 +302,7 @@ async fn legacy_collaboration_plugin_migrates_to_agent_team_on_startup() {
             .exists()
     );
     assert_eq!(
-        fs::read_to_string(
-            data_dir
-                .join("plugins-data")
-                .join(AGENT_TEAM_KEY)
-                .join("kv")
-                .join("marker.txt")
-        )
-        .unwrap(),
+        fs::read_to_string(legacy_kv.join("marker.txt")).unwrap(),
         "keep"
     );
 }

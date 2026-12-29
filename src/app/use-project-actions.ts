@@ -710,9 +710,6 @@ export function useProjectActions(input: {
     threadId: string,
     draft: ComposerDraft,
   ): Promise<boolean | null> => {
-    if (draft.agentTeamEnabled === false) {
-      return null;
-    }
     if (draft.agentTeamDispatch) {
       return runAgentTeamDispatch(
         threadId,

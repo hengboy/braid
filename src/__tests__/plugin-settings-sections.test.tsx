@@ -165,6 +165,7 @@ function renderDialog(props: Partial<HostSettingsDialogProps> = {}) {
 const BUILTIN_LABELS = [
   "Appearance",
   "Composer",
+  "Agent Team",
   "Shortcuts",
   "Notifications",
   "Network",

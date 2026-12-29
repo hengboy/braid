@@ -35,6 +35,7 @@ import type {
   AgentSessionPreviewMessage,
   AgentSessionsHistoryAdoptResult,
   AgentSessionsHistoryScanResult,
+  AgentTeamAgentPreviewPromptResult,
   AgentTeamAgentProfile,
   AgentTeamPlaybookDefinition,
   AgentTeamPlaybookRun,
@@ -152,6 +153,7 @@ import { HostHeader } from "../features/host-status/HostHeader";
 import { SidebarUpdateCenter } from "../features/host-status/SidebarUpdateCenter";
 import { useUpdateCenter } from "../features/host-status/useUpdateCenter";
 import {
+  type AgentTeamSettingsClient,
   type HostConnectionStatus,
   type HostSettingsContext,
   type HostSwitcherHost,
@@ -169,7 +171,6 @@ import {
   getActivePluginCommands,
   getActivePluginPanelTitle,
   getPluginPrimarySettingsCategory,
-  isPluginActive,
   PluginComponentsRenderer,
   type PluginMarketplaceClient,
   PluginMarketplacePage,
@@ -909,8 +910,6 @@ function preloadLazyPanels(): void {
 preloadLazyPanels();
 
 /** Stable empty references so missing slices never jitter memoized children. */
-/** Qualified key of the hot-pluggable Agent Team plugin used for runtime gating. */
-const AGENT_TEAM_PLUGIN_KEY = "braid.agent-team";
 /** Host-wide tool pages the workspace pane can replace itself with. */
 type AppToolPage = SidebarTool | "plugins";
 
@@ -1323,10 +1322,6 @@ function AppContent({
     (state) => state.hosts[hostId]?.plugins ?? EMPTY_PLUGIN_STATE,
   );
   const supportsPlugins = descriptor?.capabilities.supports_plugins === true;
-  const agentTeamPluginActive =
-    supportsPlugins && pluginsState.loaded
-      ? isPluginActive(pluginsState.items, AGENT_TEAM_PLUGIN_KEY)
-      : true;
   const pluginsQuery = useQuery({
     queryKey: [
       ...pluginKeys.list(client.hostId).queryKey,
@@ -1395,6 +1390,62 @@ function AppContent({
         http.invokePluginPanelAction!(key, panelId, request),
     };
   }, [client.http]);
+  const agentTeamSettingsClient =
+    useMemo<AgentTeamSettingsClient | null>(() => {
+      const http = client.http;
+      if (!http.listAgentTeamAgents || !http.listAgentTeamPlaybooks) {
+        return null;
+      }
+      const refreshAgentTeam = () =>
+        void queryClient.invalidateQueries({
+          queryKey: agentTeamKeys.all(client.hostId),
+        });
+      return {
+        listAgents: () => http.listAgentTeamAgents!(),
+        listPlaybooks: () => http.listAgentTeamPlaybooks!(),
+        upsertAgent: async (input) => {
+          const result = (await client.submit({
+            method: "agent_team_agent_upsert",
+            input,
+            command_id: nextCommandId(),
+          })) as { agent: AgentTeamAgentProfile };
+          refreshAgentTeam();
+          return result.agent;
+        },
+        resetAgent: async (agentId) => {
+          const result = (await client.submit({
+            method: "agent_team_agent_reset",
+            agent_id: agentId ?? null,
+            command_id: nextCommandId(),
+          })) as { agents: AgentTeamAgentProfile[] };
+          refreshAgentTeam();
+          return result.agents;
+        },
+        deleteAgent: async (agentId) => {
+          await client.submit({
+            method: "agent_team_agent_delete",
+            agent_id: agentId,
+            command_id: nextCommandId(),
+          });
+          refreshAgentTeam();
+        },
+        previewAgentPrompt: (params) =>
+          client.submit({
+            method: "agent_team_agent_preview_prompt",
+            ...params,
+            command_id: nextCommandId(),
+          }) as Promise<AgentTeamAgentPreviewPromptResult>,
+        updatePolicy: async (params) => {
+          const result = (await client.submit({
+            method: "agent_team_policy_update",
+            ...params,
+            command_id: nextCommandId(),
+          })) as { policy: AgentTeamPolicy };
+          refreshAgentTeam();
+          return result.policy;
+        },
+      };
+    }, [client, queryClient]);
   const pluginPaletteCommands = useMemo(
     () => getActivePluginCommands(pluginsState.items, "palette"),
     [pluginsState.items],
@@ -2171,11 +2222,9 @@ function AppContent({
       }
       return await listAgents();
     },
-    enabled: agentTeamPluginActive && Boolean(client.http.listAgentTeamAgents),
+    enabled: Boolean(client.http.listAgentTeamAgents),
   });
-  const agentTeamAgents = agentTeamPluginActive
-    ? (agentTeamAgentsQuery.data ?? EMPTY_AGENT_TEAM_AGENTS)
-    : EMPTY_AGENT_TEAM_AGENTS;
+  const agentTeamAgents = agentTeamAgentsQuery.data ?? EMPTY_AGENT_TEAM_AGENTS;
   const agentTeamPlaybooksQuery = useQuery<AgentTeamPlaybookDefinition[]>({
     queryKey: agentTeamKeys.playbooks(client.hostId).queryKey,
     queryFn: async () => {
@@ -2185,12 +2234,9 @@ function AppContent({
       }
       return await listPlaybooks();
     },
-    enabled:
-      agentTeamPluginActive && Boolean(client.http.listAgentTeamPlaybooks),
+    enabled: Boolean(client.http.listAgentTeamPlaybooks),
   });
-  const agentTeamPlaybooks = agentTeamPluginActive
-    ? (agentTeamPlaybooksQuery.data ?? [])
-    : [];
+  const agentTeamPlaybooks = agentTeamPlaybooksQuery.data ?? [];
   const activeTurn =
     turns.find((turn) => ACTIVE_STATUSES.has(turn.status)) ?? undefined;
   useTrayMenu({
@@ -2704,7 +2750,6 @@ function AppContent({
     selectedProjectId,
     workspace,
     knownProjects,
-    agentTeamPluginActive,
     plugins:
       supportsPlugins && pluginsState.loaded ? pluginsState.items : undefined,
     drawerSizeForRegion,
@@ -5618,7 +5663,6 @@ function AppContent({
         onOpenBrowserSession={openBrowserSession}
         onOpenFile={openFile}
         onOpenSubagent={openSubagent}
-        agentTeamPluginActive={agentTeamPluginActive}
         agentTeamWorkers={agentTeamWorkers}
         agentTeamWorkerTurns={workerTurnsByWorker}
         agentTeamWorkerHotSnapshots={workerHotSnapshotsByWorker}
@@ -5892,7 +5936,6 @@ function AppContent({
         agentTeamWorkerHotSnapshots={workerHotSnapshotsByWorker}
         agentTeamApprovals={approvals}
         agentTeamPolicy={agentTeamPolicy}
-        agentTeamPluginActive={agentTeamPluginActive}
         pluginPanelClient={pluginPanelClient}
         pluginRevision={pluginsState.revision}
         onPluginNavigation={handlePluginNavigation}
@@ -6034,6 +6077,13 @@ function AppContent({
       },
     });
   }
+  paletteItems.push({
+    id: "agent_team_settings",
+    label: t("Agent Team settings..."),
+    group: t("Navigate"),
+    keywords: ["agent", "team", "agents", "playbooks", "orchestration"],
+    run: () => openSettingsCategory("agent-team"),
+  });
   if (canOpenBrowser) {
     paletteItems.push({
       id: "open_browser",
@@ -6367,6 +6417,8 @@ function AppContent({
             }}
             plugins={pluginsState.items}
             pluginSettingsClient={pluginSettingsClient}
+            agentTeamSettingsClient={agentTeamSettingsClient}
+            agentTeamPolicy={agentTeamPolicyGlobal}
             pluginPanelClient={pluginPanelClient}
             pluginRevision={pluginsState.revision}
             onPluginNavigation={handlePluginNavigation}

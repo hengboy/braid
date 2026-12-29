@@ -1,7 +1,7 @@
 // S16 — Agent Team Protocol v5 browser acceptance.
 //
-// Real embedded `./target/debug/braid`, real managed Chromium, real SQLite and
-// the real `braid.agent-team` sidecar process. Every case drives the UI first
+// Real embedded `./target/debug/braid`, real managed Chromium and real SQLite.
+// Core Agent Team is built into the host. Every case drives the UI first
 // and only uses authenticated HTTP/RPC reads (or a filesystem write into a real
 // worker worktree while the fake provider runs) where a deterministic provider
 // cannot emit the corresponding evidence itself.
@@ -94,11 +94,14 @@ async function waitTimelineSettled(page) {
   await waitForThreadIdle(page);
 }
 
-/** Opens the Agent Team plugin settings section in the Settings dialog. */
+/** Opens the core Agent Team settings category in the Settings dialog. */
 async function openAgentTeamSettings(page) {
   const dialog = await openSettingsCategory(page, "Agent Team");
   const tabs = dialog.getByRole("tablist", { name: "Agent Team" });
   await tabs.waitFor({ state: "visible", timeout: LONG_TIMEOUT });
+  await tabs
+    .getByRole("tab", { name: /^Team Agents \(4\)$/ })
+    .waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
   return { dialog, tabs };
 }
 
@@ -361,14 +364,14 @@ export default defineSuite({
   id: "S16",
   title: "Agent Team v5 browser acceptance",
   description:
-    "Real embedded-host acceptance of the Agent Team Protocol v5 surfaces: three-tab sidecar settings with unified zh/en copy, Composer mentions and Task Packet drawer, real worker collaboration with Artifacts pinning and the route-B worker detail panel, usage source and BY AGENT distribution, and real plugin hot-disable/re-enable graceful degradation.",
+    "Real embedded-host acceptance of the Agent Team Protocol v5 surfaces: three-tab core settings with unified zh/en copy, Composer mentions and Task Packet drawer, real worker collaboration with Artifacts pinning and the route-B worker detail panel, and usage source and BY AGENT distribution.",
   feature: "src/features/plugins",
   profile: "pure-browser",
   cases: [
     defineCase({
       id: "S16-C01",
       title:
-        "Settings → Plugins → Agent Team shows unified zh/en copy and the three sidecar tabs",
+        "Settings → Agent Team shows unified zh/en copy and the three core tabs",
       tags: ["agent-team", "plugins", "settings"],
       timeout: 180_000,
       async run(ctx) {
@@ -520,6 +523,9 @@ export default defineSuite({
               name: "Agent Team",
             });
             await tabs.waitFor({ state: "visible", timeout: LONG_TIMEOUT });
+            await tabs
+              .getByRole("tab", { name: /^团队 Agent \(4\)$/ })
+              .waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
             const tabNames = await tabs
               .getByRole("tab")
               .evaluateAll((nodes) =>
@@ -877,6 +883,12 @@ export default defineSuite({
               cardText.includes("Completed"),
               "The worker card must report completion.",
             );
+            const expand = card.getByRole("button", {
+              name: "Expand Agent Worker details",
+            });
+            if ((await expand.count()) > 0) {
+              await expand.click();
+            }
             const verification = card.getByTestId("agent-worker-verification");
             await verification.waitFor({
               state: "visible",
@@ -1585,329 +1597,40 @@ export default defineSuite({
     defineCase({
       id: "S16-C06",
       title:
-        "Plugin hot-disable degrades Agent Team surfaces gracefully and re-enable restores them",
-      tags: ["agent-team", "plugins", "hotplug"],
-      timeout: 300_000,
+        "Core Agent Team settings stays available without any plugin package",
+      tags: ["agent-team", "settings", "core"],
+      timeout: 180_000,
       async run(ctx) {
         const page = await ensureBaseline(ctx);
-        const projectId = await projectIdByName(page, REPO);
-        let threadId = "";
-        let workerId = "";
-        let switchedOff = false;
-
-        try {
-          await ctx.step(
-            "S16-C06-S01",
-            "Create a thread with a historical worker, pinned artifact and open worker detail",
-            async ({ check }) => {
-              const thread = await createMainThread(ctx, page, projectId);
-              threadId = thread.thread_id;
-              await waitTimelineSettled(page);
-              const known = await workerIdsOnTimeline(page);
-              ctx.sandbox.providers.setCodexMode("fast");
-              await dispatchAgent(page, {
-                agent: "implementer",
-                goal: "prepare a historical worker run",
-                provider: "codex",
-              });
-              workerId = await waitForNewWorkerCard(page, known, "any");
-              await waitForWorkerStatus(page, workerId, "completed");
-              await waitForThreadIdle(page);
-              const upserted = await apiRequest(
-                page,
-                "POST",
-                `/api/threads/${threadId}/artifacts`,
-                {
-                  path: "docs/hotplug-spec.md",
-                  title: "Hotplug Spec",
-                  kind: "spec",
-                  source: "main_session",
-                  source_worker_id: null,
-                  pinned: true,
-                },
+        await ctx.step(
+          "S16-C06-S01",
+          "The native Agent Team settings category lists agents, policy and playbooks",
+          async ({ check }) => {
+            const { dialog, tabs } = await openAgentTeamSettings(page);
+            const tabNames = await tabs
+              .getByRole("tab")
+              .evaluateAll((nodes) =>
+                nodes.map((node) => (node.textContent ?? "").trim()),
               );
-              check(
-                upserted.ok && upserted.data?.pinned === true,
-                `Hotplug fixture artifact must persist: HTTP ${upserted.status} ${upserted.text}`,
-              );
-              const panel = await openWorkerFromContextPanel(page, workerId);
-              check(
-                await panel
-                  .getByLabel("Follow up with Agent Worker")
-                  .isEnabled(),
-                "Before disabling, the historical worker detail must accept follow-ups.",
-              );
-              await closeReview(page);
-            },
-            { page },
-          );
-
-          await ctx.step(
-            "S16-C06-S02",
-            "Disabling braid.agent-team through Plugins makes worker detail read-only and hides composer Agent Team groups and the drawer",
-            async ({ check }) => {
-              await toggleAgentTeamPlugin(page, false);
-              switchedOff = true;
-              const panel = await openWorkerFromContextPanel(page, workerId);
-              await panel
-                .getByTestId("worker-readonly-notice")
-                .waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
-              check(
-                (
-                  (await panel
-                    .getByTestId("worker-readonly-notice")
-                    .textContent()) ?? ""
-                ).includes("read-only"),
-                "The disabled historical worker must show the read-only notice.",
-              );
-              check(
-                (await panel
-                  .getByLabel("Follow up with Agent Worker")
-                  .count()) === 0,
-                "Follow-up input must be disabled/removed while the plugin is off.",
-              );
-              check(
-                (await panel
-                  .getByRole("button", { name: "Send summary to lead" })
-                  .count()) === 0,
-                "Handoff controls must be removed while the plugin is off.",
-              );
-              check(
-                ((await panel.textContent()) ?? "").includes("hello from fake"),
-                "Historical worker turns must stay readable while disabled.",
-              );
-              await closeReview(page);
-              const workers = page.getByTestId("session-context-agent-workers");
-              await workers.waitFor({
-                state: "visible",
-                timeout: DEFAULT_TIMEOUT,
-              });
-              await workers
-                .getByTestId("session-context-agent-workers-readonly")
-                .waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
-              const card = page.locator(
-                `[data-agent-team-worker="${workerId}"]`,
-              );
-              await card.waitFor({
-                state: "visible",
-                timeout: DEFAULT_TIMEOUT,
-              });
-              const relayButton = card.getByRole("button", {
-                name: /Dispatch @reviewer/i,
-              });
-              if ((await relayButton.count()) > 0) {
-                check(
-                  await relayButton.isDisabled(),
-                  "One-click relay controls must be disabled read-only while the plugin is off.",
-                );
-              }
-              const relayBar = card.getByTestId("agent-worker-relay");
-              check(
-                ((await relayBar.textContent()) ?? "").includes(
-                  "Agent Team plugin disabled",
-                ),
-                "The worker card must label its relay actions read-only.",
-              );
-            },
-            { page },
-          );
-
-          await ctx.step(
-            "S16-C06-S03",
-            "While disabled the generic Artifacts section still renders and Pin stays writable",
-            async ({ check }) => {
-              const section = page.getByTestId("session-context-artifacts");
-              await section.waitFor({
-                state: "visible",
-                timeout: DEFAULT_TIMEOUT,
-              });
-              const toggle = page.getByTestId(
-                "session-context-artifacts-toggle",
-              );
-              if ((await toggle.getAttribute("aria-expanded")) !== "true") {
-                await toggle.click();
-              }
-              const pin = page.locator(
-                '[data-session-context-artifact-pin="docs/hotplug-spec.md"]',
-              );
-              await pin.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
-              check(
-                (await pin.isEnabled()) &&
-                  (await pin.getAttribute("aria-pressed")) === "true",
-                "Generic artifact Pin must remain enabled while the plugin is off.",
-              );
-              await pin.click();
-              await page.waitForFunction(
-                () =>
-                  document
-                    .querySelector(
-                      '[data-session-context-artifact-pin="docs/hotplug-spec.md"]',
-                    )
-                    ?.getAttribute("aria-pressed") === "false",
-                undefined,
-                { timeout: DEFAULT_TIMEOUT },
-              );
-              const listed = await apiJson(
-                page,
-                `/api/threads/${threadId}/artifacts`,
-              );
-              const artifacts = Array.isArray(listed)
-                ? listed
-                : (listed.artifacts ?? []);
-              const spec = artifacts.find(
-                (artifact) => artifact.path === "docs/hotplug-spec.md",
-              );
-              check(
-                spec?.pinned === false,
-                "Generic artifact unpin must persist through the host while the plugin is disabled.",
-              );
-              await pin.click();
-              await page.waitForFunction(
-                () =>
-                  document
-                    .querySelector(
-                      '[data-session-context-artifact-pin="docs/hotplug-spec.md"]',
-                    )
-                    ?.getAttribute("aria-pressed") === "true",
-                undefined,
-                { timeout: DEFAULT_TIMEOUT },
-              );
-            },
-            { page },
-          );
-
-          await ctx.step(
-            "S16-C06-S04",
-            "While disabled the Composer @ menu hides Agent Team groups and @implementer opens no Task Packet drawer",
-            async ({ check }) => {
-              await typeComposerText(page, "@");
-              const menu = page.getByRole("listbox", {
-                name: "Skills and commands",
-              });
-              await menu.waitFor({
-                state: "visible",
-                timeout: DEFAULT_TIMEOUT,
-              });
-              for (const group of [
-                "team-agents",
-                "playbooks",
-                "agent-workers",
-              ]) {
-                check(
-                  (await menu
-                    .locator(`fieldset[data-mention-group="${group}"]`)
-                    .count()) === 0,
-                  `The disabled @ menu must not render the ${group} group.`,
-                );
-              }
-              const artifactGroup = menu.locator(
-                'fieldset[data-mention-group="artifacts-files"]',
-              );
-              await artifactGroup.waitFor({
-                state: "visible",
-                timeout: DEFAULT_TIMEOUT,
-              });
-              check(
-                ((await artifactGroup.textContent()) ?? "").includes(
-                  "Hotplug Spec",
-                ) ||
-                  ((await artifactGroup.textContent()) ?? "").includes(
-                    "hotplug-spec.md",
-                  ),
-                "Generic pinned artifacts must stay in the Artifacts & Files group while disabled.",
-              );
-              await clearComposer(page);
-              await typeComposerText(page, "@implementer ship while disabled");
-              await page.keyboard.press("Escape").catch(() => undefined);
-              check(
-                (await page.getByTestId("composer-task-packet").count()) ===
-                  0 &&
-                  (await page.getByTestId("task-packet-drawer").count()) === 0,
-                "Typing @implementer while disabled must not open the Task Packet drawer.",
-              );
-              await clearComposer(page);
-              const panel = await openWorkerFromContextPanel(page, workerId);
-              check(
-                (await panel
-                  .getByLabel("Follow up with Agent Worker")
-                  .count()) === 0 &&
-                  (await panel
-                    .getByTestId("worker-readonly-notice")
-                    .count()) === 1,
-                "Historical worker detail must remain read-only after the plugin is disabled.",
-              );
-              await closeReview(page);
-            },
-            { page },
-          );
-
-          await ctx.step(
-            "S16-C06-S05",
-            "Re-enabling braid.agent-team immediately restores the @ groups, Task Packet drawer and Follow-up",
-            async ({ check }) => {
-              await toggleAgentTeamPlugin(page, true);
-              switchedOff = false;
-              await typeComposerText(page, "@");
-              const menu = page.getByRole("listbox", {
-                name: "Skills and commands",
-              });
-              await menu.waitFor({ state: "visible", timeout: LONG_TIMEOUT });
-              for (const group of [
-                "team-agents",
-                "playbooks",
-                "agent-workers",
-              ]) {
-                await menu
-                  .locator(`fieldset[data-mention-group="${group}"]`)
-                  .waitFor({ state: "visible", timeout: LONG_TIMEOUT });
-                check(
-                  (await menu
-                    .locator(`fieldset[data-mention-group="${group}"]`)
-                    .count()) === 1,
-                  `Re-enabling must restore the ${group} @ menu group.`,
-                );
-              }
-              await clearComposer(page);
-              await typeComposerText(page, "@implementer restored dispatch");
-              const capsule = page.getByTestId("task-packet-capsule");
-              await capsule.waitFor({
-                state: "visible",
-                timeout: LONG_TIMEOUT,
-              });
-              await capsule.click();
-              const drawer = page.getByRole("dialog", { name: "Task Packet" });
-              await drawer.waitFor({ state: "visible", timeout: LONG_TIMEOUT });
-              check(
-                ((await drawer.textContent()) ?? "").includes(
-                  "Artifact: Hotplug Spec",
-                ),
-                "The restored Task Packet drawer must link pinned artifacts again.",
-              );
-              await page.keyboard.press("Escape");
-              await drawer.waitFor({
-                state: "hidden",
-                timeout: DEFAULT_TIMEOUT,
-              });
-              await clearComposer(page);
-              const panel = await openWorkerFromContextPanel(page, workerId);
-              await panel
-                .getByLabel("Follow up with Agent Worker")
-                .waitFor({ state: "visible", timeout: LONG_TIMEOUT });
-              check(
-                await panel
-                  .getByLabel("Follow up with Agent Worker")
-                  .isEnabled(),
-                "Re-enabling must restore the worker Follow-up input.",
-              );
-              await closeReview(page);
-            },
-            { page },
-          );
-        } finally {
-          if (switchedOff) {
-            await toggleAgentTeamPlugin(page, true).catch(() => undefined);
-          }
-        }
+            check(
+              tabNames.length === 3 &&
+                tabNames[0] === "Team Agents (4)" &&
+                tabNames[1] === "Collaboration Policy" &&
+                tabNames[2] === "Playbooks (3)",
+              `Core Agent Team settings must render the three core tabs, saw ${JSON.stringify(tabNames)}.`,
+            );
+            const text = (await dialog.textContent()) ?? "";
+            check(
+              text.includes("@scout") &&
+                text.includes("@implementer") &&
+                text.includes("@reviewer") &&
+                text.includes("@orchestrator"),
+              "Core Agent Team settings must list the four built-in Team Agents.",
+            );
+            await closeSettings(page);
+          },
+          { page },
+        );
       },
     }),
   ],

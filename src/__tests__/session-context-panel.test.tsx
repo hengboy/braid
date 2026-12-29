@@ -2716,7 +2716,6 @@ describe("U7 Agent Workers split with preserved context usage", () => {
       turns: [usageTurn()],
       agentTeamWorkers: workerFixtures,
       agentTeamPolicy: teamPolicy,
-      agentTeamEnabled: true,
       subagents: [
         subagentSummary({
           subagent_id: "sa-native",
@@ -2751,20 +2750,21 @@ describe("U7 Agent Workers split with preserved context usage", () => {
     expect(within(workers).queryByText("Native audit")).toBeNull();
   });
 
-  it("hides Agent Workers for a plugin-disabled host with no history and keeps historical workers read-only", async () => {
+  it("keeps Agent Workers section as a core feature with interactive historical rows", async () => {
     const user = userEvent.setup();
     const onOpen = vi.fn();
     const first = renderDirect({
       contextUsage: { used_tokens: 10_000, window_tokens: 200_000 },
-      agentTeamEnabled: false,
     });
-    expect(screen.queryByTestId("session-context-agent-workers")).toBeNull();
+    expect(screen.getByTestId("session-context-agent-workers")).toBeVisible();
+    expect(
+      screen.getByTestId("session-context-agent-workers"),
+    ).toHaveTextContent("No Agent Workers yet.");
     expect(screen.getByTestId("session-context-context")).toBeVisible();
 
     first.unmount();
     renderDirect({
       contextUsage: { used_tokens: 10_000, window_tokens: 200_000 },
-      agentTeamEnabled: false,
       agentTeamWorkers: workerFixtures,
       agentTeamPolicy: teamPolicy,
       onOpenAgentTeamWorker: onOpen,
@@ -2772,11 +2772,11 @@ describe("U7 Agent Workers split with preserved context usage", () => {
     const workers = screen.getByTestId("session-context-agent-workers");
     expect(workers).toBeVisible();
     expect(
-      screen.getByTestId("session-context-agent-workers-readonly"),
-    ).toHaveTextContent("Read-only");
+      screen.queryByTestId("session-context-agent-workers-readonly"),
+    ).toBeNull();
     expect(
       screen.getByTestId("session-context-agent-team-slots"),
-    ).toHaveTextContent("0/4");
+    ).toHaveTextContent("1/4");
     const row = workers.querySelector(
       '[data-session-context-agent-worker="worker-run"]',
     ) as HTMLElement;

@@ -3,6 +3,11 @@ export {
   type AboutSettingsPanelProps,
 } from "./AboutSettings";
 export {
+  type AgentTeamSettingsClient,
+  AgentTeamSettingsPanel,
+  type AgentTeamSettingsPanelProps,
+} from "./AgentTeamSettingsPanel";
+export {
   downloadLabel,
   downloadPercent,
   formatByteCount,

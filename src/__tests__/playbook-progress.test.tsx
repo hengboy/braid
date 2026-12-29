@@ -107,7 +107,6 @@ describe("PlaybookProgressBar", () => {
       <PlaybookProgressBar
         runs={[run]}
         playbooks={[featureFlow]}
-        pluginEnabled
         onAdvance={onAdvance}
         onSkip={onSkip}
         onCancel={onCancel}
@@ -142,30 +141,24 @@ describe("PlaybookProgressBar", () => {
     expect(onCancel).toHaveBeenCalledWith(run);
   });
 
-  it("is read-only while the Agent Team plugin is disabled", () => {
+  it("exposes human-gate actions as a core Agent Team feature", () => {
     const run = playbookRun();
-    const onAdvance = vi.fn();
     renderBar(
       <PlaybookProgressBar
         runs={[run]}
         playbooks={[featureFlow]}
-        pluginEnabled={false}
-        onAdvance={onAdvance}
+        onAdvance={vi.fn()}
+        onSkip={vi.fn()}
+        onCancel={vi.fn()}
       />,
     );
 
     const bar = screen.getByTestId("playbook-progress-bar");
-    expect(bar).toHaveAttribute("data-plugin-enabled", "false");
-    expect(
-      within(bar).getByText(
-        "Read-only while the Agent Team plugin is disabled.",
-      ),
-    ).toBeInTheDocument();
-    expect(within(bar).queryByRole("button", { name: "Advance" })).toBeNull();
-    expect(within(bar).queryByRole("button", { name: "Skip" })).toBeNull();
-    expect(within(bar).queryByRole("button", { name: "Cancel" })).toBeNull();
+    expect(bar).not.toHaveAttribute("data-plugin-enabled");
+    expect(within(bar).getByRole("button", { name: "Advance" })).toBeEnabled();
+    expect(within(bar).getByRole("button", { name: "Skip" })).toBeEnabled();
+    expect(within(bar).getByRole("button", { name: "Cancel" })).toBeEnabled();
     expect(within(bar).getByText("Confirm Plan")).toBeInTheDocument();
-    expect(onAdvance).not.toHaveBeenCalled();
   });
 
   it("selects the latest active run and hides when every run is terminal", () => {
@@ -189,15 +182,12 @@ describe("PlaybookProgressBar", () => {
     expect(isPlaybookRunActive(completed)).toBe(false);
 
     const { container, rerender } = renderBar(
-      <PlaybookProgressBar runs={[completed]} pluginEnabled />,
+      <PlaybookProgressBar runs={[completed]} />,
     );
     expect(container).toBeEmptyDOMElement();
 
     rerender(
-      <PlaybookProgressBar
-        runs={[completed, olderActive, newerActive]}
-        pluginEnabled
-      />,
+      <PlaybookProgressBar runs={[completed, olderActive, newerActive]} />,
     );
     const bar = screen.getByTestId("playbook-progress-bar");
     expect(bar).toHaveAttribute("data-playbook-id", "review-gate");
@@ -211,7 +201,6 @@ describe("PlaybookProgressBar", () => {
       <PlaybookProgressBar
         runs={[waiting]}
         playbooks={[featureFlow]}
-        pluginEnabled
         onCommand={onCommand}
       />,
     );
@@ -232,7 +221,6 @@ describe("PlaybookProgressBar", () => {
       <I18nProvider language="en">
         <PlaybookProgressBar
           runs={[playbookRun({ status: "running" })]}
-          pluginEnabled
           onCommand={onCommand}
         />
       </I18nProvider>,
@@ -250,7 +238,6 @@ describe("PlaybookProgressBar", () => {
       <PlaybookProgressBar
         runs={[playbookRun()]}
         playbooks={[featureFlow]}
-        pluginEnabled
         onAdvance={vi.fn()}
         onSkip={vi.fn()}
         onCancel={vi.fn()}

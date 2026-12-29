@@ -546,4 +546,49 @@ export const zhHosts: Record<string, string> = {
   "Declarative plugin settings.": "声明式插件设置。",
   "Plugin settings are unavailable on this host.": "此主机不支持插件设置。",
   "Plugin panels are unavailable on this host.": "此主机不支持插件面板。",
+
+  "Team Agents, collaboration policies and Playbooks.":
+    "团队 Agent、协作策略与 Playbooks。",
+  "Manage Team Agents, model overrides, collaboration policies and Playbooks.":
+    "管理团队 Agent、模型覆盖、协作策略与 Playbooks。",
+  "Heterogeneous avoidance (Upstream + Main)":
+    "异构路由避让（Upstream + Main）",
+  "Team Agents inherit the Main Session permission mode; @scout and @reviewer default to read-only under Supervised, while @implementer defaults to Supervised → isolated_worktree.":
+    "团队 Agent 默认继承主会话权限模式；Supervised 下 @scout 与 @reviewer 默认只读，@implementer 默认使用 Supervised → isolated_worktree（隔离工作树）。",
+  "Edit @{id}": "编辑 @{id}",
+  "Delegation depth {depth}": "委派深度 {depth}",
+  "Built-in": "内置",
+  Custom: "自定义",
+  "Add Team Agent": "添加团队 Agent",
+  "Create Team Agent": "创建团队 Agent",
+  "Edit Team Agent": "编辑团队 Agent",
+  "Agent id": "Agent ID",
+  "Permission policy": "权限策略",
+  "System prompt": "系统提示词",
+  "Prompt preview": "提示词预览",
+  "Preview prompt": "预览提示词",
+  "Delete Team Agent": "删除团队 Agent",
+  "Auto-merge clean worktrees": "自动合并干净工作树",
+  "Auto-feedback results to lead session": "自动回传结果到主会话",
+  "Save policy": "保存策略",
+  "Max concurrency": "最大并发",
+  "Review rounds limit": "评审轮次上限",
+  "Loading Team Agents…": "正在加载团队 Agent…",
+  "No Team Agents configured.": "尚未配置团队 Agent。",
+  "Loading Playbooks…": "正在加载 Playbooks…",
+  "No Playbooks available.": "暂无可用 Playbooks。",
+  "Could not load Agent Team settings.": "无法加载 Agent Team 设置。",
+  "The Agent Team change could not be saved.": "无法保存 Agent Team 更改。",
+  "Agent Team settings are unavailable on this host.":
+    "此主机不支持 Agent Team 设置。",
+  "Team Agent saved.": "团队 Agent 已保存。",
+  "Team Agent reset to defaults.": "团队 Agent 已恢复默认。",
+  "Team Agent deleted.": "团队 Agent 已删除。",
+  "Heterogeneous routing updated.": "异构路由设置已更新。",
+  "Prompt preview updated.": "提示词预览已更新。",
+  "Collaboration policy saved.": "协作策略已保存。",
+  "Avoid upstream worker providers and the Main Session provider.":
+    "避开上游 Worker 提供方与主会话提供方。",
+  "Agent id must be 2–32 lowercase letters, digits, _ or -.":
+    "Agent ID 必须为 2–32 位小写字母、数字、_ 或 -。",
 };

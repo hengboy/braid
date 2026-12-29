@@ -59,8 +59,6 @@ export type PlaybookProgressBarProps = {
   runs: readonly AgentTeamPlaybookRun[];
   /** Host playbook definitions, used to resolve stage titles and gate kinds. */
   playbooks?: readonly AgentTeamPlaybookDefinition[];
-  /** Whether the `braid.agent-team` plugin is active; false is read-only. */
-  pluginEnabled: boolean;
   /** Confirms the current human gate or advances one stage. */
   onAdvance?: (run: AgentTeamPlaybookRun, note?: string | null) => unknown;
   /** Skips the current gated stage. */
@@ -87,7 +85,6 @@ type PlaybookAction = "advance" | "skip" | "cancel";
 export function PlaybookProgressBar({
   runs,
   playbooks,
-  pluginEnabled,
   onAdvance,
   onSkip,
   onCancel,
@@ -169,7 +166,6 @@ export function PlaybookProgressBar({
       data-testid="playbook-progress-bar"
       data-playbook-id={run.playbook_id}
       data-playbook-status={run.status}
-      data-plugin-enabled={pluginEnabled ? "true" : "false"}
       className={cn(
         "mx-auto flex w-full max-w-3xl flex-col gap-1.5 rounded-card border border-border bg-surface px-3 py-2",
         className,
@@ -215,55 +211,49 @@ export function PlaybookProgressBar({
         ) : null}
 
         <div className="ml-auto flex flex-wrap items-center gap-1">
-          {pluginEnabled ? (
-            waitingGate ? (
-              <>
-                {advance ? (
-                  <Button
-                    size="sm"
-                    variant="default"
-                    disabled={actionsDisabled}
-                    onClick={() => void advance()}
-                  >
-                    {t("Advance")}
-                  </Button>
-                ) : null}
-                {skip ? (
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    disabled={actionsDisabled}
-                    onClick={() => void skip()}
-                  >
-                    {t("Skip")}
-                  </Button>
-                ) : null}
-                {cancel ? (
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    disabled={actionsDisabled}
-                    onClick={() => void cancel()}
-                  >
-                    {t("Cancel")}
-                  </Button>
-                ) : null}
-              </>
-            ) : cancel ? (
-              <Button
-                size="sm"
-                variant="ghost"
-                disabled={actionsDisabled}
-                onClick={() => void cancel()}
-              >
-                {t("Cancel")}
-              </Button>
-            ) : null
-          ) : (
-            <span className="text-[10.5px] text-muted-foreground">
-              {t("Read-only while the Agent Team plugin is disabled.")}
-            </span>
-          )}
+          {waitingGate ? (
+            <>
+              {advance ? (
+                <Button
+                  size="sm"
+                  variant="default"
+                  disabled={actionsDisabled}
+                  onClick={() => void advance()}
+                >
+                  {t("Advance")}
+                </Button>
+              ) : null}
+              {skip ? (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={actionsDisabled}
+                  onClick={() => void skip()}
+                >
+                  {t("Skip")}
+                </Button>
+              ) : null}
+              {cancel ? (
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  disabled={actionsDisabled}
+                  onClick={() => void cancel()}
+                >
+                  {t("Cancel")}
+                </Button>
+              ) : null}
+            </>
+          ) : cancel ? (
+            <Button
+              size="sm"
+              variant="ghost"
+              disabled={actionsDisabled}
+              onClick={() => void cancel()}
+            >
+              {t("Cancel")}
+            </Button>
+          ) : null}
         </div>
       </div>
 

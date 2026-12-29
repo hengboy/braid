@@ -294,8 +294,6 @@ export type ThreadWorkspaceProps = {
   >;
   /** Effective Agent Team policy of this thread. */
   agentTeamPolicy?: AgentTeamPolicy | null;
-  /** Whether the Agent Team plugin is active; false disables new worker actions. */
-  agentTeamPluginActive?: boolean;
   /** Reads one Agent Worker's structured turns and live hot snapshot. */
   onLoadAgentTeamWorkerTurns?: (
     threadId: string,
@@ -651,7 +649,6 @@ export function ThreadWorkspace({
   onLoadAgentTeamAgents,
   onLoadAgentTeamPlaybooks,
   agentTeamPolicy = null,
-  agentTeamPluginActive = true,
   onLoadAgentTeamWorkerTurns,
   onOpenAgentTeamWorker,
   onOpenAgentTeamDiff,
@@ -744,10 +741,9 @@ export function ThreadWorkspace({
   onOpenAgentSettings,
 }: ThreadWorkspaceProps) {
   const t = useT();
-  const agentTeamEnabled = agentTeamPluginActive !== false;
   const visibleAgentTeamWorkers = agentTeamWorkers;
-  const visibleAgentTeamAgents = agentTeamEnabled ? agentTeamAgents : [];
-  const visibleAgentTeamPlaybooks = agentTeamEnabled ? agentTeamPlaybooks : [];
+  const visibleAgentTeamAgents = agentTeamAgents;
+  const visibleAgentTeamPlaybooks = agentTeamPlaybooks;
   const visibleAgentTeamPolicy = agentTeamPolicy;
   const hasHot = (hotTurnId ?? null) !== null;
   const hotToolsSnapshot = useMemo(
@@ -1470,7 +1466,6 @@ export function ThreadWorkspace({
                   onLoadAgentTeamPlaybooks={onLoadAgentTeamPlaybooks}
                   onSearchFiles={onSearchFiles}
                   pluginMentions={pluginComposerMentions}
-                  agentTeamMenuEnabled={agentTeamEnabled}
                   defaults={resolvedDefaults}
                   adoptDefaultsOnChange
                   restorePosture={false}
@@ -1738,7 +1733,6 @@ export function ThreadWorkspace({
     subagents,
     subagentItemsByRun,
     agentTeamWorkers: visibleAgentTeamWorkers,
-    agentTeamPluginActive: agentTeamEnabled,
     projectRootPath,
     onOpenSubagent: openSubagentFromPanel,
     onOpenAgentTeamWorker: openAgentTeamWorkerFromPanel,
@@ -1916,7 +1910,6 @@ export function ThreadWorkspace({
                   <PlaybookProgressBar
                     runs={playbookRuns}
                     playbooks={visibleAgentTeamPlaybooks}
-                    pluginEnabled={agentTeamEnabled}
                     onCommand={onCommand}
                   />
                 </div>
@@ -1989,7 +1982,6 @@ export function ThreadWorkspace({
                     agentTeamWorkerHotSnapshots[openAgentTeamWorkerId] ?? null
                   }
                   approvals={timelineApprovals}
-                  pluginEnabled={agentTeamEnabled}
                   embedded={false}
                   onClose={() => setOpenAgentTeamWorkerId(null)}
                   onCommand={onCommand}
@@ -2118,7 +2110,6 @@ export function ThreadWorkspace({
                 agentTeamWorkers={visibleAgentTeamWorkers}
                 turns={turns}
                 agentTeamPolicy={visibleAgentTeamPolicy}
-                agentTeamEnabled={agentTeamEnabled}
                 onOpenAgentTeamWorker={openAgentTeamWorkerFromPanel}
                 plugins={plugins}
                 pluginCommands={pluginSessionContextCommands}
@@ -2287,7 +2278,6 @@ export function ThreadWorkspace({
                 onLoadAgentTeamPlaybooks={onLoadAgentTeamPlaybooks}
                 onSearchFiles={onSearchFiles}
                 pluginMentions={pluginComposerMentions}
-                agentTeamMenuEnabled={agentTeamEnabled}
                 onDefaultsChange={onComposerDefaultsChange}
                 undoShortcut={composerUndoShortcut}
                 initialInput={initialComposerInput}

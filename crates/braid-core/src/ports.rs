@@ -256,9 +256,6 @@ impl PluginRuntimeGate for AllowAllPluginsGate {
     }
 }
 
-/// Qualified key of the standalone Agent Team plugin.
-pub const AGENT_TEAM_PLUGIN_KEY: &str = "braid.agent-team";
-
 /// Everything an adapter needs to start one turn.
 #[derive(Clone, Debug)]
 pub struct TurnContext {

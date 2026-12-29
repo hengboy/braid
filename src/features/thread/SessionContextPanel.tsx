@@ -163,8 +163,6 @@ export type SessionContextPanelProps = {
   turns?: readonly Turn[];
   /** Effective Agent Team policy supplying the concurrency slot cap. */
   agentTeamPolicy?: AgentTeamPolicy | null;
-  /** Whether the Agent Team plugin is active; false disables new actions. */
-  agentTeamEnabled?: boolean;
   /** Opens or focuses one Agent Worker conversation in the workbench. */
   onOpenAgentTeamWorker?: (workerId: string, title?: string) => void;
   /** Legacy alias for `onOpenAgentTeamWorker`. */
@@ -527,7 +525,6 @@ export function SessionContextPanel({
   agentTeamWorkers = [],
   turns = [],
   agentTeamPolicy = null,
-  agentTeamEnabled = true,
   onOpenAgentTeamWorker,
   onOpenAgentTeamRun,
   plugins = [],
@@ -574,11 +571,9 @@ export function SessionContextPanel({
   const running = subagents.filter((run) => run.status === "running");
   const openWorker = onOpenAgentTeamWorker ?? onOpenAgentTeamRun;
   const workerRows = agentTeamWorkers ?? [];
-  const agentTeamActiveCount = agentTeamEnabled
-    ? workerRows.filter(agentWorkerActive).length
-    : 0;
+  const agentTeamActiveCount = workerRows.filter(agentWorkerActive).length;
   const agentTeamMaxConcurrency = agentTeamPolicy?.max_concurrency ?? 4;
-  const showsAgentWorkersSection = agentTeamEnabled || workerRows.length > 0;
+  const showsAgentWorkersSection = true;
   const costSummary = useMemo(
     () => summarizeSessionCost(turns, workerRows),
     [turns, workerRows],
@@ -1413,16 +1408,6 @@ export function SessionContextPanel({
             >
               {`${agentTeamActiveCount}/${agentTeamMaxConcurrency}`}
             </Badge>
-            {!agentTeamEnabled ? (
-              <Badge
-                tone="neutral"
-                data-testid="session-context-agent-workers-readonly"
-                title={t("Agent Team plugin is disabled; history is read-only")}
-                className="shrink-0 px-1.5 py-0 text-[10px] leading-[15px]"
-              >
-                {t("Read-only")}
-              </Badge>
-            ) : null}
           </div>
           <button
             type="button"

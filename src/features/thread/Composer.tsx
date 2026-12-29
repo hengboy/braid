@@ -169,8 +169,6 @@ export type ComposerDraft = {
   agentTeamTargets?: AgentTeamWorkerSpawnTarget[];
   /** Structured quick-dispatch plan for a line-start Agent Team mention. */
   agentTeamDispatch?: AgentTeamDispatchPlan;
-  /** Whether Agent Team mention interception is enabled (plugin active). */
-  agentTeamEnabled?: boolean;
 };
 
 /**
@@ -311,7 +309,6 @@ export type ComposerProps = {
    * Explicit switch for Agent Team mentions; false hides Team Agents,
    * Playbooks and Agent Workers and stops line-start interception.
    */
-  agentTeamMenuEnabled?: boolean;
   /** Omits the top host, project and branch strip in a thread detail view. */
   hideContextBar?: boolean;
   /** Posture a fresh conversation starts from, resolved from the last used one. */
@@ -682,7 +679,6 @@ export function Composer({
   pluginMentions = [],
   onLoadAgentTeamAgents,
   onLoadAgentTeamPlaybooks,
-  agentTeamMenuEnabled: agentTeamMenuEnabledProp = true,
   hideContextBar = false,
   defaults,
   onDefaultsChange,
@@ -924,7 +920,7 @@ export function Composer({
   const extensionsSupported =
     Boolean(onLoadAgentExtensions) &&
     capabilities?.supports_agent_extensions === true;
-  const agentTeamMenuEnabled = agentTeamMenuEnabledProp !== false;
+  const agentTeamMenuEnabled = true;
   const effectiveAgentTeamAgents = agentTeamMenuEnabled
     ? (agentTeamAgents ?? loadedAgentTeamAgents ?? [])
     : [];
@@ -2452,7 +2448,6 @@ export function Composer({
         text: message,
         ...(agentTeamDispatch ? { agentTeamDispatch } : {}),
         ...(agentTeamTargets ? { agentTeamTargets } : {}),
-        agentTeamEnabled: agentTeamMenuEnabled,
         provider: providerId,
         model: modelId,
         reasoningEffort: submittedReasoning,

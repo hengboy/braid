@@ -249,15 +249,13 @@ role/run 线协议与数据库命名以及旧的 role 提及语法全部移除�
   Worker 提供方与 Main Session 提供方的并集，并持久化 `routing_note`。根 Worker 完成后可按策略生成
   一条去重的宿主定向唤醒轮次，其 `wake_source` 区分 `agent_team_feedback` 与后台任务唤醒，并与
   `agent_team_wait` 消费去重，时间线渲染来源专属提示条。
-- **Artifacts、用量与插件边界。** 线程 Artifacts（`proj_thread_artifacts`）属于通用宿主：自动推导的
-  与持久化的 Spec/Plan/Report/Doc 条目在唯一 Artifacts 区块合并，可固定为默认交接上下文，并在插件
-  停用后继续可用。Worker 成本跨 follow-up 累计并合入 `GET /api/usage` 的 `sources` 与 `by_agent`
-  （UsagePanel 仅在插件启用或存在历史 Worker 数据时显示来源筛选与 BY AGENT 卡片）。Team Agents、
-  Agent Workers、Playbooks、Task Packet 抽屉、一键接力、异构路由与所有 `agent_team_*` RPC/HTTP/MCP
-  表面均由可热插拔的 `braid.agent-team` 插件门控；停用时隐藏这些撰写器分组与抽屉，历史 Worker 详情
-  以只读形式保留，通用 Artifacts 表面不受影响。Agent Team 插件设置挂在 Settings → Plugins →
-  Agent Team，由 `host.agent_team.*` 桥接提供 Team Agents、Collaboration policy 与 Playbooks 三个
-  标签页。
+- **Artifacts、用量与核心 Agent Team 设置。** 线程 Artifacts（`proj_thread_artifacts`）属于通用宿主：
+  自动推导的与持久化的 Spec/Plan/Report/Doc 条目在唯一 Artifacts 区块合并，可固定为默认交接上下文。
+  Worker 成本跨 follow-up 累计并合入 `GET /api/usage` 的 `sources` 与 `by_agent`（UsagePanel 在数据
+  带有 Agent Team Worker 记录时显示来源筛选与 BY AGENT 卡片）。Team Agents、Agent Workers、Playbooks、
+  Task Packet 抽屉、一键接力、异构路由与所有 `agent_team_*` RPC/HTTP/MCP 表面都是 Braid 核心能力，
+  始终可用，不再依赖插件。Settings → Agent Team（位于核心 System 分组）直接提供原生 Team Agents、
+  Collaboration policy 与 Playbooks 三个标签页。
 
 ## 通信架构设计
 
@@ -595,10 +593,10 @@ pnpm --dir desktop pack:win   # Windows x64 NSIS
   Worktrees（受支持时）、Pull requests、Issues 与 Usage 工作工具组成左对齐的纯图标按钮组，
   右侧是 Updates 入口与 Settings，两组之间没有分隔线；工作工具与
   Settings 各有无障碍名称与匹配的 title，Updates 的无障碍名称为 `Updates` 并带有动态状态 title；
-  审批入口保留在撰写器的主机切换器与命令面板中。Settings 是两栏对话框，System 分组按顺序列出 Appearance、Composer、Shortcuts、Notifications、
-  Network、Projects、Providers、Hosts、CLI & Skills、Devices 与 About & Diagnostics，并在 Plugins
-  分组下挂载已启用插件的设置页（例如 Settings → Plugins → Agent Team，内含 Team Agents、
-  Collaboration policy 与 Playbooks 标签页）；右栏按需呈现：主题与 Seasonal Effects 开关、新草稿的
+  审批入口保留在撰写器的主机切换器与命令面板中。Settings 是两栏对话框，System 分组按顺序列出 Appearance、Composer、Agent Team、Shortcuts、
+  Notifications、Network、Projects、Providers、Hosts、CLI & Skills、Devices 与 About & Diagnostics，
+  并在 Plugins 分组下挂载已启用插件的设置页；Agent Team 是核心 System 设置分类，内含 Team Agents、
+  Collaboration policy 与 Playbooks 标签页；右栏按需呈现：主题与 Seasonal Effects 开关、新草稿的
   撰写器默认值与收藏模型、键盘快捷键、桌面通知偏好、按项目的 Auto worktree、provider 更新、远程宿主
   管理、带行内撤销确认的已配对设备，以及宿主身份、桌面更新与诊断；Notifications 与 Hosts 分组在
   浏览器构建中显示桌面端专属提示。

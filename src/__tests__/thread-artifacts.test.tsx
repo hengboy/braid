@@ -241,7 +241,6 @@ function renderWorkspace(
       agentTeamWorkers={options.workers ?? [worker()]}
       threadArtifacts={options.artifacts ?? [persistedPlan()]}
       playbookRuns={options.playbookRuns ?? []}
-      agentTeamPluginActive={options.pluginEnabled ?? true}
       onOpenAgentTeamWorker={vi.fn()}
     />,
   );
@@ -328,12 +327,11 @@ describe("ThreadWorkspace Artifacts integration", () => {
     );
   });
 
-  it("keeps generic Artifacts available with the Agent Team plugin disabled", async () => {
+  it("keeps generic Artifacts available as a core feature", async () => {
     const user = userEvent.setup();
     const onCommand = vi.fn(async () => ({ ok: true }));
     const onOpenFile = vi.fn();
     renderWorkspace({
-      pluginEnabled: false,
       onCommand,
       onOpenFile,
     });
@@ -354,8 +352,8 @@ describe("ThreadWorkspace Artifacts integration", () => {
       ),
     );
     expect(
-      screen.getByTestId("session-context-agent-workers-readonly"),
-    ).toBeVisible();
+      screen.queryByTestId("session-context-agent-workers-readonly"),
+    ).toBeNull();
   });
 });
 
@@ -441,16 +439,11 @@ describe("ThreadWorkspace PlaybookProgressBar wiring", () => {
   };
 
   it("renders the persisted playbook progress bar above the timeline", () => {
-    const view = renderWorkspace({ playbookRuns: [run] });
-    expect(screen.getByTestId("playbook-progress-bar")).toBeVisible();
-    expect(screen.getByTestId("playbook-progress-bar")).toHaveAttribute(
-      "data-playbook-id",
-      "feature-flow",
-    );
-    view.unmount();
-    renderWorkspace({ playbookRuns: [run], pluginEnabled: false });
+    renderWorkspace({ playbookRuns: [run] });
     const bar = screen.getByTestId("playbook-progress-bar");
-    expect(bar).toHaveAttribute("data-plugin-enabled", "false");
+    expect(bar).toBeVisible();
+    expect(bar).toHaveAttribute("data-playbook-id", "feature-flow");
+    expect(bar).not.toHaveAttribute("data-plugin-enabled");
     expect(bar).toHaveTextContent("@feature-flow");
   });
 });

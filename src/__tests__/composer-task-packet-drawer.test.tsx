@@ -547,7 +547,6 @@ describe("Agent Team dual-semantic routing in useProjectActions", () => {
       dispatchMode: "start_immediately",
       deliveryIntent: "auto",
       attachments: ["att-1"],
-      agentTeamEnabled: true,
       ...overrides,
     };
   }
@@ -749,22 +748,21 @@ describe("Agent Team dual-semantic routing in useProjectActions", () => {
     });
   });
 
-  it("never intercepts line-start @agent when the plugin is disabled", async () => {
+  it("intercepts line-start @agent as a core feature", async () => {
     const setup = setupActions();
     await act(async () => {
       await setup.result.current.submitMessage(
         baseDraft({
           text: "@implementer ship it",
           agentTeamDispatch: undefined,
-          agentTeamEnabled: false,
         }),
       );
     });
     expect(setup.runCommand).toHaveBeenCalledWith(
-      expect.objectContaining({ method: "message_submit" }),
-    );
-    expect(setup.runCommand).not.toHaveBeenCalledWith(
-      expect.objectContaining({ method: "agent_team_worker_spawn" }),
+      expect.objectContaining({
+        method: "agent_team_worker_spawn",
+        thread_id: "thread-1",
+      }),
     );
   });
 

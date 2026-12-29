@@ -264,7 +264,6 @@ impl Runtime {
             checkpoint_max_file_bytes: config.checkpoint_max_file_bytes,
             checkpoint_max_untracked: config.checkpoint_max_untracked,
             lightweight_generation_timeout: config.lightweight_generation_timeout,
-            plugin_gate: config.plugin_gate.clone(),
             host_id: config.host_id.clone(),
             resume_semaphore: Arc::new(tokio::sync::Semaphore::new(
                 config.resume_max_concurrency.max(1),
@@ -1860,42 +1859,6 @@ const BUILTIN_SUBSCRIBERS: &[BuiltinSubscriber] = &[
     },
 ];
 
-/// Whether a command belongs to the Agent Team plugin surface.
-fn is_agent_team_command(command: &Command) -> bool {
-    matches!(
-        command,
-        Command::AgentTeamAgentList(_)
-            | Command::AgentTeamAgentUpsert(_)
-            | Command::AgentTeamAgentReset(_)
-            | Command::AgentTeamAgentDelete(_)
-            | Command::AgentTeamAgentPreviewPrompt(_)
-            | Command::AgentTeamWorkerSpawn(_)
-            | Command::AgentTeamWorkerHistory(_)
-            | Command::AgentTeamWorkerTurns(_)
-            | Command::AgentTeamWorkerSteer(_)
-            | Command::AgentTeamWorkerFollowup(_)
-            | Command::AgentTeamWorkerCancel(_)
-            | Command::AgentTeamWorkerRetry(_)
-            | Command::AgentTeamWorkerHandoff(_)
-            | Command::AgentTeamWorktreeMerge(_)
-            | Command::AgentTeamWorktreeDiscard(_)
-            | Command::AgentTeamPolicyUpdate(_)
-            | Command::AgentTeamPlaybookList(_)
-            | Command::AgentTeamPlaybookRunList(_)
-            | Command::AgentTeamPlaybookRunStart(_)
-            | Command::AgentTeamPlaybookRunAdvance(_)
-            | Command::AgentTeamPlaybookRunCancel(_)
-    )
-}
-
-/// Historical worker reads remain available while the plugin is disabled.
-fn is_agent_team_read_only_command(command: &Command) -> bool {
-    matches!(
-        command,
-        Command::AgentTeamWorkerHistory(_) | Command::AgentTeamWorkerTurns(_)
-    )
-}
-
 /// The one loop that applies commands and provider events in arrival order.
 struct Actor {
     storage: Storage,
@@ -1913,8 +1876,6 @@ struct Actor {
     checkpoint_max_file_bytes: u64,
     checkpoint_max_untracked: u64,
     lightweight_generation_timeout: Duration,
-    /// Live gate deciding whether plugin-contributed commands are enabled.
-    plugin_gate: Arc<dyn crate::ports::PluginRuntimeGate>,
     /// Stable host identity addressed by host-scoped events.
     host_id: Option<String>,
     /// Bounds how many startup-resumed dispatches reach their provider at once.
@@ -1946,12 +1907,6 @@ struct Actor {
 }
 
 impl Actor {
-    /// Whether the Agent Team plugin is currently active on this host.
-    fn agent_team_plugin_active(&self) -> bool {
-        self.plugin_gate
-            .is_plugin_active(crate::ports::AGENT_TEAM_PLUGIN_KEY)
-    }
-
     fn insert_pending_provider_wake(&self, wake: PendingProviderWake) {
         let thread_id = wake.source_turn.thread_id.clone();
         self.pending_provider_wakes
@@ -2958,21 +2913,6 @@ impl Actor {
         caller_run_id: Option<String>,
     ) -> Result<CommandResponse, CoreError> {
         let command_id = envelope.command_id.clone();
-        if is_agent_team_command(&envelope.command)
-            && !is_agent_team_read_only_command(&envelope.command)
-            && !self.agent_team_plugin_active()
-        {
-            return Ok(CommandResponse {
-                command_id,
-                status: CommandStatus::Rejected,
-                data: Value::Null,
-                error: Some(ErrorBody {
-                    code: ErrorCode::InvalidRequest,
-                    message: agent_team::PLUGIN_DISABLED_MESSAGE.to_owned(),
-                    detail: None,
-                }),
-            });
-        }
         // A subscription is a transport concern rather than a state change, so it is served
         // directly and never records a receipt: the same client connection re-subscribing twice
         // must observe each thread's own snapshot.

@@ -3,26 +3,24 @@
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use braid_core::blob_store::BlobStore;
 use braid_core::error::CoreError;
 use braid_core::ports::{
-    AGENT_TEAM_PLUGIN_KEY, CheckpointDeletion, CheckpointRequest, CheckpointRestoreOutcome,
-    CheckpointRestoreRequest, CheckpointSnapshot, GitWorkspacePort, PluginRuntimeGate, PortError,
-    ProviderAdapter, ProviderRegistry, WorktreeCheckout, WorktreeFinishOutcome,
-    WorktreeFinishRequest, WorktreeMergeOutcome, WorktreeMergeRequest, WorktreeReopenOutcome,
-    WorktreeReopenRequest, WorktreeRequest,
+    CheckpointDeletion, CheckpointRequest, CheckpointRestoreOutcome, CheckpointRestoreRequest,
+    CheckpointSnapshot, GitWorkspacePort, PortError, ProviderAdapter, ProviderRegistry,
+    WorktreeCheckout, WorktreeFinishOutcome, WorktreeFinishRequest, WorktreeMergeOutcome,
+    WorktreeMergeRequest, WorktreeReopenOutcome, WorktreeReopenRequest, WorktreeRequest,
 };
 use braid_core::runtime::{Runtime, RuntimeConfig, RuntimeHandle, RuntimePorts};
 use braid_core::storage::{Storage, StorageConfig};
 use braid_core::testing::{MockProvider, MockRegistry, MockTurnScript};
 use braid_protocol::agent_team::{
-    AgentTeamAgentUpsertInput, AgentTeamIsolationMode, AgentTeamPermissionPolicy,
-    AgentTeamTaskPacket, AgentTeamTriggerSource, AgentTeamWorkerItemKind, AgentTeamWorkerStatus,
-    AgentTeamWorkerSummary, AgentTeamWorktreeMergeState,
+    AgentTeamIsolationMode, AgentTeamPermissionPolicy, AgentTeamTaskPacket, AgentTeamTriggerSource,
+    AgentTeamWorkerItemKind, AgentTeamWorkerStatus, AgentTeamWorkerSummary,
+    AgentTeamWorktreeMergeState,
 };
 use braid_protocol::domain::{
     ApprovalDecision, ApprovalKind, ApprovalOutcome, ApprovalRequest, ApprovalStatus,
@@ -32,13 +30,12 @@ use braid_protocol::domain::{
 use braid_protocol::error::ErrorCode;
 use braid_protocol::host::ProviderCapabilities;
 use braid_protocol::rpc::{
-    AgentTeamAgentDeleteParams, AgentTeamAgentListParams, AgentTeamAgentPreviewPromptParams,
-    AgentTeamAgentResetParams, AgentTeamAgentUpsertParams, AgentTeamPolicyUpdateParams,
-    AgentTeamWorkerCancelParams, AgentTeamWorkerFollowupParams, AgentTeamWorkerHandoffParams,
-    AgentTeamWorkerHistoryParams, AgentTeamWorkerHistoryResult, AgentTeamWorkerRetryParams,
-    AgentTeamWorkerSpawnParams, AgentTeamWorkerSpawnResult, AgentTeamWorkerSpawnTarget,
-    AgentTeamWorkerSteerParams, AgentTeamWorktreeDiscardParams, AgentTeamWorktreeMergeParams,
-    Command, CommandEnvelope, CommandStatus, MessageSubmitParams, ThreadCreateParams,
+    AgentTeamAgentListParams, AgentTeamPolicyUpdateParams, AgentTeamWorkerCancelParams,
+    AgentTeamWorkerFollowupParams, AgentTeamWorkerHandoffParams, AgentTeamWorkerHistoryParams,
+    AgentTeamWorkerHistoryResult, AgentTeamWorkerRetryParams, AgentTeamWorkerSpawnParams,
+    AgentTeamWorkerSpawnResult, AgentTeamWorkerSpawnTarget, AgentTeamWorkerSteerParams,
+    AgentTeamWorktreeDiscardParams, AgentTeamWorktreeMergeParams, Command, CommandEnvelope,
+    CommandStatus, MessageSubmitParams, ThreadCreateParams,
 };
 use serde_json::json;
 use tempfile::TempDir;
@@ -2162,14 +2159,6 @@ async fn thread_delete_rejects_active_agent_team_workers() {
     rig.handle.shutdown().await;
 }
 
-struct ToggleAgentTeamGate(Arc<AtomicBool>);
-
-impl PluginRuntimeGate for ToggleAgentTeamGate {
-    fn is_plugin_active(&self, plugin_key: &str) -> bool {
-        plugin_key == AGENT_TEAM_PLUGIN_KEY && self.0.load(Ordering::SeqCst)
-    }
-}
-
 async fn enable_auto_feedback(rig: &Rig) {
     let response = rig
         .submit(
@@ -2196,109 +2185,11 @@ async fn directed_wake_turns(rig: &Rig) -> Vec<braid_protocol::domain::Turn> {
 }
 
 #[tokio::test]
-async fn plugin_gate_disabled_rejects_all_agent_team_commands_and_enabling_restores_them() {
-    let open = Arc::new(AtomicBool::new(true));
-    let config = RuntimeConfig {
-        plugin_gate: Arc::new(ToggleAgentTeamGate(open.clone())),
-        ..Default::default()
-    };
-    let rig = Rig::with_config(
-        tempfile::tempdir().expect("tempdir"),
-        vec![provider()],
-        config,
-    )
-    .await;
-    open.store(false, Ordering::SeqCst);
-
-    let thread_id = rig.thread_id.clone();
-    let commands: Vec<Command> = vec![
-        Command::AgentTeamAgentList(AgentTeamAgentListParams {}),
-        Command::AgentTeamAgentPreviewPrompt(AgentTeamAgentPreviewPromptParams {
-            agent_id: "scout".to_owned(),
-            ..Default::default()
-        }),
-        Command::AgentTeamAgentUpsert(AgentTeamAgentUpsertParams {
-            input: AgentTeamAgentUpsertInput {
-                agent_id: "custom_bot".to_owned(),
-                ..Default::default()
-            },
-        }),
-        Command::AgentTeamAgentReset(AgentTeamAgentResetParams { agent_id: None }),
-        Command::AgentTeamAgentDelete(AgentTeamAgentDeleteParams {
-            agent_id: "custom_bot".to_owned(),
-        }),
-        Command::AgentTeamPolicyUpdate(AgentTeamPolicyUpdateParams {
-            max_concurrency: Some(2),
-            auto_merge_if_clean: None,
-            review_rounds_limit: None,
-            auto_feedback_to_lead: None,
-        }),
-        Command::AgentTeamWorkerSpawn(spawn_params(
-            &thread_id,
-            vec![target(Some("scout"), None, None, None, "blocked")],
-        )),
-        Command::AgentTeamWorkerSteer(AgentTeamWorkerSteerParams {
-            thread_id: thread_id.clone(),
-            worker_id: "missing".to_owned(),
-            text: "go".to_owned(),
-        }),
-        Command::AgentTeamWorkerFollowup(AgentTeamWorkerFollowupParams {
-            thread_id: thread_id.clone(),
-            worker_id: "missing".to_owned(),
-            text: "go".to_owned(),
-        }),
-        Command::AgentTeamWorkerCancel(AgentTeamWorkerCancelParams {
-            thread_id: thread_id.clone(),
-            worker_id: "missing".to_owned(),
-        }),
-        Command::AgentTeamWorkerRetry(AgentTeamWorkerRetryParams {
-            thread_id: thread_id.clone(),
-            worker_id: "missing".to_owned(),
-            provider: None,
-            model: None,
-            reasoning_effort: None,
-        }),
-        Command::AgentTeamWorkerHandoff(AgentTeamWorkerHandoffParams {
-            thread_id: thread_id.clone(),
-            worker_id: "missing".to_owned(),
-            note: None,
-        }),
-        Command::AgentTeamWorktreeMerge(AgentTeamWorktreeMergeParams {
-            thread_id: thread_id.clone(),
-            worker_id: "missing".to_owned(),
-        }),
-        Command::AgentTeamWorktreeDiscard(AgentTeamWorktreeDiscardParams {
-            thread_id: thread_id.clone(),
-            worker_id: "missing".to_owned(),
-        }),
-    ];
-    for (index, command) in commands.into_iter().enumerate() {
-        let response = rig.submit(&format!("blocked-{index}"), command).await;
-        assert_eq!(response.status, CommandStatus::Rejected, "command {index}");
-        let error = response.error.expect("rejection error");
-        assert_eq!(error.code, ErrorCode::InvalidRequest);
-        assert!(
-            error
-                .message
-                .contains("plugin_disabled: Agent Team plugin is disabled or not installed"),
-            "explicit plugin_disabled message expected: {}",
-            error.message
-        );
-    }
-    let runs = rig
-        .storage
-        .list_agent_team_workers(&rig.thread_id)
-        .await
-        .expect("runs");
-    assert!(
-        runs.is_empty(),
-        "disabled gate must not touch agent_team state"
-    );
-
-    open.store(true, Ordering::SeqCst);
+async fn agent_team_commands_are_core_and_do_not_depend_on_a_plugin_gate() {
+    let rig = Rig::new(tempfile::tempdir().expect("tempdir"), vec![provider()]).await;
     let response = rig
         .submit(
-            "allowed-agent-list",
+            "core-agent-list",
             Command::AgentTeamAgentList(AgentTeamAgentListParams {}),
         )
         .await;
@@ -2308,7 +2199,7 @@ async fn plugin_gate_disabled_rejects_all_agent_team_commands_and_enabling_resto
     assert_eq!(list.agents.len(), 4);
     let policy = rig
         .submit(
-            "allowed-policy",
+            "core-policy",
             Command::AgentTeamPolicyUpdate(AgentTeamPolicyUpdateParams {
                 max_concurrency: Some(2),
                 auto_merge_if_clean: None,

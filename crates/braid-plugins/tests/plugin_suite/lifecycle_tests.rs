@@ -552,7 +552,8 @@ async fn first_run_bootstrap_installs_official_seed_and_uninstall_stays_dismisse
     assert!(!lockfile_path(&data_dir).exists());
     let config = PluginServiceConfig::new(&data_dir)
         .with_catalog_source(repo.url.clone(), repo.git_ref.clone())
-        .with_bootstrap_official(true);
+        .with_bootstrap_official(true)
+        .with_official_seed_plugins(vec!["braid.agent-team".into()]);
     let service = PluginService::new(config.clone()).await.unwrap();
     let listed = service.list_plugins().await.unwrap();
     assert_eq!(listed.plugins.len(), 1);
