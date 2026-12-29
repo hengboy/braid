@@ -2666,16 +2666,18 @@ describe("review workbench, queue and attachments", () => {
       within(rowQ1()).getByRole("button", { name: /^delete$/i }),
     );
     expect(dispatched(client, "queued_turn_cancel")).toHaveLength(0);
-    const deleteDialog = await screen.findByRole("dialog");
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
     expect(
-      within(deleteDialog).getByText("Delete queued message"),
+      within(rowQ1()).getByText("Delete queued message?"),
     ).toBeInTheDocument();
-    expect(within(deleteDialog).getByText("first queued")).toBeInTheDocument();
+    expect(within(rowQ1()).getByText("first queued")).toBeInTheDocument();
     await user.click(
-      within(deleteDialog).getByRole("button", { name: "Delete message" }),
+      within(rowQ1()).getByRole("button", { name: "Delete message" }),
     );
     await waitFor(() =>
-      expect(screen.queryByRole("dialog")).not.toBeInTheDocument(),
+      expect(
+        within(rowQ1()).queryByRole("button", { name: "Delete message" }),
+      ).not.toBeInTheDocument(),
     );
 
     await user.click(
@@ -3479,7 +3481,7 @@ describe("review workbench, queue and attachments", () => {
     );
   });
 
-  it("queue delete waits for the confirmation dialog and Cancel or Escape sends nothing", async () => {
+  it("queue delete confirms inline without a dialog and Cancel or Escape sends nothing", async () => {
     const user = userEvent.setup();
     const onCommand = vi.fn(async () => ({ ok: true }));
     const queued = [1, 2].map((position) =>
@@ -3507,40 +3509,41 @@ describe("review workbench, queue and attachments", () => {
       }
       return row;
     };
+    const confirmButton = () =>
+      within(rowQ1()).queryByRole("button", { name: "Delete message" });
+
     await user.click(
       within(rowQ1()).getByRole("button", { name: /^delete$/i }),
     );
-    const dialog = await screen.findByRole("dialog");
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
     expect(
-      within(dialog).getByText("Delete queued message"),
+      within(rowQ1()).getByText("Delete queued message?"),
     ).toBeInTheDocument();
-    expect(within(dialog).getByText("delete 1")).toBeInTheDocument();
+    expect(within(rowQ1()).getByText("delete 1")).toBeInTheDocument();
+    const cancel = within(rowQ1()).getByRole("button", { name: "Cancel" });
+    expect(cancel).toHaveFocus();
     expect(onCommand).not.toHaveBeenCalled();
 
-    await user.click(within(dialog).getByRole("button", { name: "Cancel" }));
-    await waitFor(() =>
-      expect(screen.queryByRole("dialog")).not.toBeInTheDocument(),
-    );
+    await user.click(cancel);
+    await waitFor(() => expect(confirmButton()).not.toBeInTheDocument());
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
     expect(screen.getByText("delete 1")).toBeInTheDocument();
     expect(onCommand).not.toHaveBeenCalled();
 
     await user.click(
       within(rowQ1()).getByRole("button", { name: /^delete$/i }),
     );
-    await screen.findByRole("dialog");
+    expect(confirmButton()).toBeInTheDocument();
     await user.keyboard("{Escape}");
-    await waitFor(() =>
-      expect(screen.queryByRole("dialog")).not.toBeInTheDocument(),
-    );
+    await waitFor(() => expect(confirmButton()).not.toBeInTheDocument());
     expect(screen.getByText("delete 1")).toBeInTheDocument();
     expect(onCommand).not.toHaveBeenCalled();
 
     await user.click(
       within(rowQ1()).getByRole("button", { name: /^delete$/i }),
     );
-    const confirmDialog = await screen.findByRole("dialog");
     await user.click(
-      within(confirmDialog).getByRole("button", { name: "Delete message" }),
+      within(rowQ1()).getByRole("button", { name: "Delete message" }),
     );
     await waitFor(() =>
       expect(onCommand).toHaveBeenCalledWith({
@@ -3550,6 +3553,7 @@ describe("review workbench, queue and attachments", () => {
       }),
     );
     expect(onCommand).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
   });
 
   it("Alt+Arrow reorders the focused queued row and keeps focus on it", async () => {

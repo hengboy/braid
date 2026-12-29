@@ -418,20 +418,22 @@ export default defineSuite({
               .filter({ hasText: "queued epsilon" })
               .getByRole("button", { name: "Delete", exact: true })
               .click();
-            const deleteDialog = page.getByRole("dialog", {
-              name: "Delete queued message",
+            check(
+              (await page.getByRole("dialog").count()) === 0,
+              "Deleting a queued item must confirm inline instead of opening a dialog.",
+            );
+            const deletingRow = queueRows(page).filter({
+              hasText: "queued epsilon",
             });
-            await deleteDialog.waitFor({
+            const deleteConfirm = deletingRow.getByRole("button", {
+              name: "Delete message",
+              exact: true,
+            });
+            await deleteConfirm.waitFor({
               state: "visible",
               timeout: DEFAULT_TIMEOUT,
             });
-            await deleteDialog
-              .getByRole("button", { name: "Delete message", exact: true })
-              .click();
-            await deleteDialog.waitFor({
-              state: "hidden",
-              timeout: DEFAULT_TIMEOUT,
-            });
+            await deleteConfirm.click();
             await page.waitForFunction(
               () =>
                 document.querySelectorAll(
