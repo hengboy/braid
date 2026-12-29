@@ -104,8 +104,6 @@ export type VirtualTimelineProps = {
   onOpenSubagent?: (subagentId: string) => void;
   /** Agent Workers attached to this thread. */
   agentTeamWorkers?: readonly AgentTeamWorkerSummary[];
-  /** Whether the Agent Team plugin is active; false disables relay actions. */
-  agentTeamPluginActive?: boolean;
   /** Opens an Agent Worker conversation in the right-pane tab. */
   onOpenAgentTeamWorker?: (workerId: string, title?: string) => void;
   /** Opens an Agent Worker's isolated worktree diff tab. */
@@ -859,7 +857,6 @@ export function VirtualTimeline({
   subagents = EMPTY_SUBAGENTS,
   subagentItemsByRun = {},
   agentTeamWorkers = EMPTY_AGENT_TEAM_WORKERS,
-  agentTeamPluginActive = true,
   onOpenAgentTeamWorker,
   onOpenAgentTeamDiff,
   onPrefillComposer,
@@ -1705,7 +1702,6 @@ export function VirtualTimeline({
             approvals={approvals}
             relatedWorkers={agentTeamWorkers}
             artifact={workerArtifacts?.[row.worker.worker_id]}
-            pluginEnabled={agentTeamPluginActive}
             onOpenWorker={onOpenAgentTeamWorker}
             onOpenDiff={onOpenAgentTeamDiff}
             onPrefillComposer={onPrefillComposer}

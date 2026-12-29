@@ -787,7 +787,7 @@ beforeEach(() => {
 });
 
 describe("plugin hot-plug workbench wiring", () => {
-  it("hot-disables and hot-enables Agent Team surfaces without reloading", async () => {
+  it("keeps core Agent Team surfaces active when the Agent Team plugin is disabled", async () => {
     const user = userEvent.setup();
     const harness = installPluginHarness();
     const { client } = harness;
@@ -795,23 +795,18 @@ describe("plugin hot-plug workbench wiring", () => {
     client.http.listProjects.mockResolvedValue([project()]);
     client.http.listThreads.mockResolvedValue([harnessThread()]);
     client.http.listWorkspaces.mockResolvedValue([workspaceFixture()]);
-    harness.getUsage.mockResolvedValue(usageSummary(true));
     const scout = scoutWorker();
     const implementer = worker();
     seedThread(
       client,
       { title: "Auth refactor" },
-      {
-        agentTeamWorkers: [scout, implementer],
-        threadArtifacts: [planArtifact()],
-      },
+      { agentTeamWorkers: [scout, implementer] },
     );
     client.store.applyAgentTeamWorkerTurns(HOST_ID, {
       worker_id: scout.worker_id,
       turns: [workerTurn()],
       hot: null,
     });
-
     renderApp(client);
     const sidebar = await screen.findByRole("complementary", {
       name: /projects/i,
@@ -821,309 +816,76 @@ describe("plugin hot-plug workbench wiring", () => {
         within(sidebar).getByTestId("plugins-installed-count"),
       ).toHaveTextContent("2"),
     );
-    expect(within(sidebar).getByTestId("plugins-update-dot")).toBeVisible();
-    const newThreadButton = within(sidebar).getByRole("button", {
-      name: "New Thread",
-    });
-    const pluginsButton = within(sidebar).getByRole("button", {
-      name: "Plugins",
-    });
-    expect(
-      newThreadButton.compareDocumentPosition(pluginsButton) &
-        Node.DOCUMENT_POSITION_FOLLOWING,
-    ).toBeTruthy();
-
     await openThread("Auth refactor");
-    const contextPanel = screen.getByTestId("session-context-panel");
-    await user.hover(
-      within(contextPanel).getByTestId("session-context-plugins"),
-    );
-    expect(
-      within(
-        await screen.findByTestId("session-context-plugins-popover"),
-      ).getByRole("button", { name: "Agent Team settings..." }),
-    ).toBeInTheDocument();
 
-    const workspace = await screen.findByRole("region", {
-      name: "Thread workspace",
-    });
-    await user.click(
-      within(workspace).getByRole("button", { name: "Thread actions" }),
-    );
-    expect(
-      await screen.findByRole("menuitem", { name: "Agent Team settings..." }),
-    ).toBeInTheDocument();
-    await user.keyboard("{Escape}");
-
-    // Enabled: Composer shows Team Agents, Playbooks and Agent Workers.
     const composer = await screen.findByLabelText("Message");
     await user.click(composer);
     await user.keyboard("@");
     const mentionList = await screen.findByRole("listbox", {
       name: "Skills and commands",
     });
-    await within(mentionList).findByRole("group", { name: "Team Agents" });
     expect(
       within(mentionList).getByRole("group", { name: "Team Agents" }),
     ).toBeVisible();
     expect(
       within(mentionList).getByRole("group", { name: "Playbooks" }),
     ).toBeVisible();
-    expect(
-      within(mentionList).getByRole("group", { name: "Agent Workers" }),
-    ).toBeVisible();
-    expect(
-      within(mentionList).getByRole("option", { name: /^@scout —/ }),
-    ).toBeInTheDocument();
-    expect(
-      within(mentionList).getByRole("option", { name: /^@implementer —/ }),
-    ).toBeInTheDocument();
-    expect(
-      within(mentionList).getByRole("option", { name: /^@feature-flow/ }),
-    ).toBeInTheDocument();
-    expect(
-      within(mentionList).getByRole("option", { name: /^@worker:impl-2/ }),
-    ).toBeInTheDocument();
-    expect(within(mentionList).queryByText(/@role:/)).toBeNull();
     await user.keyboard("{Escape}");
     await user.clear(composer);
 
-    // Enabled: Task Packet drawer opens with pinned handoff artifacts.
-    await user.click(composer);
-    await user.keyboard("@implementer ship cursor export");
-    const capsule = await screen.findByTestId("task-packet-capsule");
-    expect(capsule).toHaveTextContent("Dispatch to @implementer");
-    await user.click(capsule);
-    const drawer = await screen.findByRole("dialog", { name: "Task Packet" });
-    expect(
-      within(drawer).getByRole("checkbox", { name: "Artifact: Feature plan" }),
-    ).toBeChecked();
-    expect(
-      within(drawer).getByRole("checkbox", {
-        name: "Main Session recent summary",
-      }),
-    ).toBeChecked();
-    await user.keyboard("{Escape}");
-    await waitFor(() =>
-      expect(screen.queryByTestId("task-packet-drawer")).toBeNull(),
-    );
-    await user.clear(composer);
-
-    // Enabled: one-click relay from the worker row prefills the Composer.
     const scoutRow = await screen.findByTestId(
       "agent-team-worker-worker-scout",
     );
-    const relay = within(scoutRow).getByRole("button", {
-      name: "Dispatch @implementer",
-    });
-    expect(relay).toBeEnabled();
-    await user.click(relay);
-    const relayedComposer = await screen.findByLabelText("Message");
-    await waitFor(() =>
-      expect(relayedComposer.textContent).toContain("Based on @worker:scout-1"),
-    );
-    expect(await screen.findByTestId("task-packet-capsule")).toHaveTextContent(
-      "Dispatch to @implementer",
-    );
-    await user.clear(relayedComposer);
-
-    // Enabled: historical Worker detail shows the structured conversation and
-    // an active Follow-up input.
+    expect(
+      within(scoutRow).getByRole("button", {
+        name: "Dispatch @implementer",
+      }),
+    ).toBeEnabled();
     await user.click(
       within(scoutRow).getByTestId("agent-team-worker-open-worker-scout"),
     );
     const workerPanel = await screen.findByTestId("agent-team-worker-panel");
-    expect(workerPanel).toHaveTextContent("@scout");
-    expect(
-      await within(workerPanel).findByText("Wrote the scout report."),
-    ).toBeVisible();
     expect(
       within(workerPanel).getByLabelText("Follow up with Agent Worker"),
     ).toBeEnabled();
 
-    // Hot-disable keeps the historical worker tab open read-only.
     await toggleAgentTeam(user, sidebar, true);
     expect(harness.disablePlugin).toHaveBeenCalledWith("braid.agent-team");
     await waitFor(() =>
       expect(harness.listPlugins.mock.calls.length).toBeGreaterThan(1),
     );
 
-    const workspaceAfterDisable = await screen.findByRole("region", {
-      name: "Thread workspace",
-    });
-    await user.click(
-      within(workspaceAfterDisable).getByRole("button", {
-        name: "Thread actions",
-      }),
-    );
-    expect(
-      await screen.findByRole("menuitem", { name: "Rename" }),
-    ).toBeInTheDocument();
-    expect(
-      screen.queryByRole("menuitem", { name: "Agent Team settings..." }),
-    ).toBeNull();
-    await user.keyboard("{Escape}");
-
-    const readonlyWorkerPanel = screen.getByTestId("agent-team-worker-panel");
-    expect(readonlyWorkerPanel).toBeVisible();
-    expect(screen.getByTestId("worker-readonly-notice")).toHaveTextContent(
-      "read-only",
-    );
-    expect(screen.queryByLabelText("Follow up with Agent Worker")).toBeNull();
-    expect(
-      screen.queryByRole("button", { name: "Send summary to lead" }),
-    ).toBeNull();
-    expect(
-      screen.getByTestId("session-context-agent-workers-readonly"),
-    ).toBeVisible();
-
-    const disabledScoutRow = screen.getByTestId(
-      "agent-team-worker-worker-scout",
-    );
-    expect(
-      within(disabledScoutRow).getByRole("button", {
-        name: "Dispatch @implementer",
-      }),
-    ).toBeDisabled();
-    expect(
-      within(disabledScoutRow).getByRole("button", { name: "Pin" }),
-    ).toBeDisabled();
-
-    // Disabled: Composer hides Agent Team groups, keeps generic Artifacts,
-    // hides the Task Packet drawer and stops intercepting @<agent>.
-    const disabledComposer = await screen.findByLabelText("Message");
-    await user.click(disabledComposer);
-    await user.keyboard("@");
-    const disabledList = await screen.findByRole("listbox", {
-      name: "Skills and commands",
-    });
-    expect(
-      within(disabledList).queryByRole("group", { name: "Team Agents" }),
-    ).toBeNull();
-    expect(
-      within(disabledList).queryByRole("group", { name: "Playbooks" }),
-    ).toBeNull();
-    expect(
-      within(disabledList).queryByRole("group", { name: "Agent Workers" }),
-    ).toBeNull();
-    expect(
-      within(disabledList).getByRole("group", { name: "Artifacts & Files" }),
-    ).toBeVisible();
-    await user.keyboard("{Escape}");
-    await user.clear(disabledComposer);
-
-    await user.click(disabledComposer);
-    await user.keyboard("@implementer ship it");
-    await user.keyboard("{Escape}");
-    expect(screen.queryByTestId("composer-task-packet")).toBeNull();
-    const submitsBefore = dispatched(client, "message_submit").length;
-    await user.keyboard("{Enter}");
-    await waitFor(() =>
-      expect(dispatched(client, "message_submit").length).toBeGreaterThan(
-        submitsBefore,
-      ),
-    );
-    expect(dispatched(client, "agent_team_worker_spawn")).toHaveLength(0);
-    expect(dispatched(client, "message_submit").at(-1)).toMatchObject({
-      method: "message_submit",
-      message: { text: "@implementer ship it" },
-    });
-
-    // Disabled: generic Artifacts stay readable and Pin remains writable.
-    const disabledContext = screen.getByTestId("session-context-panel");
-    const artifactsSection = within(disabledContext).getByTestId(
-      "session-context-artifacts",
-    );
-    expect(artifactsSection).toBeVisible();
-    const artifactsToggle = within(artifactsSection).getByTestId(
-      "session-context-artifacts-toggle",
-    );
-    if (artifactsToggle.getAttribute("aria-expanded") !== "true") {
-      await user.click(artifactsToggle);
-    }
-    const planPin = artifactsSection.querySelector(
-      '[data-session-context-artifact-pin=".ai-workflow/plans/feature/plan.md"]',
-    ) as HTMLElement | null;
-    expect(planPin).not.toBeNull();
-    expect(planPin).toBeEnabled();
-    expect(planPin).toHaveTextContent("Pinned");
-    await user.click(planPin as HTMLElement);
-    await waitFor(() =>
-      expect(dispatched(client, "thread_artifact_set_pinned")).toHaveLength(1),
-    );
-    expect(dispatched(client, "thread_artifact_set_pinned")[0]).toMatchObject({
-      method: "thread_artifact_set_pinned",
-      thread_id: "thread-1",
-      artifact_id: "artifact-plan",
-      pinned: false,
-    });
-
-    // Disabled: UsagePanel keeps BY AGENT because historical worker data exists.
-    const disabledUsage = await openUsage(user, sidebar);
-    expect(
-      within(disabledUsage).getByRole("heading", { name: "By Agent" }),
-    ).toBeVisible();
-    expect(
-      within(disabledUsage).getByRole("list", { name: "By Agent" }),
-    ).toHaveTextContent("@implementer");
-    await closeUsage(user, disabledUsage);
-
-    // Hot-enable restores every Agent Team surface immediately.
-    await toggleAgentTeam(user, sidebar, false);
-    expect(harness.enablePlugin).toHaveBeenCalledWith("braid.agent-team");
-
-    await waitFor(() =>
-      expect(screen.queryByTestId("worker-readonly-notice")).toBeNull(),
-    );
+    // Core surfaces stay interactive after the plugin package is disabled.
+    expect(screen.queryByTestId("worker-readonly-notice")).toBeNull();
+    expect(screen.getByTestId("agent-team-worker-panel")).toBeVisible();
     expect(screen.getByLabelText("Follow up with Agent Worker")).toBeEnabled();
-    const restoredScoutRow = await screen.findByTestId(
+    const coreScoutRow = await screen.findByTestId(
       "agent-team-worker-worker-scout",
     );
     expect(
-      within(restoredScoutRow).getByRole("button", {
+      within(coreScoutRow).getByRole("button", {
         name: "Dispatch @implementer",
       }),
     ).toBeEnabled();
 
-    const restoredComposer = await screen.findByLabelText("Message");
-    await user.click(restoredComposer);
+    const coreComposer = await screen.findByLabelText("Message");
+    await user.click(coreComposer);
     await user.keyboard("@");
-    const restoredList = await screen.findByRole("listbox", {
+    const coreList = await screen.findByRole("listbox", {
       name: "Skills and commands",
     });
-    await within(restoredList).findByRole("group", { name: "Team Agents" });
     expect(
-      within(restoredList).getByRole("group", { name: "Playbooks" }),
+      within(coreList).getByRole("group", { name: "Team Agents" }),
     ).toBeVisible();
     expect(
-      within(restoredList).getByRole("group", { name: "Agent Workers" }),
+      within(coreList).getByRole("group", { name: "Playbooks" }),
     ).toBeVisible();
     await user.keyboard("{Escape}");
-    await user.clear(restoredComposer);
-
-    await user.click(restoredComposer);
-    await user.keyboard("@implementer ship it");
-    expect(await screen.findByTestId("task-packet-capsule")).toBeVisible();
-
-    const restoredWorkspace = await screen.findByRole("region", {
-      name: "Thread workspace",
-    });
-    await user.click(
-      within(restoredWorkspace).getByRole("button", {
-        name: "Thread actions",
-      }),
-    );
-    expect(
-      await screen.findByRole("menuitem", { name: "Agent Team settings..." }),
-    ).toBeInTheDocument();
-    await user.keyboard("{Escape}");
+    await user.clear(coreComposer);
   });
 
-  it("shows Usage BY AGENT only when the plugin is enabled or history exists", async () => {
-    const renderUsage = (
-      summary: UsageSummary,
-      agentTeamPluginEnabled: boolean,
-    ) => {
+  it("shows Usage BY AGENT when Agent Team history exists and keeps generic usage plain", async () => {
+    const renderUsage = (summary: UsageSummary) => {
       const queryClient = new QueryClient({
         defaultOptions: { queries: { retry: false, staleTime: 0 } },
       });
@@ -1135,7 +897,6 @@ describe("plugin hot-plug workbench wiring", () => {
               projects={[]}
               http={{ getUsage: vi.fn(async () => summary) }}
               localOnly={false}
-              agentTeamPluginEnabled={agentTeamPluginEnabled}
               onBack={vi.fn()}
             />
           </I18nProvider>
@@ -1143,37 +904,26 @@ describe("plugin hot-plug workbench wiring", () => {
       );
     };
 
-    const enabledView = renderUsage(usageSummary(false), true);
-    const enabledUsage = screen.getByRole("region", { name: "Usage" });
-    await within(enabledUsage).findByText("Total tokens");
+    const plainView = renderUsage(usageSummary(false));
+    const plainUsage = screen.getByRole("region", { name: "Usage" });
+    await within(plainUsage).findByText("Total tokens");
     expect(
-      within(enabledUsage).getByRole("heading", { name: "By Agent" }),
-    ).toBeVisible();
-    expect(
-      within(enabledUsage).getByRole("tablist", { name: "Usage source" }),
-    ).toBeInTheDocument();
-    enabledView.unmount();
-
-    const disabledView = renderUsage(usageSummary(false), false);
-    const disabledUsage = screen.getByRole("region", { name: "Usage" });
-    await within(disabledUsage).findByText("Total tokens");
-    expect(
-      within(disabledUsage).queryByRole("heading", { name: "By Agent" }),
+      within(plainUsage).queryByRole("heading", { name: "By Agent" }),
     ).toBeNull();
     expect(
-      within(disabledUsage).queryByRole("tablist", { name: "Usage source" }),
+      within(plainUsage).queryByRole("tablist", { name: "Usage source" }),
     ).toBeNull();
-    expect(
-      within(disabledUsage).getByRole("heading", { name: "Providers" }),
-    ).toBeVisible();
-    disabledView.unmount();
+    plainView.unmount();
 
-    renderUsage(usageSummary(true), false);
+    renderUsage(usageSummary(true));
     const historyUsage = screen.getByRole("region", { name: "Usage" });
     await within(historyUsage).findByText("Total tokens");
     expect(
       within(historyUsage).getByRole("heading", { name: "By Agent" }),
     ).toBeVisible();
+    expect(
+      within(historyUsage).getByRole("tablist", { name: "Usage source" }),
+    ).toBeInTheDocument();
     expect(
       within(historyUsage).getByRole("list", { name: "By Agent" }),
     ).toHaveTextContent("@implementer");
@@ -1253,36 +1003,55 @@ describe("plugin hot-plug workbench wiring", () => {
     ).toBeInTheDocument();
   });
 
-  it("switches away from the Agent Team settings section when the plugin deactivates", async () => {
+  it("keeps core Agent Team settings available regardless of installed plugins", async () => {
+    const listAgents = vi.fn(async () => orchestrationAgents());
+    const listPlaybooks = vi.fn(async () => playbookFixtures());
+    const client = {
+      listAgents,
+      listPlaybooks,
+      upsertAgent: vi.fn(),
+      resetAgent: vi.fn(),
+      deleteAgent: vi.fn(),
+      previewAgentPrompt: vi.fn(),
+      updatePolicy: vi.fn(),
+    };
     const view = render(
       <I18nProvider language="en">
         <HostSettingsDialog
           open
           onClose={vi.fn()}
-          initialCategory="plugin:braid.agent-team:agent-team"
+          initialCategory="agent-team"
           plugins={[pluginSummary()]}
           availableProviders={[providerSummary("claude")]}
+          agentTeamSettingsClient={client}
         />
       </I18nProvider>,
     );
     expect(
       await screen.findByRole("heading", { level: 2, name: "Agent Team" }),
     ).toBeInTheDocument();
+    await waitFor(() => expect(listAgents).toHaveBeenCalled());
     view.rerender(
       <I18nProvider language="en">
         <HostSettingsDialog
           open
           onClose={vi.fn()}
-          initialCategory="plugin:braid.agent-team:agent-team"
+          initialCategory="agent-team"
           plugins={[]}
           descriptor={hostDescriptor()}
+          agentTeamSettingsClient={client}
         />
       </I18nProvider>,
     );
     expect(
-      await screen.findByRole("heading", { level: 2, name: "Appearance" }),
+      await screen.findByRole("heading", { level: 2, name: "Agent Team" }),
     ).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "Agent Team" })).toBeNull();
+    const nav = screen.getByRole("navigation", {
+      name: "Settings categories",
+    });
+    expect(
+      within(nav).getByRole("button", { name: "Agent Team" }),
+    ).toBeInTheDocument();
   });
 
   it("shows parent worker lineage and lead handoff in the v5 worker detail", () => {

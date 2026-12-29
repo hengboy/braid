@@ -41,15 +41,8 @@ use braid_plugins::{
     PluginServiceConfig,
 };
 use braid_protocol::domain::{ServerEvent, WorkspaceKind, WorkspaceStatus};
-use braid_protocol::error::ErrorCode;
 use braid_protocol::host::ProviderHealthStatus;
-use braid_protocol::rpc::{
-    AgentTeamAgentDeleteParams, AgentTeamAgentListParams, AgentTeamAgentPreviewPromptParams,
-    AgentTeamAgentResetParams, AgentTeamAgentUpsertParams, AgentTeamPlaybookListParams,
-    AgentTeamPolicyUpdateParams, Command, CommandEnvelope, CommandStatus,
-};
 use braid_pty::{PtyManager, PtyManagerConfig};
-use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use crate::mcp::BrowserGateway;
@@ -166,12 +159,10 @@ type BridgeFuture<'a> = Pin<Box<dyn Future<Output = Result<Value, HostBridgeErro
 /// Controlled host bridge exposed to plugin sidecars.
 ///
 /// The bridge is the only host surface a plugin reaches: provider summaries without credentials
-/// or health detail, workspace context without secrets, Agent Team commands routed through the
-/// single authoritative runtime and best-effort host notifications.
+/// or health detail, workspace context without secrets and best-effort host notifications.
 pub struct AssemblyHostBridge {
     storage: Storage,
     providers: ProviderRegistrySlot,
-    runtime: RuntimeHandleSlot,
     notifications: Option<Arc<dyn HostNotificationSink>>,
 }
 
@@ -180,13 +171,11 @@ impl AssemblyHostBridge {
     pub fn new(
         storage: Storage,
         providers: ProviderRegistrySlot,
-        runtime: RuntimeHandleSlot,
         notifications: Option<Arc<dyn HostNotificationSink>>,
     ) -> Arc<Self> {
         Arc::new(Self {
             storage,
             providers,
-            runtime,
             notifications,
         })
     }
@@ -197,34 +186,6 @@ impl AssemblyHostBridge {
             .get()
             .cloned()
             .ok_or_else(|| HostBridgeError::host_error("host provider registry is not ready"))
-    }
-
-    /// Runtime handle, failing closed until the entry point has spawned the runtime.
-    fn runtime_handle(&self) -> Result<RuntimeHandle, HostBridgeError> {
-        self.runtime
-            .get()
-            .cloned()
-            .ok_or_else(|| HostBridgeError::host_error("host runtime is not ready"))
-    }
-
-    /// Submit one command to the single authoritative runtime and unwrap an accepted response.
-    async fn submit_command(&self, command: Command) -> Result<Value, HostBridgeError> {
-        let runtime = self.runtime_handle()?;
-        let envelope = CommandEnvelope {
-            command_id: uuid::Uuid::now_v7().to_string(),
-            command,
-        };
-        let response = runtime.submit(envelope).await.map_err(map_core_error)?;
-        if response.status == CommandStatus::Accepted {
-            return Ok(response.data);
-        }
-        Err(match response.error {
-            Some(body) if body.code == ErrorCode::NotFound => {
-                HostBridgeError::not_found(body.message)
-            }
-            Some(body) => HostBridgeError::host_error(body.message),
-            None => HostBridgeError::host_error("the runtime rejected the command"),
-        })
     }
 
     async fn providers_list_value(&self) -> Result<Value, HostBridgeError> {
@@ -340,78 +301,6 @@ impl AssemblyHostBridge {
         }))
     }
 
-    async fn agent_team_agents_list_value(&self, params: Value) -> Result<Value, HostBridgeError> {
-        let params = deserialize_params::<AgentTeamAgentListParams>(params)?;
-        self.submit_command(Command::AgentTeamAgentList(params))
-            .await
-    }
-
-    async fn agent_team_agents_upsert_value(
-        &self,
-        params: Value,
-    ) -> Result<Value, HostBridgeError> {
-        let params = deserialize_params::<AgentTeamAgentUpsertParams>(params)?;
-        self.submit_command(Command::AgentTeamAgentUpsert(params))
-            .await
-    }
-
-    async fn agent_team_agents_reset_value(&self, params: Value) -> Result<Value, HostBridgeError> {
-        let params = deserialize_params::<AgentTeamAgentResetParams>(params)?;
-        self.submit_command(Command::AgentTeamAgentReset(params))
-            .await
-    }
-
-    async fn agent_team_agents_delete_value(
-        &self,
-        params: Value,
-    ) -> Result<Value, HostBridgeError> {
-        let params = deserialize_params::<AgentTeamAgentDeleteParams>(params)?;
-        self.submit_command(Command::AgentTeamAgentDelete(params))
-            .await
-    }
-
-    async fn agent_team_agents_preview_prompt_value(
-        &self,
-        params: Value,
-    ) -> Result<Value, HostBridgeError> {
-        let params = deserialize_params::<AgentTeamAgentPreviewPromptParams>(params)?;
-        self.submit_command(Command::AgentTeamAgentPreviewPrompt(params))
-            .await
-    }
-
-    async fn agent_team_playbooks_list_value(
-        &self,
-        params: Value,
-    ) -> Result<Value, HostBridgeError> {
-        let params = deserialize_params::<AgentTeamPlaybookListParams>(params)?;
-        self.submit_command(Command::AgentTeamPlaybookList(params))
-            .await
-    }
-
-    async fn agent_team_policy_get_value(&self) -> Result<Value, HostBridgeError> {
-        let policy = self
-            .storage
-            .get_agent_team_policy()
-            .await
-            .map_err(map_core_error)?;
-        Ok(json!({ "policy": policy }))
-    }
-
-    async fn agent_team_policy_update_value(
-        &self,
-        params: Value,
-    ) -> Result<Value, HostBridgeError> {
-        let mut params = deserialize_params::<AgentTeamPolicyUpdateParams>(params)?;
-        if let Some(max_concurrency) = params.max_concurrency {
-            params.max_concurrency = Some(max_concurrency.clamp(1, 16));
-        }
-        if let Some(review_rounds_limit) = params.review_rounds_limit {
-            params.review_rounds_limit = Some(review_rounds_limit.clamp(1, 10));
-        }
-        self.submit_command(Command::AgentTeamPolicyUpdate(params))
-            .await
-    }
-
     async fn notifications_show_value(
         &self,
         plugin_key: &str,
@@ -459,91 +348,6 @@ impl HostBridge for AssemblyHostBridge {
         Box::pin(async move { self.workspace_read_info_value(project_id, thread_id).await })
     }
 
-    fn agent_team_agents_list<'life0, 'async_trait>(
-        &'life0 self,
-        params: Value,
-    ) -> BridgeFuture<'async_trait>
-    where
-        'life0: 'async_trait,
-        Self: 'async_trait,
-    {
-        Box::pin(async move { self.agent_team_agents_list_value(params).await })
-    }
-
-    fn agent_team_agents_upsert<'life0, 'async_trait>(
-        &'life0 self,
-        params: Value,
-    ) -> BridgeFuture<'async_trait>
-    where
-        'life0: 'async_trait,
-        Self: 'async_trait,
-    {
-        Box::pin(async move { self.agent_team_agents_upsert_value(params).await })
-    }
-
-    fn agent_team_agents_reset<'life0, 'async_trait>(
-        &'life0 self,
-        params: Value,
-    ) -> BridgeFuture<'async_trait>
-    where
-        'life0: 'async_trait,
-        Self: 'async_trait,
-    {
-        Box::pin(async move { self.agent_team_agents_reset_value(params).await })
-    }
-
-    fn agent_team_agents_delete<'life0, 'async_trait>(
-        &'life0 self,
-        params: Value,
-    ) -> BridgeFuture<'async_trait>
-    where
-        'life0: 'async_trait,
-        Self: 'async_trait,
-    {
-        Box::pin(async move { self.agent_team_agents_delete_value(params).await })
-    }
-
-    fn agent_team_agents_preview_prompt<'life0, 'async_trait>(
-        &'life0 self,
-        params: Value,
-    ) -> BridgeFuture<'async_trait>
-    where
-        'life0: 'async_trait,
-        Self: 'async_trait,
-    {
-        Box::pin(async move { self.agent_team_agents_preview_prompt_value(params).await })
-    }
-
-    fn agent_team_playbooks_list<'life0, 'async_trait>(
-        &'life0 self,
-        params: Value,
-    ) -> BridgeFuture<'async_trait>
-    where
-        'life0: 'async_trait,
-        Self: 'async_trait,
-    {
-        Box::pin(async move { self.agent_team_playbooks_list_value(params).await })
-    }
-
-    fn agent_team_policy_get<'life0, 'async_trait>(&'life0 self) -> BridgeFuture<'async_trait>
-    where
-        'life0: 'async_trait,
-        Self: 'async_trait,
-    {
-        Box::pin(async move { self.agent_team_policy_get_value().await })
-    }
-
-    fn agent_team_policy_update<'life0, 'async_trait>(
-        &'life0 self,
-        params: Value,
-    ) -> BridgeFuture<'async_trait>
-    where
-        'life0: 'async_trait,
-        Self: 'async_trait,
-    {
-        Box::pin(async move { self.agent_team_policy_update_value(params).await })
-    }
-
     fn notifications_show<'life0, 'life1, 'life2, 'life3, 'async_trait>(
         &'life0 self,
         plugin_key: &'life1 str,
@@ -567,12 +371,6 @@ fn map_core_error(error: CoreError) -> HostBridgeError {
         CoreError::NotFound => HostBridgeError::not_found("not found"),
         other => HostBridgeError::host_error(other.to_string()),
     }
-}
-
-/// Deserialize one plugin-supplied parameter document into a protocol RPC parameter type.
-fn deserialize_params<T: DeserializeOwned>(params: Value) -> Result<T, HostBridgeError> {
-    serde_json::from_value(params)
-        .map_err(|error| HostBridgeError::invalid_params(format!("invalid parameters: {error}")))
 }
 
 /// The bridge and its unfilled late-bound slots, handed to an entry point that prepares the plugin
@@ -600,12 +398,7 @@ pub fn plugin_host_bridge(
 ) -> PluginHostBridgeSlots {
     let providers: ProviderRegistrySlot = Arc::new(OnceLock::new());
     let runtime: RuntimeHandleSlot = Arc::new(OnceLock::new());
-    let bridge = AssemblyHostBridge::new(
-        storage,
-        Arc::clone(&providers),
-        Arc::clone(&runtime),
-        notifications,
-    );
+    let bridge = AssemblyHostBridge::new(storage, Arc::clone(&providers), notifications);
     PluginHostBridgeSlots {
         bridge,
         providers,
@@ -1524,7 +1317,7 @@ mod tests {
             Some(PluginCatalogSourceConfig::official())
         );
         assert!(config.bootstrap_official);
-        assert_eq!(config.official_seed_plugins, vec!["braid.agent-team"]);
+        assert!(config.official_seed_plugins.is_empty());
     }
 
     #[test]

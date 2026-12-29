@@ -553,8 +553,6 @@ export function useReviewDrawer(input: {
   selectedProjectId: string | null;
   workspace: Workspace | null | undefined;
   knownProjects: Project[];
-  /** Whether the Agent Team plugin is active; historical worker tabs stay read-only. */
-  agentTeamPluginActive?: boolean;
   /**
    * Loaded plugin summaries. Once provided, open `plugin_panel` tabs whose
    * plugin/panel is no longer active close immediately; omitted keeps them.

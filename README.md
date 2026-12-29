@@ -298,17 +298,15 @@ compatibility shim; migration `0042_agent_team_v5.sql` renames the profile/worke
   create one deduplicated host-directed wake turn whose `wake_source` distinguishes
   `agent_team_feedback` from background-task wakes and deduplicates against `agent_team_wait`
   consumption, and the timeline renders a source-specific banner.
-- **Artifacts, usage and plugin boundary.** Thread Artifacts (`proj_thread_artifacts`) belong to the
+- **Artifacts, usage and core Agent Team settings.** Thread Artifacts (`proj_thread_artifacts`) belong to the
   generic host: auto-derived and persisted Spec/Plan/Report/Doc entries merge in one Artifacts
-  section, pin as default handoff context and remain available while the plugin is disabled. Worker
-  cost accumulates across follow-ups and is merged into `GET /api/usage` as `sources` and
-  `by_agent` (with UsagePanel source filtering and BY AGENT cards shown only when the plugin is
-  enabled or historical worker data exists). Team Agents, Agent Workers, Playbooks, the Task Packet
-  drawer, relay actions, heterogeneous routing and every `agent_team_*` RPC/HTTP/MCP surface are
-  gated by the hot-pluggable `braid.agent-team` plugin; disabling it hides those composer groups and
-  the drawer, keeps historical Worker detail read-only, and leaves the generic Artifacts surface
-  intact. Settings → Plugins → Agent Team hosts the plugin's Team Agents, Collaboration policy and
-  Playbooks tabs through the `host.agent_team.*` bridge.
+  section and pin as default handoff context. Worker cost accumulates across follow-ups and is
+  merged into `GET /api/usage` as `sources` and `by_agent` (with UsagePanel source filtering and
+  BY AGENT cards shown when the payload carries Agent Team worker data). Team Agents, Agent Workers,
+  Playbooks, the Task Packet drawer, relay actions, heterogeneous routing and every `agent_team_*`
+  RPC/HTTP/MCP surface are core Braid features, always available without a plugin dependency.
+  Settings → Agent Team (under the core System group) hosts the native Team Agents, Collaboration
+  policy and Playbooks tabs directly.
 
 ## Communication architecture design
 
@@ -710,10 +708,10 @@ Archived section above the footer.
   Usage as a left-aligned group of icon-only buttons, with the right-aligned Updates entry beside
   Settings and no divider between the groups; the work tools and Settings each have an accessible
   name and a matching title, while Updates has the accessible name `Updates` and a dynamic status
-  title; approvals stay reachable from the composer host switcher and the command palette. Settings is a two-pane dialog whose System section lists Appearance, Composer, Shortcuts,
+  title; approvals stay reachable from the composer host switcher and the command palette. Settings is a two-pane dialog whose System section lists Appearance, Composer, Agent Team, Shortcuts,
   Notifications, Network, Projects, Providers, Hosts, CLI & Skills, Devices and About & Diagnostics,
-  plus a Plugins group for active plugin settings sections such as Settings → Plugins → Agent Team
-  (Team Agents, Collaboration policy and Playbooks tabs). It holds the theme and Seasonal Effects
+  plus a Plugins group for active plugin settings sections; Agent Team is a core System settings
+  category with Team Agents, Collaboration policy and Playbooks tabs. It holds the theme and Seasonal Effects
   switches, new-draft composer defaults and favorite models, keyboard chords, desktop notification
   preferences, per-project Auto worktree, provider updates, remote-host management, paired devices
   with inline revoke confirmation, and host identity, desktop updates and diagnostics; the

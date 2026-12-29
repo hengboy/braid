@@ -84,75 +84,6 @@ pub trait HostBridge: Send + Sync {
         ))
     }
 
-    async fn agent_team_agents_list(
-        &self,
-        _params: serde_json::Value,
-    ) -> Result<serde_json::Value, HostBridgeError> {
-        Err(HostBridgeError::unavailable(
-            "host agent_team bridge unavailable",
-        ))
-    }
-
-    async fn agent_team_agents_upsert(
-        &self,
-        _params: serde_json::Value,
-    ) -> Result<serde_json::Value, HostBridgeError> {
-        Err(HostBridgeError::unavailable(
-            "host agent_team bridge unavailable",
-        ))
-    }
-
-    async fn agent_team_agents_reset(
-        &self,
-        _params: serde_json::Value,
-    ) -> Result<serde_json::Value, HostBridgeError> {
-        Err(HostBridgeError::unavailable(
-            "host agent_team bridge unavailable",
-        ))
-    }
-
-    async fn agent_team_agents_delete(
-        &self,
-        _params: serde_json::Value,
-    ) -> Result<serde_json::Value, HostBridgeError> {
-        Err(HostBridgeError::unavailable(
-            "host agent_team bridge unavailable",
-        ))
-    }
-
-    async fn agent_team_agents_preview_prompt(
-        &self,
-        _params: serde_json::Value,
-    ) -> Result<serde_json::Value, HostBridgeError> {
-        Err(HostBridgeError::unavailable(
-            "host agent_team bridge unavailable",
-        ))
-    }
-
-    async fn agent_team_playbooks_list(
-        &self,
-        _params: serde_json::Value,
-    ) -> Result<serde_json::Value, HostBridgeError> {
-        Err(HostBridgeError::unavailable(
-            "host agent_team bridge unavailable",
-        ))
-    }
-
-    async fn agent_team_policy_get(&self) -> Result<serde_json::Value, HostBridgeError> {
-        Err(HostBridgeError::unavailable(
-            "host agent_team bridge unavailable",
-        ))
-    }
-
-    async fn agent_team_policy_update(
-        &self,
-        _params: serde_json::Value,
-    ) -> Result<serde_json::Value, HostBridgeError> {
-        Err(HostBridgeError::unavailable(
-            "host agent_team bridge unavailable",
-        ))
-    }
-
     async fn notifications_show(
         &self,
         _plugin_key: &str,
@@ -181,14 +112,6 @@ pub fn required_capability(method: &str) -> Option<Option<PluginCapability>> {
         "host.notifications.show" => Some(NotificationsShow),
         "host.providers.list" => Some(ProvidersRead),
         "host.workspace.read_info" => Some(WorkspaceRead),
-        "host.agent_team.agents.list"
-        | "host.agent_team.agents.preview_prompt"
-        | "host.agent_team.playbooks.list"
-        | "host.agent_team.policy.get" => Some(AgentOrchestrate),
-        "host.agent_team.agents.upsert"
-        | "host.agent_team.agents.reset"
-        | "host.agent_team.agents.delete"
-        | "host.agent_team.policy.update" => Some(SettingsOwn),
         "host.ui.invalidate" => None,
         _ => return None,
     })

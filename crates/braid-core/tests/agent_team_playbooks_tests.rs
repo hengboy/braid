@@ -4,11 +4,10 @@
 use std::future::Future;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use braid_core::blob_store::BlobStore;
-use braid_core::ports::{AGENT_TEAM_PLUGIN_KEY, PluginRuntimeGate, ProviderRegistry};
+use braid_core::ports::ProviderRegistry;
 use braid_core::runtime::{Runtime, RuntimeConfig, RuntimeHandle, RuntimePorts};
 use braid_core::storage::{Storage, StorageConfig};
 use braid_core::testing::{MockProvider, MockRegistry, MockTurnScript};
@@ -57,14 +56,6 @@ where
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     false
-}
-
-struct ToggleGate(Arc<AtomicBool>);
-
-impl PluginRuntimeGate for ToggleGate {
-    fn is_plugin_active(&self, plugin_key: &str) -> bool {
-        plugin_key == AGENT_TEAM_PLUGIN_KEY && self.0.load(Ordering::SeqCst)
-    }
 }
 
 struct Rig {
@@ -702,47 +693,17 @@ async fn playbook_stages_inherit_session_permission_mode() {
 }
 
 #[tokio::test]
-async fn playbook_commands_are_gated_by_the_agent_team_plugin() {
-    let open = Arc::new(AtomicBool::new(true));
-    let config = RuntimeConfig {
-        plugin_gate: Arc::new(ToggleGate(open.clone())),
-        ..Default::default()
-    };
-    let rig = Rig::new(provider(), config).await;
-    open.store(false, Ordering::SeqCst);
+async fn playbook_commands_work_as_core_features_without_a_plugin_gate() {
+    let rig = Rig::new(provider(), RuntimeConfig::default()).await;
     let list = rig
         .submit(
-            "blocked-playbook-list",
+            "core-playbook-list",
             Command::AgentTeamPlaybookList(AgentTeamPlaybookListParams {}),
         )
         .await;
-    assert_eq!(list.status, CommandStatus::Rejected);
-    assert_eq!(
-        list.error.as_ref().map(|error| error.code),
-        Some(ErrorCode::InvalidRequest)
-    );
-    let start = rig
-        .submit(
-            "blocked-playbook-start",
-            Command::AgentTeamPlaybookRunStart(AgentTeamPlaybookRunStartParams {
-                thread_id: rig.thread_id.clone(),
-                playbook_id: "feature-flow".to_owned(),
-                parent_turn_id: None,
-                goal: None,
-                permission_mode: None,
-            }),
-        )
-        .await;
-    assert_eq!(start.status, CommandStatus::Rejected);
-    assert_eq!(
-        start.error.as_ref().map(|error| error.code),
-        Some(ErrorCode::InvalidRequest)
-    );
-    let runs = rig
-        .storage
-        .list_agent_team_playbook_runs(&rig.thread_id)
-        .await
-        .expect("runs");
-    assert!(runs.is_empty());
+    assert_eq!(list.status, CommandStatus::Accepted);
+    let list: AgentTeamPlaybookListResult =
+        serde_json::from_value(list.data).expect("playbook list");
+    assert_eq!(list.playbooks.len(), 3);
     rig.handle.shutdown().await;
 }

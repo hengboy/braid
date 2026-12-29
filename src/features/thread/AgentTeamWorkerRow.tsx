@@ -445,7 +445,6 @@ export type AgentTeamWorkerRowProps = {
   /** Persisted or derived report artifact of this worker, for Pin relay. */
   artifact?: SessionArtifact;
   /** Whether the Agent Team plugin is enabled; false disables relay actions. */
-  pluginEnabled?: boolean;
   onOpenWorker?: (workerId: string, title?: string) => void;
   onOpenDiff?: (workerId: string, title?: string) => void;
   onPrefillComposer?: (request: AgentTeamWorkerRelayRequest) => void;
@@ -465,7 +464,6 @@ export function AgentTeamWorkerRow({
   approvals = [],
   relatedWorkers = [],
   artifact,
-  pluginEnabled = true,
   onOpenWorker,
   onOpenDiff,
   onPrefillComposer,
@@ -511,7 +509,7 @@ export function AgentTeamWorkerRow({
     verifications.length > 0 && verifications.every((result) => result.passed);
   const routingNote = worker.routing_note?.trim() ?? "";
   const resultSummary = worker.result_summary?.trim() ?? "";
-  const executable = pluginEnabled && agentWorkerTerminal(worker);
+  const executable = agentWorkerTerminal(worker);
   const targetWorker =
     agentId === "reviewer"
       ? resolveRelayTargetWorker(worker, relatedWorkers)
@@ -528,7 +526,7 @@ export function AgentTeamWorkerRow({
         : undefined;
 
   const mergeWorker = async (target: AgentTeamWorkerSummary) => {
-    if (!pluginEnabled || !onCommand || mergeBusy) {
+    if (!onCommand || mergeBusy) {
       return;
     }
     setMergeBusy(true);
@@ -565,7 +563,7 @@ export function AgentTeamWorkerRow({
         key: "pin",
         label: artifact.pinned ? t("Pinned") : t("Pin"),
         variant: artifact.pinned ? "default" : "outline",
-        disabled: !pluginEnabled,
+        disabled: false,
         title: t("Pin as default handoff context"),
         onClick: () => onSetArtifactPinned(artifact, !artifact.pinned),
       });
@@ -574,7 +572,7 @@ export function AgentTeamWorkerRow({
       key: "dispatch-implementer",
       label: t("Dispatch @implementer"),
       variant: "default",
-      disabled: !pluginEnabled || !onPrefillComposer,
+      disabled: !onPrefillComposer,
       onClick: () =>
         onPrefillComposer?.({
           agentId: "implementer",
@@ -586,7 +584,7 @@ export function AgentTeamWorkerRow({
       key: "dispatch-reviewer",
       label: t("Dispatch @reviewer"),
       variant: "default",
-      disabled: !pluginEnabled || !onPrefillComposer,
+      disabled: !onPrefillComposer,
       onClick: () =>
         onPrefillComposer?.({
           agentId: "reviewer",
@@ -608,7 +606,7 @@ export function AgentTeamWorkerRow({
         key: "merge",
         label: t("Merge to workspace"),
         variant: "secondary",
-        disabled: !pluginEnabled || mergeBusy,
+        disabled: mergeBusy,
         onClick: () => void mergeWorker(mergeTarget),
       });
     }
@@ -622,7 +620,7 @@ export function AgentTeamWorkerRow({
             })
           : t("Send back to @implementer"),
         variant: "secondary",
-        disabled: !pluginEnabled || !onPrefillComposer || !targetWorker,
+        disabled: !onPrefillComposer || !targetWorker,
         onClick: () => {
           if (!targetWorker) {
             return;
@@ -640,7 +638,7 @@ export function AgentTeamWorkerRow({
           key: "merge-approved",
           label: t("Merge to workspace"),
           variant: "secondary",
-          disabled: !pluginEnabled || mergeBusy,
+          disabled: mergeBusy,
           onClick: () => void mergeWorker(mergeTarget),
         });
       }
@@ -933,9 +931,7 @@ export function AgentTeamWorkerRow({
           className="flex flex-wrap items-center justify-between gap-2 border-t border-border/70 bg-surface-muted/55 px-3 py-2"
         >
           <span className="text-[11px] text-muted-foreground">
-            {pluginEnabled
-              ? t("One-click relay")
-              : t("Agent Team plugin disabled · relay actions are read-only")}
+            {t("One-click relay")}
           </span>
           <div className="flex flex-wrap items-center gap-1.5">
             {relayActions.map((action) => (

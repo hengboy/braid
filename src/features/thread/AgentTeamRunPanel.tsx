@@ -28,7 +28,6 @@ export type AgentTeamWorkerDiffPanelProps = {
       ) => Promise<import("@braid/protocol-ts").PaginatedDiffResponse>;
     };
   };
-  pluginEnabled?: boolean;
   onCommand: (command: Record<string, unknown>) => unknown;
 };
 
@@ -40,7 +39,6 @@ export function AgentTeamDiffPanel({
   workerId,
   title,
   client,
-  pluginEnabled = true,
   onCommand,
 }: AgentTeamWorkerDiffPanelProps) {
   const t = useT();
@@ -87,7 +85,7 @@ export function AgentTeamDiffPanel({
   }, [fetchDiff, workerId, t, threadId]);
 
   const runAction = async (method: string) => {
-    if (!pluginEnabled || busy) {
+    if (busy) {
       return;
     }
     setBusy(true);
@@ -134,7 +132,7 @@ export function AgentTeamDiffPanel({
         <Button
           size="sm"
           variant="default"
-          disabled={!pluginEnabled || busy || loading}
+          disabled={busy || loading}
           onClick={() => void runAction("agent_team_worktree_merge")}
         >
           {t("Confirm & Merge (with Checkpoint)")}
@@ -142,20 +140,12 @@ export function AgentTeamDiffPanel({
         <Button
           size="sm"
           variant="ghost"
-          disabled={!pluginEnabled || busy || loading}
+          disabled={busy || loading}
           onClick={() => void runAction("agent_team_worktree_discard")}
         >
           {t("Discard")}
         </Button>
       </div>
-      {!pluginEnabled ? (
-        <p
-          data-testid="agent-team-diff-readonly"
-          className="mx-4 mt-2 rounded-md border border-border bg-surface-muted px-2.5 py-1.5 text-xs text-muted-foreground"
-        >
-          {t("Agent Team plugin is disabled. This worktree diff is read-only.")}
-        </p>
-      ) : null}
       {actionError ? (
         <p role="alert" className="mx-4 mt-2 text-xs text-danger">
           {actionError}

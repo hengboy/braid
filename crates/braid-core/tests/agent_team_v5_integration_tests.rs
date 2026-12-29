@@ -5,22 +5,21 @@
 //! worktree with changed files and a verification gate -> heterogeneous read-only @reviewer on the
 //! unmerged worktree returning changes_requested -> original @implementer follow-up keeping
 //! cumulative usage -> reviewer re-check approved -> worktree merge -> full-chain UsageSummary ->
-//! plugin-disabled graceful degradation.
+//! core Agent Team availability without plugin gating.
 
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use braid_core::blob_store::BlobStore;
 use braid_core::ports::{
-    AGENT_TEAM_PLUGIN_KEY, AgentTeamWorktreeMergeRequest, CheckpointDeletion, CheckpointRequest,
-    CheckpointRestoreOutcome, CheckpointRestoreRequest, CheckpointSnapshot, GitWorkspacePort,
-    NormalizedAgentEvent, PluginRuntimeGate, PortError, ProviderRegistry, WorktreeFinishOutcome,
-    WorktreeFinishRequest, WorktreeMergeOutcome, WorktreeMergeRequest, WorktreeReopenOutcome,
-    WorktreeReopenRequest, WorktreeRequest,
+    AgentTeamWorktreeMergeRequest, CheckpointDeletion, CheckpointRequest, CheckpointRestoreOutcome,
+    CheckpointRestoreRequest, CheckpointSnapshot, GitWorkspacePort, NormalizedAgentEvent,
+    PortError, ProviderRegistry, WorktreeFinishOutcome, WorktreeFinishRequest,
+    WorktreeMergeOutcome, WorktreeMergeRequest, WorktreeReopenOutcome, WorktreeReopenRequest,
+    WorktreeRequest,
 };
 use braid_core::runtime::{Runtime, RuntimeConfig, RuntimeHandle, RuntimePorts};
 use braid_core::storage::{Storage, StorageConfig};
@@ -79,14 +78,6 @@ where
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     false
-}
-
-struct ToggleGate(Arc<AtomicBool>);
-
-impl PluginRuntimeGate for ToggleGate {
-    fn is_plugin_active(&self, plugin_key: &str) -> bool {
-        plugin_key == AGENT_TEAM_PLUGIN_KEY && self.0.load(Ordering::SeqCst)
-    }
 }
 
 struct FakeGit {
@@ -266,7 +257,6 @@ struct Rig {
     beta: Arc<MockProvider>,
     gamma: Arc<MockProvider>,
     git: Arc<FakeGit>,
-    active: Arc<AtomicBool>,
 }
 
 impl Rig {
@@ -283,15 +273,11 @@ impl Rig {
             gamma.clone(),
         ]));
         let git = Arc::new(FakeGit::new(dir.path().join("worktrees")));
-        let active = Arc::new(AtomicBool::new(true));
         let handle = Runtime::spawn_with_ports(
             storage.clone(),
             registry,
             blobs,
-            RuntimeConfig {
-                plugin_gate: Arc::new(ToggleGate(active.clone())),
-                ..Default::default()
-            },
+            RuntimeConfig::default(),
             RuntimePorts {
                 git: git.clone(),
                 ..RuntimePorts::default()
@@ -360,7 +346,6 @@ impl Rig {
             beta,
             gamma,
             git,
-            active,
         }
     }
 
@@ -459,7 +444,7 @@ fn text_turn(text: &str, usage: Option<TurnUsage>) -> MockTurnScript {
 }
 
 #[tokio::test]
-async fn v5_full_chain_scout_artifact_implement_review_followup_merge_usage_and_plugin_off() {
+async fn v5_full_chain_scout_artifact_implement_review_followup_merge_usage_and_core_surfaces() {
     let rig = Rig::new().await;
 
     // Main Session turn supplies both consensus context and main_session usage.
@@ -1063,39 +1048,19 @@ async fn v5_full_chain_scout_artifact_implement_review_followup_merge_usage_and_
         }
     }
 
-    // 9. Plugin disabled degrades gracefully: dispatch is rejected while generic ThreadArtifacts
-    // still work and historical Agent Workers remain read-only queryable.
-    rig.active.store(false, Ordering::SeqCst);
-
-    let blocked_spawn = rig
+    // 9. Agent Team is a core feature: listing and generic ThreadArtifacts stay available and
+    // historical Agent Workers remain queryable through history and structured turns.
+    let agents = rig
         .submit(
-            "spawn-while-disabled",
-            spawn_command(
-                &rig.thread_id,
-                Some(&main_turn.turn_id),
-                spawn_target("scout", Some("beta"), "Blocked scout", "must not dispatch"),
-            ),
-        )
-        .await;
-    assert_eq!(blocked_spawn.status, CommandStatus::Rejected);
-    let blocked_error = blocked_spawn.error.expect("plugin_disabled error");
-    assert_eq!(blocked_error.code, ErrorCode::InvalidRequest);
-    assert!(
-        blocked_error.message.contains("plugin_disabled"),
-        "{blocked_error:?}"
-    );
-    let blocked_agents = rig
-        .submit(
-            "agents-while-disabled",
+            "agents-core",
             Command::AgentTeamAgentList(AgentTeamAgentListParams::default()),
         )
         .await;
-    assert_eq!(blocked_agents.status, CommandStatus::Rejected);
+    assert_eq!(agents.status, CommandStatus::Accepted);
 
-    // Generic ThreadArtifact pin/list stays available without the plugin.
     let archived_artifact = rig
         .submit(
-            "upsert-artifact-while-disabled",
+            "upsert-artifact-core",
             Command::ThreadArtifactUpsert(ThreadArtifactUpsertParams {
                 thread_id: rig.thread_id.clone(),
                 artifact_id: None,
@@ -1111,7 +1076,7 @@ async fn v5_full_chain_scout_artifact_implement_review_followup_merge_usage_and_
     assert_eq!(archived_artifact.status, CommandStatus::Accepted);
     let repinned = rig
         .submit(
-            "set-pinned-while-disabled",
+            "set-pinned-core",
             Command::ThreadArtifactSetPinned(ThreadArtifactSetPinnedParams {
                 thread_id: rig.thread_id.clone(),
                 artifact_id: artifact_id.clone(),
@@ -1120,18 +1085,18 @@ async fn v5_full_chain_scout_artifact_implement_review_followup_merge_usage_and_
         )
         .await;
     assert_eq!(repinned.status, CommandStatus::Accepted);
-    let disabled_artifacts = rig
+    let list_artifacts = rig
         .submit(
-            "list-artifacts-while-disabled",
+            "list-artifacts-core",
             Command::ThreadArtifactList(ThreadArtifactListParams {
                 thread_id: rig.thread_id.clone(),
             }),
         )
         .await;
-    assert_eq!(disabled_artifacts.status, CommandStatus::Accepted);
-    let disabled_list: ThreadArtifactListResult =
-        serde_json::from_value(disabled_artifacts.data).expect("disabled artifacts");
-    let pinned_paths: Vec<&str> = disabled_list
+    assert_eq!(list_artifacts.status, CommandStatus::Accepted);
+    let listed_artifacts: ThreadArtifactListResult =
+        serde_json::from_value(list_artifacts.data).expect("listed artifacts");
+    let pinned_paths: Vec<&str> = listed_artifacts
         .artifacts
         .iter()
         .filter(|artifact| artifact.pinned)
@@ -1143,10 +1108,9 @@ async fn v5_full_chain_scout_artifact_implement_review_followup_merge_usage_and_
         "{pinned_paths:?}"
     );
 
-    // Historical worker detail stays read-only readable through both history and structured turns.
     let history = rig
         .submit(
-            "history-while-disabled",
+            "history-core",
             Command::AgentTeamWorkerHistory(AgentTeamWorkerHistoryParams {
                 thread_id: rig.thread_id.clone(),
                 worker_id: implementer.worker_id.clone(),
@@ -1169,7 +1133,7 @@ async fn v5_full_chain_scout_artifact_implement_review_followup_merge_usage_and_
     );
     let turns = rig
         .submit(
-            "turns-while-disabled",
+            "turns-core",
             Command::AgentTeamWorkerTurns(AgentTeamWorkerTurnsParams {
                 thread_id: rig.thread_id.clone(),
                 worker_id: reviewer.worker_id.clone(),
@@ -1197,15 +1161,6 @@ async fn v5_full_chain_scout_artifact_implement_review_followup_merge_usage_and_
     );
     assert!(turns.hot.is_none());
 
-    // Re-enabling restores dispatch/listing and the full chain stays intact.
-    rig.active.store(true, Ordering::SeqCst);
-    let agents = rig
-        .submit(
-            "agents-after-reenable",
-            Command::AgentTeamAgentList(AgentTeamAgentListParams::default()),
-        )
-        .await;
-    assert_eq!(agents.status, CommandStatus::Accepted);
     let remained = rig
         .storage
         .get_agent_team_worker(&implementer.worker_id)

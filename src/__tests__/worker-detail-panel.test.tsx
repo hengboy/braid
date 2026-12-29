@@ -222,7 +222,6 @@ function renderPanel(
     turns?: AgentTeamWorkerTurn[];
     hot?: AgentTeamWorkerHotSnapshot | null;
     approvals?: Approval[];
-    pluginEnabled?: boolean;
     onCommand?: (command: Record<string, unknown>) => unknown;
     onLoadTurns?: (threadId: string, workerId: string) => Promise<unknown>;
     onOpenFile?: (path: string, line?: number | null) => void;
@@ -242,7 +241,6 @@ function renderPanel(
         turns={options.turns ?? [turn()]}
         hot={options.hot ?? null}
         approvals={options.approvals ?? [approval()]}
-        pluginEnabled={options.pluginEnabled ?? true}
         onCommand={onCommand}
         onLoadTurns={onLoadTurns}
         onOpenFile={options.onOpenFile}
@@ -501,26 +499,20 @@ describe("AgentTeamWorkerPanel route B", () => {
     );
   });
 
-  it("keeps historical worker detail readable but read-only when the plugin is disabled", () => {
-    const onCommand = vi.fn();
-    renderPanel({ pluginEnabled: false, onCommand });
-    expect(screen.getByTestId("worker-readonly-notice")).toHaveTextContent(
-      "read-only",
-    );
-    expect(screen.queryByLabelText("Follow up with Agent Worker")).toBeNull();
+  it("keeps historical worker detail interactive as a core feature", () => {
+    const onCommand = vi.fn(async () => ({ ok: true }));
+    renderPanel({ onCommand });
+    expect(screen.queryByTestId("worker-readonly-notice")).toBeNull();
+    expect(screen.getByLabelText("Follow up with Agent Worker")).toBeVisible();
+    expect(screen.getByLabelText("Follow up with Agent Worker")).toBeEnabled();
     expect(screen.queryByLabelText("Steer Agent Worker")).toBeNull();
-    expect(
-      screen.queryByRole("button", { name: "Send summary to lead" }),
-    ).toBeNull();
-    expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
-    expect(screen.queryByRole("button", { name: "Approve" })).toBeNull();
-    // Historical conversation and packet remain viewable.
     expect(screen.getByText("Implemented the cursor stream.")).toBeVisible();
     expect(screen.getByTestId("agent-worker-packet-toggle")).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Approve" })).toBeVisible();
     expect(onCommand).not.toHaveBeenCalled();
   });
 
-  it("localizes the Agent Team feedback banner and worker read-only notice in Chinese", () => {
+  it("localizes the Agent Team worker panel in Chinese", () => {
     render(
       <I18nProvider language="zh">
         <AgentTeamWorkerPanel
@@ -529,13 +521,12 @@ describe("AgentTeamWorkerPanel route B", () => {
           worker={worker()}
           turns={[turn()]}
           approvals={[]}
-          pluginEnabled={false}
           onCommand={vi.fn()}
         />
       </I18nProvider>,
     );
-    expect(screen.getByTestId("worker-readonly-notice")).toHaveTextContent(
-      "Agent Team 插件已停用，此 Worker 会话为只读。",
-    );
+    expect(screen.queryByTestId("worker-readonly-notice")).toBeNull();
+    expect(screen.getByText("Implemented the cursor stream.")).toBeVisible();
+    expect(screen.getByText("已完成")).toBeVisible();
   });
 });

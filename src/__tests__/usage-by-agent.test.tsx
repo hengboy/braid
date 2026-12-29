@@ -1,8 +1,4 @@
-import type {
-  PluginListResponse,
-  PluginSummary,
-  UsageSummary,
-} from "@braid/protocol-ts";
+import type { UsageSummary } from "@braid/protocol-ts";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
@@ -214,9 +210,7 @@ function baseProps(summary: UsageSummary, extra: Record<string, unknown> = {}) {
 describe("UsagePanel Agent Team sources and BY AGENT", () => {
   it("switches sources and renders BY AGENT with strict partial-cost semantics", async () => {
     const user = userEvent.setup();
-    renderUsage(
-      <UsagePanel {...baseProps(richSummary)} agentTeamPluginEnabled />,
-    );
+    renderUsage(<UsagePanel {...baseProps(richSummary)} />);
     const usage = screen.getByRole("region", { name: "Usage" });
     await within(usage).findByText("Total tokens");
 
@@ -323,12 +317,7 @@ describe("UsagePanel Agent Team sources and BY AGENT", () => {
   });
 
   it("hides source filtering and BY AGENT for generic legacy usage", async () => {
-    renderUsage(
-      <UsagePanel
-        {...baseProps(legacySummary())}
-        agentTeamPluginEnabled={false}
-      />,
-    );
+    renderUsage(<UsagePanel {...baseProps(legacySummary())} />);
     const usage = screen.getByRole("region", { name: "Usage" });
     await within(usage).findByText("Total tokens");
     expect(
@@ -347,12 +336,7 @@ describe("UsagePanel Agent Team sources and BY AGENT", () => {
   });
 
   it("stays generic with only Main Session records and the plugin disabled", async () => {
-    renderUsage(
-      <UsagePanel
-        {...baseProps(mainOnlySummary())}
-        agentTeamPluginEnabled={false}
-      />,
-    );
+    renderUsage(<UsagePanel {...baseProps(mainOnlySummary())} />);
     const usage = screen.getByRole("region", { name: "Usage" });
     await within(usage).findByText("Total tokens");
     expect(
@@ -365,9 +349,7 @@ describe("UsagePanel Agent Team sources and BY AGENT", () => {
 
   it("keeps Agent Team history visible while the plugin is disabled", async () => {
     const user = userEvent.setup();
-    renderUsage(
-      <UsagePanel {...baseProps(richSummary)} agentTeamPluginEnabled={false} />,
-    );
+    renderUsage(<UsagePanel {...baseProps(richSummary)} />);
     const usage = screen.getByRole("region", { name: "Usage" });
     await within(usage).findByText("Total tokens");
     const sourceTabs = within(usage).getByRole("tablist", {
@@ -389,61 +371,21 @@ describe("UsagePanel Agent Team sources and BY AGENT", () => {
     );
   });
 
-  it("detects the enabled plugin from the host plugin list when no prop is passed", async () => {
-    const listPlugins = vi.fn(
-      async (): Promise<PluginListResponse> => ({
-        revision: 1,
-        catalog_sources: [],
-        plugins: [
-          {
-            qualified_key: "braid.agent-team",
-            installed: true,
-            enabled: true,
-          } as PluginSummary,
-        ],
-      }),
-    );
-    renderUsage(
-      <UsagePanel
-        {...baseProps(mainOnlySummary(), {
-          http: {
-            getUsage: vi.fn(async () => mainOnlySummary()),
-            listPlugins,
-          },
-        })}
-      />,
-    );
+  it("shows Agent Team source filtering from core usage data without consulting plugins", async () => {
+    renderUsage(<UsagePanel {...baseProps(richSummary)} />);
     const usage = screen.getByRole("region", { name: "Usage" });
     await within(usage).findByText("Total tokens");
     expect(
-      await within(usage).findByRole("tablist", { name: "Usage source" }),
+      within(usage).getByRole("tablist", { name: "Usage source" }),
     ).toBeInTheDocument();
     expect(
       within(usage).getByRole("heading", { name: "By Agent" }),
     ).toBeInTheDocument();
-    expect(listPlugins).toHaveBeenCalled();
-
-    const user = userEvent.setup();
-    await user.click(
-      within(usage).getByRole("tab", { name: "Agent Team only" }),
-    );
-    expect(
-      await within(usage).findByText(
-        "No usage from Agent Team in the last 30 days.",
-      ),
-    ).toBeInTheDocument();
-    expect(
-      within(usage).getByText(
-        "Switch back to All chains to see the host total.",
-      ),
-    ).toBeInTheDocument();
+    expect(baseProps(richSummary).http).not.toHaveProperty("listPlugins");
   });
 
   it("renders Chinese source and Agent Team vocabulary", async () => {
-    renderUsage(
-      <UsagePanel {...baseProps(richSummary)} agentTeamPluginEnabled />,
-      "zh",
-    );
+    renderUsage(<UsagePanel {...baseProps(richSummary)} />, "zh");
     const usage = screen.getByRole("region", { name: "用量" });
     await within(usage).findByText("总 Token");
     const sourceTabs = within(usage).getByRole("tablist", {

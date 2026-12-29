@@ -8,9 +8,6 @@ import type {
   AgentTeamPlaybookStageStatus,
 } from "@braid/protocol-ts";
 
-/** Qualified key of the hot-pluggable Agent Team plugin. */
-export const AGENT_TEAM_PLUGIN_KEY = "braid.agent-team";
-
 /** Built-in playbooks offered through Composer `@` mentions. */
 export const BUILTIN_PLAYBOOK_IDS = [
   "feature-flow",

@@ -7,6 +7,7 @@ import type {
   UpdateChecksPreferences,
 } from "@braid/client-runtime";
 import type {
+  AgentTeamPolicy,
   AuthTokenInfo,
   CliControlStatus,
   HostDescriptor,
@@ -39,6 +40,7 @@ import {
   Snowflake,
   Sun,
   Terminal,
+  Users,
   X,
 } from "lucide-react";
 import {
@@ -67,6 +69,10 @@ import {
   PluginSettingsForm,
 } from "../plugins";
 import { AboutSettingsPanel } from "./AboutSettings";
+import {
+  type AgentTeamSettingsClient,
+  AgentTeamSettingsPanel,
+} from "./AgentTeamSettingsPanel";
 import { CliControlSettingsPanel } from "./CliControlSettingsPanel";
 import { ComposerSettingsPanel } from "./ComposerSettings";
 import { HooksSettingsPanel } from "./HooksSettingsPanel";
@@ -82,6 +88,7 @@ import type { DesktopUpdateController } from "./useDesktopUpdate";
 export type SettingsCategory =
   | "appearance"
   | "composer"
+  | "agent-team"
   | "shortcuts"
   | "notifications"
   | "network"
@@ -190,6 +197,10 @@ export type HostSettingsDialogProps = {
   plugins?: readonly PluginSummary[];
   /** Client for declarative plugin settings; omitted disables plugin forms. */
   pluginSettingsClient?: PluginSettingsClient | null;
+  /** Core Agent Team settings client; omitted shows an unavailable notice. */
+  agentTeamSettingsClient?: AgentTeamSettingsClient | null;
+  /** Latest global Agent Team policy supplied by the host snapshot. */
+  agentTeamPolicy?: AgentTeamPolicy | null;
   /** Client for embedded plugin panels; omitted shows an unavailable notice. */
   pluginPanelClient?: PluginPanelClient | null;
   /** Host plugin revision; a change refreshes embedded plugin panels in place. */
@@ -272,6 +283,12 @@ const SETTINGS_CATEGORIES: readonly BuiltinSettingsCategoryDefinition[] = [
     label: "Composer",
     description: "Defaults for new drafts and favorite models.",
     icon: SlidersHorizontal,
+  },
+  {
+    id: "agent-team",
+    label: "Agent Team",
+    description: "Team Agents, collaboration policies and Playbooks.",
+    icon: Users,
   },
   {
     id: "shortcuts",
@@ -457,6 +474,8 @@ export function HostSettingsDialog({
   initialCategory,
   plugins = [],
   pluginSettingsClient = null,
+  agentTeamSettingsClient = null,
+  agentTeamPolicy = null,
   pluginPanelClient = null,
   pluginRevision,
   onPluginNavigation,
@@ -1020,6 +1039,19 @@ export function HostSettingsDialog({
             favoriteModels={favoriteModels}
             onToggleFavoriteModel={onToggleFavoriteModel}
           />
+        );
+      case "agent-team":
+        return agentTeamSettingsClient ? (
+          <AgentTeamSettingsPanel
+            client={agentTeamSettingsClient}
+            availableProviders={availableProviders}
+            initialPolicy={agentTeamPolicy}
+            initialTab={contextTab}
+          />
+        ) : (
+          <p className="text-xs text-muted-foreground">
+            {t("Agent Team settings are unavailable on this host.")}
+          </p>
         );
       case "shortcuts":
         return newThreadShortcut !== undefined &&

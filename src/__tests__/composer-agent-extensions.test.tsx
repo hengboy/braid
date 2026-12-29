@@ -314,7 +314,6 @@ function renderComposer(
       agentTeamPlaybooks={overrides.agentTeamPlaybooks}
       agentTeamWorkers={overrides.agentTeamWorkers}
       threadArtifacts={overrides.threadArtifacts}
-      agentTeamMenuEnabled={overrides.agentTeamMenuEnabled}
       onSearchFiles={overrides.onSearchFiles}
       pluginMentions={overrides.pluginMentions}
       initialInput={overrides.initialInput}
@@ -1099,14 +1098,13 @@ describe("composer @ mention menu", () => {
     expect(workerPill?.querySelector("svg")).not.toBeNull();
   });
 
-  it("hides Agent Team groups, the drawer and interception when the plugin is disabled", async () => {
+  it("shows Agent Team groups and intercepts line-start @agent as a core feature", async () => {
     const user = userEvent.setup();
     const { onSubmit } = renderComposer({
       agentTeamAgents: defaultAgents,
       agentTeamPlaybooks: defaultPlaybooks,
       agentTeamWorkers: [workerFixture()],
       threadArtifacts: [artifactFixture()],
-      agentTeamMenuEnabled: false,
     });
     const composer = screen.getByLabelText("Message");
 
@@ -1114,14 +1112,16 @@ describe("composer @ mention menu", () => {
     const list = await screen.findByRole("listbox", {
       name: "Skills and commands",
     });
-    await within(list).findByRole("group", { name: "Artifacts & Files" });
+    await within(list).findByRole("group", { name: "Team Agents" });
     expect(
-      within(list).queryByRole("group", { name: "Team Agents" }),
-    ).toBeNull();
-    expect(within(list).queryByRole("group", { name: "Playbooks" })).toBeNull();
+      within(list).getByRole("group", { name: "Team Agents" }),
+    ).toBeVisible();
     expect(
-      within(list).queryByRole("group", { name: "Agent Workers" }),
-    ).toBeNull();
+      within(list).getByRole("group", { name: "Playbooks" }),
+    ).toBeVisible();
+    expect(
+      within(list).getByRole("group", { name: "Agent Workers" }),
+    ).toBeVisible();
     expect(
       within(list).getByRole("group", { name: "Artifacts & Files" }),
     ).toBeVisible();
@@ -1130,16 +1130,15 @@ describe("composer @ mention menu", () => {
     await user.clear(composer);
     await user.type(composer, "@implementer ship it");
     await user.keyboard("{Escape}");
-    expect(screen.queryByTestId("composer-task-packet")).toBeNull();
+    expect(screen.getByTestId("composer-task-packet")).toBeVisible();
+    expect(screen.getByTestId("task-packet-capsule")).toBeVisible();
+    expect(screen.queryByTestId("task-packet-drawer")).toBeNull();
     await user.keyboard("{Enter}");
 
-    expect(onSubmit).toHaveBeenCalledWith(
-      expect.objectContaining({
-        text: "@implementer ship it",
-        agentTeamEnabled: false,
-      }),
-    );
-    expect(onSubmit.mock.calls[0]?.[0]).not.toHaveProperty("agentTeamDispatch");
+    await waitFor(() => expect(onSubmit).toHaveBeenCalled());
+    const draft = onSubmit.mock.calls[0]?.[0] as ComposerDraft;
+    expect(draft.text).toBe("@implementer ship it");
+    expect(draft.agentTeamDispatch).toBeDefined();
   });
 });
 
@@ -1770,7 +1769,6 @@ describe("composer quick dispatch drafts", () => {
     const draft = onSubmit.mock.calls[0]?.[0] as ComposerDraft;
     expect(draft.text).toBe("please ask @implementer to review");
     expect(draft.agentTeamDispatch).toBeUndefined();
-    expect(draft.agentTeamEnabled).toBe(true);
   });
 
   it("routes line-start playbook and worker mentions directly", async () => {

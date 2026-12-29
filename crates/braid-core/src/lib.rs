@@ -29,7 +29,7 @@ pub mod trust;
 pub mod worktree_naming;
 
 pub use config::HostConfig;
-pub use ports::{AGENT_TEAM_PLUGIN_KEY, AllowAllPluginsGate, PluginRuntimeGate};
+pub use ports::{AllowAllPluginsGate, PluginRuntimeGate};
 
 /// Current wall-clock time in milliseconds since the Unix epoch.
 ///

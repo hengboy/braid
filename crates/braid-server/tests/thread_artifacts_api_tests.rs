@@ -27,7 +27,6 @@ const TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789a
 
 struct Rig {
     _dir: TempDir,
-    state: Arc<ServerState>,
     router: axum::Router,
     thread_id: String,
 }
@@ -110,7 +109,6 @@ impl Rig {
         let router = build_router(state.clone());
         Self {
             _dir: dir,
-            state,
             router,
             thread_id,
         }
@@ -159,29 +157,29 @@ impl Rig {
 }
 
 #[tokio::test]
-async fn thread_artifact_routes_round_trip_while_agent_team_plugin_is_disabled() {
+async fn thread_artifact_and_core_agent_team_routes_round_trip() {
     let rig = Rig::new().await;
-    assert!(
-        !rig.state.agent_team_plugin_active(),
-        "test rig must keep braid.agent-team disabled"
-    );
 
     let (status, body) = rig
         .request(Method::GET, "/api/agent_team/agents", None)
         .await;
-    assert_eq!(status, StatusCode::CONFLICT, "{body}");
-    assert_eq!(body["code"], json!("invalid_state"));
+    assert_eq!(status, StatusCode::OK, "{body}");
     assert!(
-        body["message"]
-            .as_str()
-            .unwrap_or_default()
-            .contains("plugin_disabled")
+        body["agents"]
+            .as_array()
+            .is_some_and(|agents| agents.len() >= 4),
+        "{body}"
     );
     let (status, body) = rig
         .request(Method::GET, "/api/agent_team/playbooks", None)
         .await;
-    assert_eq!(status, StatusCode::CONFLICT, "{body}");
-    assert_eq!(body["code"], json!("invalid_state"));
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        body["playbooks"]
+            .as_array()
+            .is_some_and(|playbooks| playbooks.len() >= 3),
+        "{body}"
+    );
 
     let artifacts_path = format!("/api/threads/{}/artifacts", rig.thread_id);
     let (status, body) = rig.request(Method::GET, &artifacts_path, None).await;

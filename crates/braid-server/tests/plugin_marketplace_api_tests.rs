@@ -1,4 +1,4 @@
-//! End-to-end coverage for the plugin marketplace HTTP surface, hot-plug agent-team gating
+//! End-to-end coverage for the plugin marketplace HTTP surface, core Agent Team availability
 //! and orchestrator MCP token scoping.
 
 use std::path::{Path, PathBuf};
@@ -28,6 +28,7 @@ use braid_protocol::agent_team::{AgentTeamPermissionPolicy, AgentTeamTaskPacket}
 use braid_protocol::domain::{InteractionMode, PermissionMode, ServerEvent};
 use braid_protocol::error::ErrorCode;
 use braid_protocol::host::ProviderCapabilities;
+use braid_protocol::plugin::{PluginInstallRequest, PluginInstallSource, PluginInstallSourceKind};
 use braid_protocol::rpc::{
     AgentTeamAgentListParams, AgentTeamWorkerSpawnParams, AgentTeamWorkerSpawnResult,
     AgentTeamWorkerSpawnTarget, Command, CommandEnvelope, CommandStatus, EventEnvelope,
@@ -541,6 +542,17 @@ impl Rig {
         )
         .await
         .expect("plugin service boots");
+        plugins
+            .install(PluginInstallRequest {
+                source: PluginInstallSource {
+                    kind: PluginInstallSourceKind::Catalog,
+                    location: AGENT_TEAM_KEY.to_owned(),
+                },
+                approve_access_growth: true,
+                expected_catalog_commit: None,
+            })
+            .await
+            .expect("agent-team fixture plugin installs");
         let ports = RuntimePorts {
             git: Arc::new(FakeGit),
             ..RuntimePorts::default()
@@ -1178,7 +1190,7 @@ async fn marketplace_api_lists_validates_installs_panels_updates_and_uninstalls(
 }
 
 #[tokio::test]
-async fn disabling_agent_team_hot_gates_rpc_http_and_mcp_then_restores() {
+async fn disabling_agent_team_plugin_does_not_gate_core_agent_team_surfaces() {
     let rig = Rig::new().await;
     let (status, listed) = rig.http("GET", "/api/plugins", None).await;
     assert_eq!(status, StatusCode::OK, "{listed}");
@@ -1193,7 +1205,7 @@ async fn disabling_agent_team_hot_gates_rpc_http_and_mcp_then_restores() {
             .await
             .iter()
             .any(|name| name == "agent_team_list_agents"),
-        "active plugin must list agent_team tools"
+        "Agent Team tools must be listed as core MCP tools"
     );
 
     let (status, disabled) = rig
@@ -1210,60 +1222,11 @@ async fn disabling_agent_team_hot_gates_rpc_http_and_mcp_then_restores() {
     assert_eq!(reason, "disable");
     assert!(revision > initial_revision);
 
+    // Disabling the plugin package must not gate the core Agent Team runtime.
     let rpc = rig
         .runtime
         .submit(envelope(
             "agent-team-agent-list-disabled",
-            Command::AgentTeamAgentList(AgentTeamAgentListParams::default()),
-        ))
-        .await
-        .expect("rpc answered");
-    assert_eq!(rpc.status, CommandStatus::Rejected, "{rpc:?}");
-    assert!(
-        rpc.error
-            .as_ref()
-            .map(|error| error.message.contains("plugin_disabled"))
-            .unwrap_or(false),
-        "{rpc:?}"
-    );
-
-    let (status, roles_body) = rig.http("GET", "/api/agent_team/agents", None).await;
-    assert!(!status.is_success(), "{roles_body}");
-    assert!(
-        roles_body["message"]
-            .as_str()
-            .unwrap_or_default()
-            .contains("plugin_disabled"),
-        "{roles_body}"
-    );
-
-    let names = tool_names(&rig, &controller_token).await;
-    assert!(
-        !names.iter().any(|name| name.starts_with("agent_team_")),
-        "disabled plugin must hide every agent_team tool: {names:?}"
-    );
-    let denied = call_tool(&rig, &controller_token, "agent_team_list_agents", json!({})).await;
-    assert_eq!(denied["isError"], json!(true), "{denied}");
-    assert!(result_text(&denied).contains("plugin_disabled"), "{denied}");
-
-    let (status, enabled) = rig
-        .http(
-            "POST",
-            &format!("/api/plugins/{AGENT_TEAM_KEY}/enable"),
-            None,
-        )
-        .await;
-    assert_eq!(status, StatusCode::OK, "{enabled}");
-    let enabled_revision = enabled["revision"].as_u64().expect("revision");
-    assert!(enabled_revision > disabled_revision);
-    let (revision, reason) = recv_plugins_changed(&mut events).await;
-    assert_eq!(reason, "enable");
-    assert!(revision >= enabled_revision);
-
-    let rpc = rig
-        .runtime
-        .submit(envelope(
-            "agent-team-agent-list-enabled",
             Command::AgentTeamAgentList(AgentTeamAgentListParams::default()),
         ))
         .await
@@ -1281,10 +1244,24 @@ async fn disabling_agent_team_hot_gates_rpc_http_and_mcp_then_restores() {
     let names = tool_names(&rig, &controller_token).await;
     assert!(
         names.iter().any(|name| name == "agent_team_list_agents"),
-        "re-enabled plugin must restore agent_team tool listing: {names:?}"
+        "disabled plugin package must not hide core agent_team tools: {names:?}"
     );
-    let listed = call_tool(&rig, &controller_token, "agent_team_list_agents", json!({})).await;
-    assert_eq!(listed["isError"], json!(false), "{listed}");
+    let listed_tool = call_tool(&rig, &controller_token, "agent_team_list_agents", json!({})).await;
+    assert_eq!(listed_tool["isError"], json!(false), "{listed_tool}");
+
+    let (status, enabled) = rig
+        .http(
+            "POST",
+            &format!("/api/plugins/{AGENT_TEAM_KEY}/enable"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{enabled}");
+    let enabled_revision = enabled["revision"].as_u64().expect("revision");
+    assert!(enabled_revision > disabled_revision);
+    let (revision, reason) = recv_plugins_changed(&mut events).await;
+    assert_eq!(reason, "enable");
+    assert!(revision >= enabled_revision);
 
     rig.runtime.shutdown().await;
 }

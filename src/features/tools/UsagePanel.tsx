@@ -1,5 +1,4 @@
 import type {
-  PluginListResponse,
   Project,
   TurnUsage,
   UsageBucket,
@@ -18,7 +17,6 @@ import { type Translate, useT } from "@/lib/i18n";
 import { projectLabel } from "@/lib/projects";
 import { formatTokenCount, formatTokenNumber } from "@/lib/usage";
 import { cn } from "@/lib/utils";
-import { isPluginActive } from "../plugins";
 import {
   type ProviderQuotaHttp,
   ProviderQuotaSection,
@@ -47,7 +45,6 @@ type Granularity = "daily" | "weekly";
 type UsageSourceFilter = "all" | "main_session" | "agent_team";
 
 /** Qualified key of the hot-pluggable Agent Team plugin. */
-const AGENT_TEAM_PLUGIN_KEY = "braid.agent-team";
 
 const VIEW_TABS: { id: UsageView; label: string }[] = [
   { id: "overview", label: "Overview" },
@@ -68,8 +65,6 @@ const SOURCE_TABS: { id: UsageSourceFilter; label: string }[] = [
 
 export type ToolHttp = {
   getUsage?: (days?: number) => Promise<UsageSummary>;
-  /** Plugin list read used to detect the Agent Team plugin when no prop is supplied. */
-  listPlugins?: () => Promise<PluginListResponse>;
 } & ProviderQuotaHttp;
 
 export type UsagePanelProps = {
@@ -79,11 +74,6 @@ export type UsagePanelProps = {
   http: ToolHttp;
   /** Whether this host is the local embedded host that can read CLI quotas. */
   localOnly?: boolean;
-  /**
-   * Whether the `braid.agent-team` plugin is active. When omitted, the panel
-   * reads the host plugin list if the client exposes it.
-   */
-  agentTeamPluginEnabled?: boolean;
   onBack: () => void;
 };
 
@@ -1089,7 +1079,6 @@ export function UsagePanel({
   projects,
   http,
   localOnly = true,
-  agentTeamPluginEnabled,
   onBack,
 }: UsagePanelProps) {
   const t = useT();
@@ -1107,25 +1096,8 @@ export function UsagePanel({
     },
     enabled: available,
   });
-  const pluginsQuery = useQuery({
-    queryKey: [hostId, "usage", "agent-team-plugin"],
-    queryFn: async () => {
-      const response = await http.listPlugins!();
-      return response.plugins;
-    },
-    enabled:
-      agentTeamPluginEnabled === undefined &&
-      typeof http.listPlugins === "function",
-  });
-  const pluginEnabled =
-    agentTeamPluginEnabled ??
-    (pluginsQuery.data
-      ? isPluginActive(pluginsQuery.data, AGENT_TEAM_PLUGIN_KEY)
-      : false);
-
   const data = query.data;
-  const showAgentTeam =
-    data !== undefined && (pluginEnabled || hasAgentTeamHistory(data));
+  const showAgentTeam = data !== undefined && hasAgentTeamHistory(data);
   const effectiveScope: UsageSourceFilter = showAgentTeam ? sourceScope : "all";
   const scopedEntry =
     data !== undefined && effectiveScope !== "all"

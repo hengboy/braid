@@ -38,17 +38,17 @@ pub enum PluginAction {
     },
     /// Hot-enable an installed plugin without restarting the host.
     Enable {
-        /// Qualified plugin key, for example `braid.agent-team`.
+        /// Qualified plugin key, for example `braid.workspace-notes`.
         key: String,
     },
     /// Hot-disable an installed plugin without restarting the host.
     Disable {
-        /// Qualified plugin key, for example `braid.agent-team`.
+        /// Qualified plugin key, for example `braid.workspace-notes`.
         key: String,
     },
     /// Hot-update an installed plugin from its catalog source.
     Update {
-        /// Qualified plugin key, for example `braid.agent-team`.
+        /// Qualified plugin key, for example `braid.workspace-notes`.
         key: String,
         /// Confirm updating a plugin whose new version expands its capabilities.
         #[arg(long)]
@@ -56,12 +56,12 @@ pub enum PluginAction {
     },
     /// Roll an installed plugin back to its retained previous version.
     Rollback {
-        /// Qualified plugin key, for example `braid.agent-team`.
+        /// Qualified plugin key, for example `braid.workspace-notes`.
         key: String,
     },
     /// Uninstall a plugin from a running host.
     Remove {
-        /// Qualified plugin key, for example `braid.agent-team`.
+        /// Qualified plugin key, for example `braid.workspace-notes`.
         key: String,
         /// Also delete the plugin's scoped runtime data.
         #[arg(long)]

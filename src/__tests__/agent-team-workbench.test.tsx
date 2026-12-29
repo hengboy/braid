@@ -508,11 +508,10 @@ describe("AgentTeamWorkerRow card and relay actions", () => {
     );
   });
 
-  it("disables relay actions while the plugin is disabled and keeps history readable", () => {
+  it("enables relay actions as a core Agent Team feature", () => {
     render(
       <AgentTeamWorkerRow
         worker={worker()}
-        pluginEnabled={false}
         onPrefillComposer={vi.fn()}
         onOpenDiff={vi.fn()}
         onCommand={vi.fn()}
@@ -520,13 +519,13 @@ describe("AgentTeamWorkerRow card and relay actions", () => {
     );
     expect(
       screen.getByRole("button", { name: "Dispatch @reviewer" }),
-    ).toBeDisabled();
+    ).toBeEnabled();
     expect(screen.getByRole("button", { name: "View diff" })).toBeEnabled();
     expect(
       screen.getByRole("button", { name: "Merge to workspace" }),
-    ).toBeDisabled();
+    ).toBeEnabled();
     expect(screen.getByTestId("agent-worker-relay")).toHaveTextContent(
-      "relay actions are read-only",
+      "One-click relay",
     );
   });
 
@@ -582,7 +581,6 @@ describe("SessionContextPanel Agent Workers split", () => {
         onOpenSubagent={vi.fn()}
         agentTeamWorkers={[running, partial]}
         agentTeamPolicy={policy}
-        agentTeamEnabled
         onOpenAgentTeamWorker={onOpenWorker}
       />,
     );
@@ -624,7 +622,6 @@ describe("SessionContextPanel Agent Workers split", () => {
         onOpenSubagent={vi.fn()}
         agentTeamWorkers={[worker()]}
         agentTeamPolicy={policy}
-        agentTeamEnabled
       />,
     );
     const native = screen.getByTestId("session-context-subagents");
@@ -634,7 +631,7 @@ describe("SessionContextPanel Agent Workers split", () => {
     expect(workers).not.toHaveTextContent("Native child audit");
   });
 
-  it("hides Agent Workers when the plugin is disabled with no history, and keeps history read-only otherwise", () => {
+  it("keeps Agent Workers section as a core feature with interactive historical rows", () => {
     const onOpenWorker = vi.fn();
     const { rerender } = render(
       <SessionContextPanel
@@ -642,10 +639,12 @@ describe("SessionContextPanel Agent Workers split", () => {
         hostStatus="connected"
         subagents={[]}
         onOpenSubagent={vi.fn()}
-        agentTeamEnabled={false}
       />,
     );
-    expect(screen.queryByTestId("session-context-agent-workers")).toBeNull();
+    expect(screen.getByTestId("session-context-agent-workers")).toBeVisible();
+    expect(
+      screen.getByTestId("session-context-agent-workers"),
+    ).toHaveTextContent("No Agent Workers yet.");
     rerender(
       <SessionContextPanel
         hostName="Local Host"
@@ -654,14 +653,13 @@ describe("SessionContextPanel Agent Workers split", () => {
         onOpenSubagent={vi.fn()}
         agentTeamWorkers={[worker()]}
         agentTeamPolicy={policy}
-        agentTeamEnabled={false}
         onOpenAgentTeamWorker={onOpenWorker}
       />,
     );
     expect(screen.getByTestId("session-context-agent-workers")).toBeVisible();
     expect(
-      screen.getByTestId("session-context-agent-workers-readonly"),
-    ).toHaveTextContent("Read-only");
+      screen.queryByTestId("session-context-agent-workers-readonly"),
+    ).toBeNull();
     expect(
       screen.getByTestId("session-context-agent-team-slots"),
     ).toHaveTextContent("0/3");
@@ -845,7 +843,6 @@ describe("v5 worker workbench tabs", () => {
         }}
         agentTeamApprovals={[]}
         agentTeamPolicy={policy}
-        agentTeamPluginActive
       />,
     );
     expect(screen.getByTestId("agent-team-worker-panel")).toBeVisible();
@@ -869,7 +866,8 @@ describe("v5 worker workbench tabs", () => {
     );
   });
 
-  it("keeps historical worker tabs visible but read-only when the plugin is disabled", () => {
+  it("keeps worker tabs interactive as a core feature", () => {
+    const onCommand = vi.fn(async () => ({ ok: true }));
     render(
       <WorkbenchPanel
         open
@@ -884,12 +882,12 @@ describe("v5 worker workbench tabs", () => {
         ]}
         activeTabId={agentTeamWorkerTabId("thread-1", "worker-1")}
         client={reviewClient}
+        onCommand={onCommand}
         agentTeamWorkers={[worker()]}
-        agentTeamPluginActive={false}
       />,
     );
-    expect(screen.getByTestId("worker-readonly-notice")).toBeVisible();
-    expect(screen.queryByLabelText("Follow up with Agent Worker")).toBeNull();
+    expect(screen.queryByTestId("worker-readonly-notice")).toBeNull();
+    expect(screen.getByLabelText("Follow up with Agent Worker")).toBeVisible();
     expect(screen.getByText("Implemented cursor export.")).toBeVisible();
   });
 
@@ -920,7 +918,6 @@ describe("v5 worker workbench tabs", () => {
         activeTabId="agent_team_worker_diff:thread-1:worker-1"
         client={diffClient}
         onCommand={onCommand}
-        agentTeamPluginActive
       />,
     );
     expect(
@@ -942,7 +939,8 @@ describe("v5 worker workbench tabs", () => {
     );
   });
 
-  it("renders the worktree diff read-only when the plugin is disabled", () => {
+  it("keeps worktree diff actions enabled after loading as a core feature", async () => {
+    const onCommand = vi.fn(async () => ({ ok: true }));
     render(
       <WorkbenchPanel
         open
@@ -968,14 +966,18 @@ describe("v5 worker workbench tabs", () => {
             },
           } as unknown as ReviewClient
         }
-        agentTeamPluginActive={false}
+        onCommand={onCommand}
       />,
     );
-    expect(screen.getByTestId("agent-team-diff-readonly")).toBeVisible();
-    expect(
-      screen.getByRole("button", { name: "Confirm & Merge (with Checkpoint)" }),
-    ).toBeDisabled();
-    expect(screen.getByRole("button", { name: "Discard" })).toBeDisabled();
+    expect(screen.queryByTestId("agent-team-diff-readonly")).toBeNull();
+    await waitFor(() =>
+      expect(
+        screen.getByRole("button", {
+          name: "Confirm & Merge (with Checkpoint)",
+        }),
+      ).toBeEnabled(),
+    );
+    expect(screen.getByRole("button", { name: "Discard" })).toBeEnabled();
   });
 });
 

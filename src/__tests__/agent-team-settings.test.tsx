@@ -1,903 +1,420 @@
 import type {
-  PluginCommandInvokeRequest,
-  PluginCommandInvokeResponse,
-  PluginContributions,
-  PluginListResponse,
-  PluginPanelActionRequest,
-  PluginPanelActionResponse,
-  PluginPanelRenderRequest,
-  PluginPanelRenderResponse,
-  PluginSummary,
+  AgentTeamAgentProfile,
+  AgentTeamAgentUpsertInput,
+  AgentTeamPlaybookDefinition,
+  AgentTeamPolicy,
+  AgentTeamPolicyUpdateParams,
 } from "@braid/protocol-ts";
-import { render, screen, waitFor, within } from "@testing-library/react";
-import userEvent from "@testing-library/user-event";
-import { beforeEach, describe, expect, it, vi } from "vitest";
-import { HostSettingsDialog } from "../features/hosts/HostSettingsDialog";
-import { I18nProvider } from "../lib/i18n";
-import { makeHostDescriptor } from "./host-fixtures";
 import {
-  createFakeClient,
-  HOST_ID,
-  thread as harnessThread,
-  hostDescriptor,
-  openThread,
-  project,
-  renderApp,
-  seedThread,
-  workspaceFixture,
-} from "./support/app-flow-harness";
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { describe, expect, it, vi } from "vitest";
+import type { AgentTeamSettingsClient } from "../features/hosts/AgentTeamSettingsPanel";
+import {
+  HostSettingsDialog,
+  type SettingsCategory,
+} from "../features/hosts/HostSettingsDialog";
+import { I18nProvider } from "../lib/i18n";
 
-function contributions(
-  overrides: Partial<PluginContributions> = {},
-): PluginContributions {
+function agent(
+  overrides: Partial<AgentTeamAgentProfile> = {},
+): AgentTeamAgentProfile {
   return {
-    panels: [],
-    settings: [],
-    settings_sections: [],
-    composer_mentions: [],
-    commands: [],
-    mcp_servers: [],
-    agents: [],
-    skills: [],
+    agent_id: "scout",
+    display_name: "Scout",
+    builtin: true,
+    provider: "claude",
+    model: "claude-model-1",
+    reasoning_effort: "high",
+    permission_policy: "read_only",
+    prefer_heterogeneous: false,
+    system_prompt: "",
+    updated_at: 1,
+    can_delegate: false,
+    max_child_depth: 0,
     ...overrides,
   };
 }
 
-function agentTeamPlugin(
-  overrides: Partial<PluginSummary> = {},
-): PluginSummary {
-  return {
-    qualified_key: "braid.agent-team",
-    id: "agent-team",
-    publisher: "braid",
-    name: "Agent Team",
-    description: "Multi-agent Agent Team sessions.",
-    version: "1.0.0",
-    latest_version: null,
-    previous_version: null,
-    execution: "sidecar",
-    status: "active",
-    installed: true,
-    enabled: true,
-    official: true,
-    categories: ["agent-team"],
-    content_hash: "agent-team-hash",
-    consent_fingerprint: "agent-team-fingerprint",
-    access_growth: false,
-    capabilities: [
-      "thread:read",
-      "agent:spawn",
-      "agent:orchestrate",
-      "settings:own",
-    ],
-    contributes: contributions({
-      panels: [
+const builtinAgents = () => [
+  agent(),
+  agent({
+    agent_id: "implementer",
+    display_name: "Implementer",
+    permission_policy: "isolated_write",
+    model: "claude-model-1",
+  }),
+  agent({
+    agent_id: "reviewer",
+    display_name: "Reviewer",
+    prefer_heterogeneous: true,
+  }),
+  agent({
+    agent_id: "orchestrator",
+    display_name: "Orchestrator",
+    can_delegate: true,
+    max_child_depth: 1,
+  }),
+];
+
+function playbooks(): AgentTeamPlaybookDefinition[] {
+  return [
+    {
+      playbook_id: "feature-flow",
+      display_name: "Feature Flow",
+      description: "Research, plan, implement, review and merge.",
+      builtin: true,
+      stages: [
         {
-          id: "agent-team-overview",
-          title: "Agent Team overview",
-          ui: "components",
-          entry: "ui/panel.json",
+          stage_id: "scout",
+          title: "Scout",
+          gate: "automatic",
+          agent_id: "scout",
+          expected_verdict: "done",
         },
         {
-          id: "agent-team-settings",
-          title: "Agent Team settings",
-          ui: "components",
-          entry: "ui/panel.json",
+          stage_id: "plan",
+          title: "Plan",
+          gate: "human_confirm",
+          agent_id: null,
+          expected_verdict: null,
         },
-      ],
-      settings_sections: [
         {
-          id: "agent-team",
-          title: "Agent Team",
-          description:
-            "Manage Team Agents, model overrides and collaboration policies.",
-          icon: "users",
-          order: 10,
-          parent_id: null,
-          mode: "panel",
-          panel_id: "agent-team-settings",
-          setting_keys: [],
-          scopes: ["global"],
-          keywords: [],
+          stage_id: "merge",
+          title: "Merge",
+          gate: "human_merge",
+          agent_id: null,
+          expected_verdict: null,
         },
       ],
-      commands: [
-        {
-          id: "agent-team.open_settings",
-          title: "Agent Team settings...",
-          description:
-            "Manage Team Agents, model overrides and collaboration policies.",
-          icon: "users",
-          surfaces: ["palette", "thread_actions", "session_context"],
-          action: {
-            kind: "open_settings_section",
-            section_id: "agent-team",
-          },
-        },
-      ],
-      agents: [
-        {
-          agent_id: "orchestrator",
-          display_name: "Orchestrator",
-          can_delegate: true,
-          max_child_depth: 1,
-        },
-      ],
-    }),
-    source: { kind: "catalog", location: "braid.agent-team" },
-    release_notes: [],
-    latest_capabilities: [],
-    ...overrides,
-  };
+    },
+    {
+      playbook_id: "review-gate",
+      display_name: "Review Gate",
+      description: "Independent review pass.",
+      builtin: true,
+      stages: [],
+    },
+    {
+      playbook_id: "parallel-implement",
+      display_name: "Parallel Implement",
+      description: "Parallel isolated slices.",
+      builtin: true,
+      stages: [],
+    },
+  ];
 }
 
-function disabledAgentTeamPlugin(): PluginSummary {
-  return agentTeamPlugin({
-    enabled: false,
-    status: "disabled",
-  });
-}
+const policy: AgentTeamPolicy = {
+  max_concurrency: 4,
+  auto_merge_if_clean: false,
+  review_rounds_limit: 2,
+  auto_feedback_to_lead: true,
+};
 
-function panelClient(
-  renderPluginPanel = vi.fn(
-    async (
-      _key: string,
-      _panelId: string,
-      request?: PluginPanelRenderRequest,
-    ): Promise<PluginPanelRenderResponse> => ({
-      title: "Agent Team settings",
-      nodes: [
-        {
-          kind: "text",
-          text: `scope:${request?.scope ?? ""}`,
-          children: [],
-        },
-      ],
-      updated_at: 1,
-    }),
-  ),
+function makeClient(
+  initialAgents: AgentTeamAgentProfile[] = builtinAgents(),
+  overrides: Partial<AgentTeamSettingsClient> = {},
 ) {
-  const invokePluginPanelAction = vi.fn(
-    async (
-      _key: string,
-      _panelId: string,
-      _request: PluginPanelActionRequest,
-    ): Promise<PluginPanelActionResponse> => ({
-      ok: true,
-      message: null,
-      nodes: null,
-      close_dialog: false,
-    }),
-  );
-  return {
-    client: { renderPluginPanel, invokePluginPanelAction },
-    renderPluginPanel,
-    invokePluginPanelAction,
-  };
-}
-
-function pluginDescriptor() {
-  const base = hostDescriptor();
-  return makeHostDescriptor({
-    host_id: HOST_ID,
-    available_providers: base.available_providers,
-    capabilities: { supports_plugins: true },
+  let agents = initialAgents.map((entry) => ({ ...entry }));
+  const upsertAgent = vi.fn(async (input: AgentTeamAgentUpsertInput) => {
+    const existing = agents.find((entry) => entry.agent_id === input.agent_id);
+    if (existing) {
+      const saved: AgentTeamAgentProfile = {
+        ...existing,
+        provider: input.provider ?? existing.provider,
+        model: input.model ?? existing.model,
+        reasoning_effort:
+          input.reasoning_effort === undefined
+            ? existing.reasoning_effort
+            : input.reasoning_effort,
+        prefer_heterogeneous:
+          input.prefer_heterogeneous ?? existing.prefer_heterogeneous,
+        display_name: existing.builtin
+          ? existing.display_name
+          : (input.display_name ?? existing.display_name),
+        permission_policy:
+          input.permission_policy ?? existing.permission_policy,
+        system_prompt: input.system_prompt ?? existing.system_prompt,
+        updated_at: existing.updated_at + 1,
+      };
+      agents = agents.map((entry) =>
+        entry.agent_id === saved.agent_id ? saved : entry,
+      );
+      return saved;
+    }
+    const created = agent({
+      agent_id: input.agent_id,
+      display_name: input.display_name ?? input.agent_id,
+      builtin: false,
+      provider: input.provider ?? "codex",
+      model: input.model ?? "default",
+      reasoning_effort: input.reasoning_effort ?? null,
+      permission_policy: input.permission_policy ?? "read_only",
+      prefer_heterogeneous: input.prefer_heterogeneous ?? false,
+      system_prompt: input.system_prompt ?? "",
+      updated_at: 2,
+    });
+    agents = [...agents, created];
+    return created;
   });
-}
-
-function commandResponse(
-  overrides: Partial<PluginCommandInvokeResponse> = {},
-): PluginCommandInvokeResponse {
-  return {
-    ok: true,
-    message: null,
-    result: null,
-    dialog: null,
-    close_dialog: false,
-    toast: null,
-    navigation: null,
-    ...overrides,
-  };
-}
-
-function installAgentTeamHarness(
-  plugins: PluginSummary[],
-  options: { seed?: boolean } = {},
-) {
-  const client = createFakeClient();
-  const listPlugins = vi.fn(
-    async (): Promise<PluginListResponse> => ({
-      revision: 1,
-      plugins: plugins.map((plugin) => ({ ...plugin })),
-      catalog_sources: ["bundled"],
-    }),
-  );
-  const invokePluginCommand = vi.fn(
-    async (
-      _key: string,
-      _commandId: string,
-      _request?: PluginCommandInvokeRequest,
-    ): Promise<PluginCommandInvokeResponse> => commandResponse(),
-  );
-  const renderPluginPanel = vi.fn(
-    async (
-      _key: string,
-      _panelId: string,
-      request?: PluginPanelRenderRequest,
-    ): Promise<PluginPanelRenderResponse> => ({
-      title: "Agent Team settings",
-      nodes: [
-        {
-          kind: "text",
-          text: `scope:${request?.scope ?? ""}`,
-          children: [],
-        },
-        {
-          kind: "text",
-          text: "Agent Team settings panel",
-          children: [],
-        },
-      ],
-      updated_at: 1,
-    }),
-  );
-  const invokePluginPanelAction = vi.fn(
-    async (
-      _key: string,
-      _panelId: string,
-      _request: PluginPanelActionRequest,
-    ): Promise<PluginPanelActionResponse> => ({
-      ok: true,
-      message: null,
-      nodes: null,
-      close_dialog: false,
-    }),
-  );
-  const getPluginSettings = vi.fn(async (key: string) => ({
-    qualified_key: key,
-    values: {},
+  const resetAgent = vi.fn(async (agentId?: string) => {
+    agents = agents.map((entry) =>
+      entry.builtin && (!agentId || entry.agent_id === agentId)
+        ? {
+            ...entry,
+            provider: "claude",
+            model: "claude-model-1",
+            prefer_heterogeneous: false,
+          }
+        : entry,
+    );
+    return agents;
+  });
+  const deleteAgent = vi.fn(async (agentId: string) => {
+    agents = agents.filter((entry) => entry.agent_id !== agentId);
+  });
+  const previewAgentPrompt = vi.fn(async () => ({
+    agent_id: "docs",
+    effective_agent_prompt: "Write the docs.",
+    host_guardrails: "Follow host guardrails.",
+    composed_prompt: "Follow host guardrails.\nWrite the docs.",
   }));
-  const updatePluginSettings = vi.fn(
-    async (key: string, request: { values: unknown }) => ({
-      qualified_key: key,
-      values: request.values,
-    }),
-  );
-  Object.assign(client.http, {
-    listPlugins,
-    invokePluginCommand,
-    renderPluginPanel,
-    invokePluginPanelAction,
-    getPluginSettings,
-    updatePluginSettings,
-    validatePlugin: vi.fn(),
-    installPlugin: vi.fn(),
-    updatePlugin: vi.fn(),
-    rollbackPlugin: vi.fn(),
-    uninstallPlugin: vi.fn(),
-    disablePlugin: vi.fn(),
-    enablePlugin: vi.fn(),
-  });
-  client.store.setHostDescriptor(HOST_ID, pluginDescriptor());
-  client.http.listProjects.mockResolvedValue(
-    options.seed === false ? [] : [project()],
-  );
-  client.http.listThreads.mockResolvedValue(
-    options.seed === false ? [] : [harnessThread()],
-  );
-  client.http.listWorkspaces.mockResolvedValue(
-    options.seed === false ? [] : [workspaceFixture()],
-  );
-  if (options.seed !== false) {
-    seedThread(client);
-  }
+  const updatePolicy = vi.fn(async (params: AgentTeamPolicyUpdateParams) => ({
+    max_concurrency: params.max_concurrency ?? policy.max_concurrency,
+    auto_merge_if_clean:
+      params.auto_merge_if_clean ?? policy.auto_merge_if_clean,
+    review_rounds_limit:
+      params.review_rounds_limit ?? policy.review_rounds_limit,
+    auto_feedback_to_lead:
+      params.auto_feedback_to_lead ?? policy.auto_feedback_to_lead,
+  }));
+  const client: AgentTeamSettingsClient = {
+    listAgents: vi.fn(async () => agents),
+    listPlaybooks: vi.fn(async () => playbooks()),
+    upsertAgent,
+    resetAgent,
+    deleteAgent,
+    previewAgentPrompt,
+    updatePolicy,
+    ...overrides,
+  };
   return {
     client,
-    listPlugins,
-    invokePluginCommand,
-    renderPluginPanel,
-    invokePluginPanelAction,
+    upsertAgent,
+    resetAgent,
+    deleteAgent,
+    previewAgentPrompt,
+    updatePolicy,
   };
 }
 
-beforeEach(() => {
-  window.localStorage.clear();
-});
-
-describe("Agent Team plugin settings section", () => {
-  it("renders Agent Team under the Plugins group without scope controls and forwards locale and tab", async () => {
-    const user = userEvent.setup();
-    const panel = panelClient();
-    const renderDialog = (language: "en" | "zh", tab: string | null = null) => (
-      <I18nProvider language={language}>
-        <HostSettingsDialog
-          open
-          onClose={vi.fn()}
-          plugins={[agentTeamPlugin()]}
-          pluginPanelClient={panel.client}
-          initialSettingsContext={{
-            projectId: "proj-1",
-            threadId: "thread-1",
-            scope: "global",
-            tab,
-          }}
-        />
-      </I18nProvider>
-    );
-    const view = render(renderDialog("en"));
-
-    const nav = screen.getByRole("navigation", {
-      name: "Settings categories",
-    });
-    expect(
-      within(nav).getByRole("heading", { level: 3, name: "Plugins" }),
-    ).toBeInTheDocument();
-    expect(
-      within(nav).queryByRole("button", { name: "Agent Team" }),
-    ).not.toBeNull();
-    const agentTeamButton = within(nav).getByRole("button", {
-      name: "Agent Team",
-    });
-    expect(agentTeamButton).toHaveAttribute("data-plugin-depth", "0");
-
-    await user.click(agentTeamButton);
-
-    expect(
-      await screen.findByRole("heading", { level: 2, name: "Agent Team" }),
-    ).toBeInTheDocument();
-    expect(agentTeamButton).toHaveAttribute("aria-current", "page");
-    expect(
-      screen.getByText(
-        "Manage Team Agents, model overrides and collaboration policies.",
-      ),
-    ).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "Global" })).toBeNull();
-    expect(screen.queryByRole("button", { name: "Project" })).toBeNull();
-    expect(screen.queryByRole("button", { name: "Thread" })).toBeNull();
-    await waitFor(() =>
-      expect(panel.renderPluginPanel).toHaveBeenCalledWith(
-        "braid.agent-team",
-        "agent-team-settings",
-        {
-          thread_id: "thread-1",
-          project_id: "proj-1",
-          surface: "settings_section",
+function renderDialog(
+  client: AgentTeamSettingsClient | null,
+  options: { category?: SettingsCategory; tab?: string | null } = {},
+) {
+  return render(
+    <I18nProvider language="en">
+      <HostSettingsDialog
+        open
+        onClose={vi.fn()}
+        initialCategory={options.category ?? "agent-team"}
+        initialSettingsContext={{
+          projectId: null,
+          threadId: null,
           scope: "global",
-          locale: "en",
-          tab: null,
-        },
-      ),
-    );
-    expect(await screen.findByText("scope:global")).toBeInTheDocument();
+          tab: options.tab ?? null,
+        }}
+        agentTeamSettingsClient={client}
+        agentTeamPolicy={policy}
+      />
+    </I18nProvider>,
+  );
+}
 
-    view.rerender(renderDialog("en", "policy"));
-    await waitFor(() =>
-      expect(panel.renderPluginPanel).toHaveBeenLastCalledWith(
-        "braid.agent-team",
-        "agent-team-settings",
-        {
-          thread_id: "thread-1",
-          project_id: "proj-1",
-          surface: "settings_section",
-          scope: "global",
-          locale: "en",
-          tab: "policy",
-        },
-      ),
-    );
-
-    view.rerender(renderDialog("zh", "policy"));
-    await waitFor(() =>
-      expect(panel.renderPluginPanel).toHaveBeenLastCalledWith(
-        "braid.agent-team",
-        "agent-team-settings",
-        {
-          thread_id: "thread-1",
-          project_id: "proj-1",
-          surface: "settings_section",
-          scope: "global",
-          locale: "zh",
-          tab: "policy",
-        },
-      ),
-    );
-  });
-});
-
-describe("Agent Team plugin hot-plug navigation", () => {
-  it("hides and restores the Agent Team settings entry and falls back to Appearance", async () => {
-    const user = userEvent.setup();
-    const view = render(
-      <I18nProvider language="en">
-        <HostSettingsDialog
-          open
-          onClose={vi.fn()}
-          plugins={[agentTeamPlugin()]}
-          initialCategory="plugin:braid.agent-team:agent-team"
-        />
-      </I18nProvider>,
-    );
-    expect(
-      await screen.findByRole("heading", { level: 2, name: "Agent Team" }),
-    ).toBeInTheDocument();
+describe("core Agent Team settings", () => {
+  it("renders Agent Team under the System settings group with three tabs", async () => {
+    const { client } = makeClient();
+    renderDialog(client);
     const nav = screen.getByRole("navigation", {
       name: "Settings categories",
     });
     expect(
       within(nav).getByRole("button", { name: "Agent Team" }),
-    ).toBeInTheDocument();
-
-    view.rerender(
-      <I18nProvider language="en">
-        <HostSettingsDialog
-          open
-          onClose={vi.fn()}
-          plugins={[disabledAgentTeamPlugin()]}
-          initialCategory="plugin:braid.agent-team:agent-team"
-        />
-      </I18nProvider>,
-    );
-    expect(
-      await screen.findByRole("heading", { level: 2, name: "Appearance" }),
-    ).toBeInTheDocument();
-    expect(
-      within(
-        screen.getByRole("navigation", { name: "Settings categories" }),
-      ).queryByRole("button", { name: "Agent Team" }),
-    ).toBeNull();
-
-    view.rerender(
-      <I18nProvider language="en">
-        <HostSettingsDialog
-          open
-          onClose={vi.fn()}
-          plugins={[agentTeamPlugin()]}
-          initialCategory="plugin:braid.agent-team:agent-team"
-        />
-      </I18nProvider>,
-    );
-    const restoredNav = screen.getByRole("navigation", {
-      name: "Settings categories",
-    });
-    const restoredButton = within(restoredNav).getByRole("button", {
-      name: "Agent Team",
-    });
-    await user.click(restoredButton);
+    ).toBeVisible();
+    expect(within(nav).queryByRole("heading", { name: "Plugins" })).toBeNull();
     expect(
       await screen.findByRole("heading", { level: 2, name: "Agent Team" }),
     ).toBeInTheDocument();
-  });
-});
-
-describe("Agent Team plugin command slots", () => {
-  it("renders the unified command on thread actions, session context and palette and invokes it with locale", async () => {
-    const user = userEvent.setup();
-    const { client, invokePluginCommand } = installAgentTeamHarness([
-      agentTeamPlugin(),
-    ]);
-    renderApp(client);
-    const sidebar = await screen.findByRole("complementary", {
-      name: /projects/i,
-    });
-    await waitFor(() =>
-      expect(
-        within(sidebar).getByTestId("plugins-installed-count"),
-      ).toHaveTextContent("1"),
-    );
-    await openThread("Auth refactor");
-
-    const contextPanel = screen.getByTestId("session-context-panel");
-    await user.hover(
-      within(contextPanel).getByTestId("session-context-plugins"),
-    );
-    const commandButton = await within(
-      screen.getByTestId("session-context-plugin-commands"),
-    ).findByRole("button", { name: "Agent Team settings..." });
-    expect(commandButton).toBeInTheDocument();
-    expect(commandButton).toHaveAttribute(
-      "title",
-      "Manage Team Agents, model overrides and collaboration policies.",
-    );
-    expect(within(contextPanel).getByText("Plugins")).toBeVisible();
-    await user.click(commandButton);
-    await waitFor(() =>
-      expect(invokePluginCommand).toHaveBeenCalledWith(
-        "braid.agent-team",
-        "agent-team.open_settings",
-        {
-          project_id: "proj-1",
-          thread_id: "thread-1",
-          scope: null,
-          locale: "en",
-        },
-      ),
-    );
-
-    invokePluginCommand.mockClear();
-    const workspace = await screen.findByRole("region", {
-      name: "Thread workspace",
-    });
-    await user.click(
-      within(workspace).getByRole("button", { name: "Thread actions" }),
-    );
-    await user.click(
-      await screen.findByRole("menuitem", { name: "Agent Team settings..." }),
-    );
-    await waitFor(() =>
-      expect(invokePluginCommand).toHaveBeenCalledWith(
-        "braid.agent-team",
-        "agent-team.open_settings",
-        {
-          project_id: "proj-1",
-          thread_id: "thread-1",
-          scope: null,
-          locale: "en",
-        },
-      ),
-    );
-
-    invokePluginCommand.mockClear();
-    await user.keyboard("{Meta>}k{/Meta}");
-    const palette = await screen.findByRole("dialog", {
-      name: "Command palette",
-    });
-    await user.type(
-      within(palette).getByRole("combobox", { name: "Search commands" }),
-      "Agent Team settings",
-    );
-    await user.keyboard("{Enter}");
-    await waitFor(() =>
-      expect(invokePluginCommand).toHaveBeenCalledWith(
-        "braid.agent-team",
-        "agent-team.open_settings",
-        {
-          project_id: "proj-1",
-          thread_id: "thread-1",
-          scope: null,
-          locale: "en",
-        },
-      ),
-    );
-  });
-
-  it("opens plugin:braid.agent-team:agent-team on the global Agents tab from declarative navigation", async () => {
-    const user = userEvent.setup();
-    const { client, invokePluginCommand, renderPluginPanel } =
-      installAgentTeamHarness([agentTeamPlugin()]);
-    invokePluginCommand.mockResolvedValue(
-      commandResponse({
-        navigation: {
-          kind: "open_settings_section",
-          section_id: "agent-team",
-        },
+    const tabs = await screen.findByRole("tablist", { name: "Agent Team" });
+    expect(
+      within(tabs).getByRole("tab", { name: "Team Agents (4)" }),
+    ).toBeVisible();
+    expect(
+      within(tabs).getByRole("tab", { name: "Collaboration Policy" }),
+    ).toBeVisible();
+    expect(
+      within(tabs).getByRole("tab", { name: "Playbooks (3)" }),
+    ).toBeVisible();
+    await screen.findByText("@scout");
+    expect(
+      screen.getByText(/Supervised → isolated_worktree/),
+    ).toBeInTheDocument();
+    expect(
+      screen.getAllByRole("switch", {
+        name: "Heterogeneous avoidance (Upstream + Main)",
       }),
-    );
-    renderApp(client);
-    const sidebar = await screen.findByRole("complementary", {
-      name: /projects/i,
-    });
-    await waitFor(() =>
-      expect(
-        within(sidebar).getByTestId("plugins-installed-count"),
-      ).toHaveTextContent("1"),
-    );
-    await openThread("Auth refactor");
-
-    const contextPanel = screen.getByTestId("session-context-panel");
-    await user.hover(
-      within(contextPanel).getByTestId("session-context-plugins"),
-    );
-    const commandButton = await within(
-      screen.getByTestId("session-context-plugin-commands"),
-    ).findByRole("button", { name: "Agent Team settings..." });
-    await user.click(commandButton);
-
-    await waitFor(() =>
-      expect(invokePluginCommand).toHaveBeenCalledWith(
-        "braid.agent-team",
-        "agent-team.open_settings",
-        {
-          project_id: "proj-1",
-          thread_id: "thread-1",
-          scope: null,
-          locale: "en",
-        },
-      ),
-    );
-    const dialog = await screen.findByRole("dialog", { name: "Settings" });
-    expect(
-      await within(dialog).findByRole("heading", {
-        level: 2,
-        name: "Agent Team",
-      }),
-    ).toBeInTheDocument();
-    const nav = within(dialog).getByRole("navigation", {
-      name: "Settings categories",
-    });
-    expect(
-      within(nav).getByRole("button", { name: "Agent Team" }),
-    ).toHaveAttribute("aria-current", "page");
-    expect(within(dialog).queryByRole("button", { name: "Global" })).toBeNull();
-    expect(
-      within(dialog).queryByRole("button", { name: "Project" }),
-    ).toBeNull();
-    expect(within(dialog).queryByRole("button", { name: "Thread" })).toBeNull();
-    await waitFor(() =>
-      expect(renderPluginPanel).toHaveBeenCalledWith(
-        "braid.agent-team",
-        "agent-team-settings",
-        {
-          thread_id: "thread-1",
-          project_id: "proj-1",
-          surface: "settings_section",
-          scope: "global",
-          locale: "en",
-          tab: null,
-        },
-      ),
-    );
+    ).toHaveLength(4);
   });
 
-  it("forwards a navigation tab to the panel request", async () => {
+  it("edits a built-in Agent override and resets it to defaults", async () => {
     const user = userEvent.setup();
-    const { client, invokePluginCommand, renderPluginPanel } =
-      installAgentTeamHarness([agentTeamPlugin()]);
-    invokePluginCommand.mockResolvedValue(
-      commandResponse({
-        navigation: {
-          kind: "open_settings_section",
-          section_id: "agent-team",
-          tab: "policy",
-        },
-      }),
-    );
-    renderApp(client);
-    const sidebar = await screen.findByRole("complementary", {
-      name: /projects/i,
-    });
+    const { client, upsertAgent, resetAgent } = makeClient();
+    renderDialog(client);
+    await screen.findByText("@scout");
+    await user.click(screen.getByRole("button", { name: "Edit @scout" }));
+    await user.click(screen.getByRole("button", { name: "Save" }));
     await waitFor(() =>
-      expect(
-        within(sidebar).getByTestId("plugins-installed-count"),
-      ).toHaveTextContent("1"),
-    );
-    await openThread("Auth refactor");
-
-    const contextPanel = screen.getByTestId("session-context-panel");
-    await user.hover(
-      within(contextPanel).getByTestId("session-context-plugins"),
-    );
-    await user.click(
-      await within(
-        screen.getByTestId("session-context-plugin-commands"),
-      ).findByRole("button", { name: "Agent Team settings..." }),
-    );
-
-    await waitFor(() =>
-      expect(renderPluginPanel).toHaveBeenCalledWith(
-        "braid.agent-team",
-        "agent-team-settings",
-        {
-          thread_id: "thread-1",
-          project_id: "proj-1",
-          surface: "settings_section",
-          scope: "global",
-          locale: "en",
-          tab: "policy",
-        },
-      ),
-    );
-  });
-
-  it("localizes Agent Team entries in Chinese across session context, thread actions, palette and settings", async () => {
-    const user = userEvent.setup();
-    const { client, invokePluginCommand, renderPluginPanel } =
-      installAgentTeamHarness([agentTeamPlugin()]);
-    client.store.setPreferences({ language: "zh" });
-    renderApp(client);
-    const sidebar = await screen.findByRole("complementary", {
-      name: /项目/i,
-    });
-    await waitFor(() =>
-      expect(
-        within(sidebar).getByTestId("plugins-installed-count"),
-      ).toHaveTextContent("1"),
-    );
-    await openThread("Auth refactor");
-
-    const contextPanel = screen.getByTestId("session-context-panel");
-    await user.hover(
-      within(contextPanel).getByTestId("session-context-plugins"),
-    );
-    const contextButton = await within(
-      screen.getByTestId("session-context-plugin-commands"),
-    ).findByRole("button", { name: "Agent Team 设置…" });
-    expect(contextButton).toHaveAttribute(
-      "title",
-      "管理团队 Agent、模型覆盖与协作策略。",
-    );
-    await user.click(contextButton);
-    await waitFor(() =>
-      expect(invokePluginCommand).toHaveBeenCalledWith(
-        "braid.agent-team",
-        "agent-team.open_settings",
-        {
-          project_id: "proj-1",
-          thread_id: "thread-1",
-          scope: null,
-          locale: "zh",
-        },
-      ),
-    );
-
-    const workspace = await screen.findByRole("region", {
-      name: "会话工作区",
-    });
-    await user.click(
-      within(workspace).getByRole("button", { name: "对话操作" }),
-    );
-    expect(
-      await screen.findByRole("menuitem", { name: "Agent Team 设置…" }),
-    ).toBeInTheDocument();
-    await user.keyboard("{Escape}");
-
-    await user.keyboard("{Meta>}k{/Meta}");
-    const palette = await screen.findByRole("dialog", {
-      name: "命令面板",
-    });
-    await user.type(
-      within(palette).getByRole("combobox", { name: "搜索命令" }),
-      "Agent Team 设置",
-    );
-    expect(
-      within(palette).getByRole("option", { name: /Agent Team 设置…/ }),
-    ).toBeInTheDocument();
-    await user.keyboard("{Escape}");
-
-    await user.click(within(sidebar).getByRole("button", { name: "设置" }));
-    const dialog = await screen.findByRole("dialog", { name: "设置" });
-    const nav = within(dialog).getByRole("navigation", {
-      name: "设置分类",
-    });
-    await user.click(within(nav).getByRole("button", { name: "Agent Team" }));
-    expect(
-      await within(dialog).findByText("管理团队 Agent、模型覆盖与协作策略。"),
-    ).toBeInTheDocument();
-    await waitFor(() =>
-      expect(renderPluginPanel).toHaveBeenCalledWith(
-        "braid.agent-team",
-        "agent-team-settings",
+      expect(upsertAgent).toHaveBeenCalledWith(
         expect.objectContaining({
-          surface: "settings_section",
-          scope: "global",
-          locale: "zh",
-          tab: null,
+          agent_id: "scout",
+          provider: "claude",
+          model: "claude-model-1",
         }),
       ),
     );
+    await user.click(screen.getByRole("button", { name: "Edit @scout" }));
+    await user.click(screen.getByRole("button", { name: "Reset to default" }));
+    await waitFor(() => expect(resetAgent).toHaveBeenCalledWith("scout"));
   });
 
-  it("invokes and opens settings from the palette without a thread or project context", async () => {
+  it("toggles heterogeneous avoidance on an Agent card", async () => {
     const user = userEvent.setup();
-    const { client, invokePluginCommand, renderPluginPanel } =
-      installAgentTeamHarness([agentTeamPlugin()], { seed: false });
-    invokePluginCommand.mockResolvedValue(
-      commandResponse({
-        navigation: {
-          kind: "open_settings_section",
-          section_id: "agent-team",
-        },
+    const { client, upsertAgent } = makeClient();
+    renderDialog(client);
+    const card = await screen.findByTestId("agent-team-agent-scout");
+    const toggle = within(card).getByRole("switch", {
+      name: "Heterogeneous avoidance (Upstream + Main)",
+    });
+    await user.click(toggle);
+    await waitFor(() =>
+      expect(upsertAgent).toHaveBeenCalledWith({
+        agent_id: "scout",
+        prefer_heterogeneous: true,
       }),
     );
-    renderApp(client);
-    const sidebar = await screen.findByRole("complementary", {
-      name: /projects/i,
-    });
-    await waitFor(() =>
-      expect(
-        within(sidebar).getByTestId("plugins-installed-count"),
-      ).toHaveTextContent("1"),
-    );
-
-    await user.keyboard("{Meta>}k{/Meta}");
-    const palette = await screen.findByRole("dialog", {
-      name: "Command palette",
-    });
-    await user.type(
-      within(palette).getByRole("combobox", { name: "Search commands" }),
-      "Agent Team settings",
-    );
-    await user.keyboard("{Enter}");
-    await waitFor(() =>
-      expect(invokePluginCommand).toHaveBeenCalledWith(
-        "braid.agent-team",
-        "agent-team.open_settings",
-        {
-          project_id: null,
-          thread_id: null,
-          scope: null,
-          locale: "en",
-        },
-      ),
-    );
-    const dialog = await screen.findByRole("dialog", { name: "Settings" });
     expect(
-      await within(dialog).findByRole("heading", {
-        level: 2,
-        name: "Agent Team",
+      within(card).getByRole("switch", {
+        name: "Heterogeneous avoidance (Upstream + Main)",
       }),
-    ).toBeInTheDocument();
+    ).toHaveAttribute("aria-checked", "true");
+  });
+
+  it("creates a custom Team Agent from the inline editor", async () => {
+    const user = userEvent.setup();
+    const { client, upsertAgent } = makeClient();
+    renderDialog(client);
+    await screen.findByText("@scout");
+    await user.click(screen.getByRole("button", { name: "Add Team Agent" }));
+    await user.type(screen.getByLabelText("Agent id"), "docs");
+    await user.type(screen.getByLabelText("Display name"), "Docs");
+    await user.type(screen.getByLabelText("System prompt"), "Write the docs.");
+    await user.click(screen.getByRole("button", { name: "Save" }));
     await waitFor(() =>
-      expect(renderPluginPanel).toHaveBeenCalledWith(
-        "braid.agent-team",
-        "agent-team-settings",
-        {
-          thread_id: null,
-          project_id: null,
-          surface: "settings_section",
-          scope: "global",
-          locale: "en",
-          tab: null,
-        },
+      expect(upsertAgent).toHaveBeenCalledWith(
+        expect.objectContaining({
+          agent_id: "docs",
+          display_name: "Docs",
+          system_prompt: "Write the docs.",
+        }),
       ),
     );
+    expect(await screen.findByText("@docs")).toBeVisible();
   });
-});
 
-describe("Agent Team plugin marketplace Configure", () => {
-  it("opens the plugin's primary settings section from Configure", async () => {
+  it("previews and deletes a custom Team Agent", async () => {
     const user = userEvent.setup();
-    const { client, renderPluginPanel } = installAgentTeamHarness([
-      agentTeamPlugin(),
+    const custom = agent({
+      agent_id: "docs",
+      display_name: "Docs",
+      builtin: false,
+      system_prompt: "Write the docs.",
+    });
+    const { client, previewAgentPrompt, deleteAgent } = makeClient([
+      ...builtinAgents(),
+      custom,
     ]);
-    renderApp(client);
-    const sidebar = await screen.findByRole("complementary", {
-      name: /projects/i,
-    });
+    renderDialog(client);
+    await screen.findByText("@docs");
+    await user.click(screen.getByRole("button", { name: "Edit @docs" }));
+    await user.click(screen.getByRole("button", { name: "Preview prompt" }));
     await waitFor(() =>
-      expect(
-        within(sidebar).getByTestId("plugins-installed-count"),
-      ).toHaveTextContent("1"),
-    );
-    await openThread("Auth refactor");
-
-    await user.click(within(sidebar).getByRole("button", { name: "Plugins" }));
-    const marketplace = await screen.findByRole("region", {
-      name: "Plugin marketplace",
-    });
-    const card = await within(marketplace).findByRole("article", {
-      name: "Agent Team",
-    });
-    await user.click(card);
-    await user.click(
-      await within(marketplace).findByRole("button", { name: "Configure" }),
-    );
-
-    const dialog = await screen.findByRole("dialog", { name: "Settings" });
-    expect(
-      await within(dialog).findByRole("heading", {
-        level: 2,
-        name: "Agent Team",
+      expect(previewAgentPrompt).toHaveBeenCalledWith({
+        agent_id: "docs",
+        permission_policy_override: "read_only",
+        system_prompt_override: "Write the docs.",
       }),
-    ).toBeInTheDocument();
-    const nav = within(dialog).getByRole("navigation", {
-      name: "Settings categories",
-    });
-    expect(
-      within(nav).getByRole("button", { name: "Agent Team" }),
-    ).toHaveAttribute("aria-current", "page");
-    await waitFor(() =>
-      expect(renderPluginPanel).toHaveBeenCalledWith(
-        "braid.agent-team",
-        "agent-team-settings",
-        {
-          thread_id: "thread-1",
-          project_id: "proj-1",
-          surface: "settings_section",
-          scope: "global",
-          locale: "en",
-          tab: null,
-        },
-      ),
     );
+    expect(await screen.findByText(/Follow host guardrails\./)).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "Delete" }));
+    await user.click(screen.getByRole("button", { name: "Delete Team Agent" }));
+    await waitFor(() => expect(deleteAgent).toHaveBeenCalledWith("docs"));
+    await waitFor(() =>
+      expect(screen.queryByTestId("agent-team-agent-docs")).toBeNull(),
+    );
+  });
+
+  it("saves collaboration policy settings", async () => {
+    const user = userEvent.setup();
+    const { client, updatePolicy } = makeClient();
+    renderDialog(client, { tab: "policy" });
+    expect(await screen.findByText("Max concurrency 4")).toBeInTheDocument();
+    const maxConcurrency = screen.getByLabelText("Max concurrency");
+    fireEvent.change(maxConcurrency, { target: { value: "6" } });
+    const reviewRounds = screen.getByLabelText("Review rounds limit");
+    fireEvent.change(reviewRounds, { target: { value: "3" } });
+    await user.click(
+      screen.getByRole("switch", { name: "Auto-merge clean worktrees" }),
+    );
+    await user.click(screen.getByRole("button", { name: "Save policy" }));
+    await waitFor(() =>
+      expect(updatePolicy).toHaveBeenCalledWith({
+        max_concurrency: 6,
+        auto_merge_if_clean: true,
+        review_rounds_limit: 3,
+        auto_feedback_to_lead: true,
+      }),
+    );
+    expect(await screen.findByText("Max concurrency 6")).toBeVisible();
+  });
+
+  it("lists Playbooks with their stages and gates", async () => {
+    const user = userEvent.setup();
+    const { client } = makeClient();
+    renderDialog(client);
+    await screen.findByRole("tab", { name: "Playbooks (3)" });
+    await user.click(screen.getByRole("tab", { name: "Playbooks (3)" }));
+    expect(await screen.findByText("@feature-flow")).toBeVisible();
+    expect(screen.getByText("@review-gate")).toBeVisible();
+    expect(screen.getByText("@parallel-implement")).toBeVisible();
+    expect(screen.getByText("Human confirmation")).toBeVisible();
+    expect(screen.getByText("Human merge")).toBeVisible();
+  });
+
+  it("shows an unavailable notice when this host has no Agent Team settings client", async () => {
+    renderDialog(null);
+    expect(
+      await screen.findByRole("heading", { level: 2, name: "Agent Team" }),
+    ).toBeInTheDocument();
+    expect(
+      await screen.findByText(
+        "Agent Team settings are unavailable on this host.",
+      ),
+    ).toBeVisible();
   });
 });

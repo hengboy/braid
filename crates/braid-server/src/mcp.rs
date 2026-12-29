@@ -100,7 +100,7 @@ operator; it blocks until the human completes, cancels or the timeout expires, a
 handoff plus a fresh fencing_token when completed. Never guess, request or type user credentials \
 or payment details. Navigation, uploads, downloads, script evaluation and private-network \
 origins are not gated by the space policy. Main-session controller tokens also expose the \
-braid.agent-team tools while the braid.agent-team plugin is active: agent_team_list_agents and \
+Agent Team tools: agent_team_list_agents and \
 agent_team_list_playbooks inspect available agents, playbooks and remaining concurrency slots; \
 agent_team_spawn starts Agent Workers with an explicit agent_id or provider and a task packet; \
 agent_team_wait, agent_team_status, agent_team_steer, agent_team_cancel and \
@@ -256,7 +256,6 @@ pub struct BrowserGateway {
     base_url: Arc<RwLock<String>>,
     storage: Storage,
     runtime: Option<RuntimeHandle>,
-    plugin_service: Option<Arc<braid_plugins::PluginService>>,
 }
 
 impl BrowserGateway {
@@ -336,7 +335,6 @@ impl BrowserGateway {
             base_url: Arc::new(RwLock::new(format!("http://{fallback_addr}"))),
             storage: state.storage.clone(),
             runtime: Some(state.runtime.clone()),
-            plugin_service: Some(state.plugin_service.clone()),
         });
         let provider: Arc<dyn BrowserMcpProvider> = gateway.clone();
         browser_mcp::install_provider(provider);
@@ -375,7 +373,6 @@ impl BrowserGateway {
             base_url: Arc::new(RwLock::new("http://127.0.0.1:7420".to_owned())),
             storage,
             runtime,
-            plugin_service: None,
         });
         let provider: Arc<dyn BrowserMcpProvider> = gateway.clone();
         browser_mcp::install_provider(provider);
@@ -405,17 +402,6 @@ impl BrowserGateway {
     /// Mint one scoped browser token.
     pub fn mint_token(&self, binding: ScopedTokenBinding) -> (String, ScopedToken) {
         self.tokens.mint(binding)
-    }
-
-    /// Whether the Agent Team plugin is active on this host.
-    ///
-    /// A gateway assembled without a host plugin service (embedder and test fallback) treats the
-    /// plugin as active so its scoped MCP surface keeps working.
-    fn agent_team_plugin_active(&self) -> bool {
-        match self.plugin_service.as_ref() {
-            Some(service) => service.is_plugin_active(braid_core::ports::AGENT_TEAM_PLUGIN_KEY),
-            None => true,
-        }
     }
 
     /// Verify one scoped browser token.
@@ -691,11 +677,7 @@ async fn dispatch_rpc(
                 .get("protocolVersion")
                 .and_then(Value::as_str)
                 .unwrap_or("2025-03-26");
-            let instructions = if gateway.agent_team_plugin_active() {
-                format!("{MCP_INSTRUCTIONS}\n\n{AGENT_TEAM_WORKER_ROUTINE}")
-            } else {
-                MCP_INSTRUCTIONS.to_owned()
-            };
+            let instructions = format!("{MCP_INSTRUCTIONS}\n\n{AGENT_TEAM_WORKER_ROUTINE}");
             Ok(json!({
                 "protocolVersion": protocol_version,
                 "capabilities": { "tools": { "listChanged": false } },
@@ -709,7 +691,7 @@ async fn dispatch_rpc(
         "notifications/initialized" | "notifications/cancelled" => Ok(Value::Null),
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({
-            "tools": tool_definitions_for_token(token, gateway.agent_team_plugin_active()),
+            "tools": tool_definitions_for_token(token),
         })),
         "tools/call" => {
             let name = params
@@ -889,9 +871,6 @@ async fn call_tool(
             return Err(forbidden(
                 "agent_team tools are available only to the lead or an orchestrator token",
             ));
-        }
-        if !gateway.agent_team_plugin_active() {
-            return Err(plugin_disabled());
         }
         if orchestrator && name == "agent_team_merge_worktree" {
             return Err(forbidden(
@@ -2747,14 +2726,10 @@ fn subagent_summary_json(run: &BrowserSubagentRun) -> Value {
     })
 }
 
-fn tool_definitions_for_token(token: &ScopedToken, agent_team_active: bool) -> Vec<Value> {
+fn tool_definitions_for_token(token: &ScopedToken) -> Vec<Value> {
     let mut tools = tool_definitions();
     let orchestrator = is_orchestrator_token(token);
-    if agent_team_active
-        && token.role == "controller"
-        && !token.agent_team_leaf
-        && token.thread_id.is_some()
-    {
+    if token.role == "controller" && !token.agent_team_leaf && token.thread_id.is_some() {
         if orchestrator {
             tools.extend(
                 agent_team_tool_definitions()
@@ -2789,14 +2764,6 @@ fn is_orchestrator_token(token: &ScopedToken) -> bool {
         && token.agent_team_can_delegate
         && token.agent_team_run_id.is_some()
         && token.agent_team_depth < token.agent_team_max_child_depth
-}
-
-/// Failure returned when an Agent Team tool is called while its plugin is inactive.
-fn plugin_disabled() -> ToolFailure {
-    ToolFailure {
-        code: "plugin_disabled".to_owned(),
-        message: "plugin_disabled: Agent Team plugin is disabled or not installed".to_owned(),
-    }
 }
 
 fn token_has_scope(value: Option<&str>) -> bool {
