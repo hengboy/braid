@@ -116,6 +116,7 @@ fn ctx(dir: &Path, session: Option<&str>) -> TurnContext {
         agent_team_depth: 0,
         agent_team_can_delegate: false,
         agent_team_max_child_depth: 0,
+        lightweight: false,
     }
 }
 

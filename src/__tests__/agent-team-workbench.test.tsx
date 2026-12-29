@@ -260,8 +260,45 @@ const policy: AgentTeamPolicy = {
 };
 
 describe("AgentTeamWorkerRow card and relay actions", () => {
-  it("renders changed files, verification gate, routing note and usage", () => {
+  it("defaults to collapsed, showing title and goal before revealing details", async () => {
+    const user = userEvent.setup();
     render(<AgentTeamWorkerRow worker={worker()} />);
+    const card = screen.getByTestId("agent-team-worker-worker-1");
+    expect(
+      card.querySelector("[data-agent-team-worker-title]"),
+    ).toHaveTextContent("Implement cursor export");
+    const goal = card.querySelector(
+      "[data-agent-team-worker-goal]",
+    ) as HTMLElement;
+    expect(goal).toHaveTextContent("Implement cursor streaming export");
+    expect(goal).toHaveAttribute("title", "Implement cursor streaming export");
+    expect(card).not.toHaveTextContent("Implemented cursor export.");
+    expect(card.querySelector("[data-agent-team-worker-result]")).toBeNull();
+    expect(screen.queryByTestId("agent-worker-changed-files")).toBeNull();
+    expect(screen.queryByTestId("agent-worker-verification")).toBeNull();
+    expect(screen.queryByTestId("agent-worker-routing-note")).toBeNull();
+    expect(
+      screen.getByRole("button", { name: "Expand Agent Worker details" }),
+    ).toHaveAttribute("aria-expanded", "false");
+
+    await user.click(
+      screen.getByRole("button", { name: "Expand Agent Worker details" }),
+    );
+
+    expect(card).toHaveTextContent("Implemented cursor export.");
+    expect(
+      await screen.findByTestId("agent-worker-changed-files"),
+    ).toBeVisible();
+    expect(screen.getByTestId("agent-worker-verification")).toBeVisible();
+    expect(card).toHaveTextContent("src/export/order_query.rs");
+  });
+
+  it("renders changed files, verification gate, routing note and usage", async () => {
+    const user = userEvent.setup();
+    render(<AgentTeamWorkerRow worker={worker()} />);
+    await user.click(
+      screen.getByRole("button", { name: "Expand Agent Worker details" }),
+    );
     const card = screen.getByTestId("agent-team-worker-worker-1");
     expect(card).toHaveTextContent("Implemented cursor export.");
     expect(card).toHaveTextContent("src/export/order_query.rs");
@@ -301,7 +338,8 @@ describe("AgentTeamWorkerRow card and relay actions", () => {
     expect(workerIdForShortId("0000c3d4", [first, second])).toBe(secondId);
   });
 
-  it("renders worker result_summary Markdown as semantic HTML", () => {
+  it("renders worker result_summary Markdown as semantic HTML", async () => {
+    const user = userEvent.setup();
     const markdown = [
       "## Delivery summary",
       "",
@@ -317,6 +355,9 @@ describe("AgentTeamWorkerRow card and relay actions", () => {
     ].join("\n");
     const { container } = render(
       <AgentTeamWorkerRow worker={worker({ result_summary: markdown })} />,
+    );
+    await user.click(
+      screen.getByRole("button", { name: "Expand Agent Worker details" }),
     );
     const result = container.querySelector(
       "[data-agent-team-worker-result]",

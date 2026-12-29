@@ -61,6 +61,7 @@ fn ctx(cwd: &Path, turn_id: &str, env: Vec<(String, String)>) -> TurnContext {
         agent_team_depth: 0,
         agent_team_can_delegate: false,
         agent_team_max_child_depth: 0,
+        lightweight: false,
     }
 }
 

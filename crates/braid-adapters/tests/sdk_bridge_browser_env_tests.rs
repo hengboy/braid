@@ -88,6 +88,7 @@ async fn bridge_injects_host_browser_mcp_env_into_turn_start() {
         agent_team_depth: 1,
         agent_team_can_delegate: true,
         agent_team_max_child_depth: 2,
+        lightweight: false,
     };
     let (tx, mut rx) = mpsc::channel(32);
     let handle = adapter
@@ -183,6 +184,7 @@ async fn bridge_injects_host_browser_mcp_env_into_turn_start() {
         agent_team_depth: 0,
         agent_team_can_delegate: false,
         agent_team_max_child_depth: 0,
+        lightweight: false,
     };
     let (restricted_tx, mut restricted_rx) = mpsc::channel(32);
     let restricted_handle = adapter

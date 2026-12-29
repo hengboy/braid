@@ -615,7 +615,7 @@ async fn save_agent_team_worker_in_tx(
          model = ?, reasoning_effort = ?, permission_policy = ?, isolation_mode = ?, \
          workspace_id = ?, worktree_branch = ?, worktree_merge_state = ?, \
          merge_conflict_json = ?, task_packet_json = ?, status = ?, verdict = ?, \
-         result_summary = ?, error_code = ?, error_message = ?, usage_json = ?, \
+         reported_verdict = ?, result_summary = ?, error_code = ?, error_message = ?, usage_json = ?, \
          total_usage_json = ?, changed_files_json = ?, verification_results_json = ?, \
          routing_note = ?, review_round = ?, summarized_to_lead = ?, consumed_by_wait = ?, \
          item_count = ?, turn_count = ?, last_sequence = ?, started_at = ?, finished_at = ?, \
@@ -638,6 +638,7 @@ async fn save_agent_team_worker_in_tx(
     .bind(&task_packet_json)
     .bind(worker.status.as_str())
     .bind(worker.verdict.map(|verdict| verdict.as_str()))
+    .bind(worker.reported_verdict.map(|verdict| verdict.as_str()))
     .bind(worker.result_summary.as_deref())
     .bind(worker.error_code.as_deref())
     .bind(worker.error_message.as_deref())
@@ -1861,9 +1862,11 @@ fn agent_team_feedback_message(run: &AgentTeamWorkerSummary) -> String {
         }
     }
     message.push_str(
-        "\nSummarize this Agent Worker's output and conclusions, and delegate downstream Agent Team \
-         members when follow-up work is needed. Unless the user explicitly instructs otherwise, do \
-         not modify code files directly in the main session.\n",
+        "\nSummarize this Agent Worker's output and conclusions, then present the result to the \
+         user and stop for user confirmation. Do not spawn additional Agent Team workers or start \
+         follow-up work in response to this feedback unless the user explicitly asks; report gaps \
+         as open items. Unless the user explicitly instructs otherwise, do not modify code files \
+         directly in the main session.\n",
     );
     message
 }
@@ -2180,6 +2183,39 @@ impl Actor {
                 "at least one Agent Team worker target is required",
             ));
         }
+        let Some(workspace) = load_workspace(transaction, &thread.workspace_id).await? else {
+            return Ok(Outcome::rejected_with(
+                &params.thread_id,
+                ErrorCode::InvalidState,
+                format!(
+                    "parent thread workspace `{}` does not exist; cannot spawn Agent Team workers",
+                    thread.workspace_id
+                ),
+            ));
+        };
+        if workspace.status != WorkspaceStatus::Active {
+            return Ok(Outcome::rejected_with(
+                &params.thread_id,
+                ErrorCode::InvalidState,
+                format!(
+                    "parent thread workspace `{}` at `{}` is not active (status: {}); cannot spawn Agent Team workers",
+                    workspace.workspace_id,
+                    workspace.worktree_path,
+                    workspace.status.as_str()
+                ),
+            ));
+        }
+        let workspace_path = workspace.worktree_path.trim();
+        if workspace_path.is_empty() || !Path::new(workspace_path).is_dir() {
+            return Ok(Outcome::rejected_with(
+                &params.thread_id,
+                ErrorCode::InvalidState,
+                format!(
+                    "parent thread workspace `{}` path `{}` is missing or not a directory; cannot spawn Agent Team workers",
+                    workspace.workspace_id, workspace.worktree_path
+                ),
+            ));
+        }
         let permission_mode_changed = apply_thread_permission_mode_in_tx(
             transaction,
             &mut thread,
@@ -2269,7 +2305,7 @@ impl Actor {
                 isolation_mode: requested_isolation,
                 title,
                 auto_feedback,
-                task_packet,
+                mut task_packet,
             } = target.clone();
             let explicit_permission = permission_policy;
             if matches!(
@@ -2282,6 +2318,40 @@ impl Actor {
                     "unknown agent_team permission_policy",
                 ));
             }
+            for command in &task_packet.verify_commands {
+                let command = command.trim();
+                if crate::runtime::agent_team_verification::is_placeholder_verification_command(
+                    command,
+                ) {
+                    return Ok(Outcome::rejected_with(
+                        &params.thread_id,
+                        ErrorCode::ValidationFailed,
+                        format!(
+                            "verify_commands contains placeholder command `{command}` that cannot be executed; replace it with a real command"
+                        ),
+                    ));
+                }
+            }
+            let mut normalized_capabilities = Vec::new();
+            if let Some(capabilities) = task_packet.required_capabilities.as_ref() {
+                for raw in capabilities {
+                    let capability = raw.trim().to_ascii_lowercase();
+                    if !matches!(
+                        capability.as_str(),
+                        "network" | "shell" | "write" | "browser"
+                    ) {
+                        return Ok(Outcome::rejected_with(
+                            &params.thread_id,
+                            ErrorCode::ValidationFailed,
+                            format!(
+                                "unknown required capability `{raw}`; allowed capabilities are network, shell, write, browser"
+                            ),
+                        ));
+                    }
+                    normalized_capabilities.push(capability);
+                }
+                task_packet.required_capabilities = Some(normalized_capabilities.clone());
+            }
             if let Err(CoreError::InvalidInput(message)) =
                 normalize_upstream_worker_ids_in_tx(transaction, &thread.thread_id, &task_packet)
                     .await
@@ -2292,7 +2362,6 @@ impl Actor {
                     message,
                 ));
             }
-            let mut task_packet = task_packet;
             let upstream_summaries = load_upstream_worker_summaries_in_tx(
                 transaction,
                 &thread.thread_id,
@@ -2411,6 +2480,21 @@ impl Actor {
                     .as_ref()
                     .map(|parent| parent.permission_policy),
             );
+            if matches!(
+                policy,
+                AgentTeamPermissionPolicy::ReadOnly | AgentTeamPermissionPolicy::Unknown
+            ) && let Some(capability) = normalized_capabilities
+                .iter()
+                .find(|capability| matches!(capability.as_str(), "network" | "shell" | "write"))
+            {
+                return Ok(Outcome::rejected_with(
+                    &params.thread_id,
+                    ErrorCode::ValidationFailed,
+                    format!(
+                        "read-only worker cannot perform required capability `{capability}`; use a write-capable permission policy or agent, or remove the capability requirement"
+                    ),
+                ));
+            }
             if is_review
                 && let Err(CoreError::InvalidInput(message)) = resolve_review_source_worker_in_tx(
                     transaction,
@@ -2627,6 +2711,7 @@ impl Actor {
                 task_packet: target.task_packet.clone(),
                 status,
                 verdict: None,
+                reported_verdict: None,
                 result_summary: None,
                 error_code: None,
                 error_message: None,
@@ -2878,7 +2963,7 @@ impl Actor {
             };
         sqlx::query(
             "UPDATE proj_agent_team_workers SET status = ?, finished_at = NULL, started_at = NULL, \
-             verdict = NULL, result_summary = NULL, error_code = NULL, error_message = NULL, \
+             verdict = NULL, reported_verdict = NULL, result_summary = NULL, error_code = NULL, error_message = NULL, \
              usage_json = NULL, worktree_merge_state = ?, merge_conflict_json = NULL, \
              summarized_to_lead = 0, consumed_by_wait = 0 WHERE worker_id = ?",
         )
@@ -3140,7 +3225,7 @@ impl Actor {
         sqlx::query(
             "UPDATE proj_agent_team_workers SET provider = ?, model = ?, reasoning_effort = ?, \
              provider_session_id = NULL, worktree_merge_state = ?, merge_conflict_json = NULL, \
-             status = ?, verdict = NULL, result_summary = NULL, error_code = NULL, \
+             status = ?, verdict = NULL, reported_verdict = NULL, result_summary = NULL, error_code = NULL, \
              error_message = NULL, usage_json = NULL, summarized_to_lead = 0, consumed_by_wait = 0, \
              started_at = NULL, finished_at = NULL WHERE worker_id = ?",
         )
@@ -4866,8 +4951,9 @@ impl Actor {
             })
             .filter(|text| !text.trim().is_empty());
         state.turn.assistant_message = assistant_text.clone();
-        let verdict = crate::runtime::agent_team_verification::parse_agent_team_verdict(
-            assistant_text.as_deref().unwrap_or_default(),
+        let report_text = assistant_text.as_deref().unwrap_or_default();
+        let reported_verdict = crate::runtime::agent_team_verification::parse_agent_team_verdict(
+            report_text,
             worker.task_packet.expected_verdict.as_deref(),
         );
 
@@ -4903,12 +4989,19 @@ impl Actor {
         let verification_results = if worker.task_packet.verify_commands.is_empty() {
             Vec::new()
         } else {
-            crate::runtime::agent_team_verification::run_verification_commands(
+            crate::runtime::agent_team_verification::run_verification_commands_with_exit_codes(
                 &worker.task_packet.verify_commands,
                 &cwd,
+                worker.task_packet.verify_exit_codes.as_ref(),
             )
             .await
         };
+        let effective_verdict =
+            crate::runtime::agent_team_verification::effective_agent_team_verdict(
+                reported_verdict,
+                &verification_results,
+                report_text,
+            );
 
         let mut transaction = self.storage.begin_write().await?;
         let Some(mut current) =
@@ -4931,12 +5024,13 @@ impl Actor {
             .as_deref()
             .map(str::trim)
             .filter(|text| !text.is_empty())
-            .map(|text| truncate_chars(text, 4000));
+            .map(str::to_owned);
         let total_usage = add_turn_usage(current.total_usage.clone(), usage.clone());
         current.status = AgentTeamWorkerStatus::Completed;
         current.finished_at = Some(now);
         current.result_summary = summary;
-        current.verdict = Some(verdict);
+        current.reported_verdict = Some(reported_verdict);
+        current.verdict = Some(effective_verdict);
         current.error_code = None;
         current.error_message = None;
         current.usage = usage.clone();

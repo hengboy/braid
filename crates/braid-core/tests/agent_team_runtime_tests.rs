@@ -1317,6 +1317,7 @@ fn seeded_run(
         },
         status,
         verdict: None,
+        reported_verdict: None,
         result_summary: None,
         error_code: None,
         error_message: None,
@@ -2452,6 +2453,30 @@ async fn root_completion_auto_feedback_starts_idle_directed_wake_turn() {
             .user_message
             .text
             .contains("Summarize this Agent Worker's output and conclusions")
+    );
+    assert!(
+        wake_turn
+            .user_message
+            .text
+            .contains("present the result to the user and stop for user confirmation")
+    );
+    assert!(
+        wake_turn
+            .user_message
+            .text
+            .contains("Do not spawn additional Agent Team workers")
+    );
+    assert!(
+        wake_turn
+            .user_message
+            .text
+            .contains("report gaps as open items")
+    );
+    assert!(
+        !wake_turn
+            .user_message
+            .text
+            .contains("delegate downstream Agent Team members")
     );
     assert!(
         wake_turn
@@ -3762,4 +3787,31 @@ async fn scoped_caller_can_operate_on_direct_child_subtree() {
 
     alpha.release_start();
     rig.handle.shutdown().await;
+}
+
+#[test]
+fn delegation_prompts_require_user_confirmation_before_follow_up_workers() {
+    assert!(
+        braid_protocol::AGENT_TEAM_WORKER_ROUTINE.contains("wait for user confirmation"),
+        "worker routine must tell the lead to wait for user confirmation"
+    );
+    assert!(
+        braid_protocol::AGENT_TEAM_WORKER_ROUTINE
+            .contains("do not automatically spawn follow-up workers"),
+        "worker routine must forbid automatic follow-up workers"
+    );
+    let prompt = braid_core::runtime::agent_team_agents::DEFAULT_ORCHESTRATOR_PROMPT;
+    assert!(prompt.contains("report real gaps instead of automatically expanding work"));
+    assert!(!prompt.contains("request follow-up work only when a real gap remains"));
+    let instructions = braid_core::ports::TURN_INSTRUCTIONS;
+    assert!(
+        instructions.contains("wait for user confirmation")
+            && instructions.contains("do not automatically spawn follow-up workers"),
+        "TURN_INSTRUCTIONS must stop automatic follow-up delegation"
+    );
+    assert!(
+        instructions.contains("required_capabilities")
+            && instructions.contains("verify_exit_codes"),
+        "TURN_INSTRUCTIONS must document spawn preflight options"
+    );
 }

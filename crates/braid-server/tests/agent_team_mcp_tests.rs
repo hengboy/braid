@@ -983,3 +983,179 @@ async fn agent_team_merge_worktree_requires_confirmation_then_merges_when_enable
         AgentTeamWorktreeMergeState::Merged
     );
 }
+
+#[tokio::test]
+async fn agent_team_spawn_schema_documents_capabilities_and_exit_codes() {
+    let rig = Rig::new().await;
+    let token = rig.issue_token(Some("turn-schema"), false).await;
+    let body = mcp(
+        &rig,
+        &token,
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} }),
+    )
+    .await;
+    let tools = body["result"]["tools"].as_array().expect("tools array");
+    let spawn = tools
+        .iter()
+        .find(|tool| tool["name"] == json!("agent_team_spawn"))
+        .expect("agent_team_spawn tool");
+    let properties = &spawn["inputSchema"]["properties"]["targets"]["items"]["properties"];
+    let capabilities = properties["required_capabilities"]["description"]
+        .as_str()
+        .expect("required_capabilities description");
+    for name in ["network", "shell", "write", "browser"] {
+        assert!(
+            capabilities.contains(name),
+            "required_capabilities description must name `{name}`: {capabilities}"
+        );
+    }
+    let exit_codes = properties["verify_exit_codes"]["description"]
+        .as_str()
+        .expect("verify_exit_codes description");
+    assert!(
+        exit_codes.contains("[100]") || exit_codes.contains("[0]"),
+        "verify_exit_codes description must include an example mapping: {exit_codes}"
+    );
+}
+
+#[tokio::test]
+async fn agent_team_spawn_parses_required_capabilities_and_verify_exit_codes() {
+    let rig = Rig::new().await;
+    let token = rig.issue_token(Some("turn-new-fields"), false).await;
+    rig.provider.queue_turn(MockTurnScript::default());
+    let spawned = call_tool(
+        &rig,
+        &token,
+        "agent_team_spawn",
+        json!({
+            "targets": [{
+                "provider": "alpha",
+                "model": "model-a",
+                "permission_policy": "read_only",
+                "goal": "inspect with browser capability",
+                "required_capabilities": [" Browser "],
+                "verify_exit_codes": {
+                    "exit 100": [100],
+                    "cargo check": [0, 1]
+                }
+            }]
+        }),
+    )
+    .await;
+    assert_eq!(spawned["isError"], json!(false), "{spawned}");
+    let task_packet = &spawned["structuredContent"]["workers"][0]["task_packet"];
+    assert_eq!(task_packet["required_capabilities"], json!(["browser"]));
+    assert_eq!(
+        task_packet["verify_exit_codes"],
+        json!({ "exit 100": [100], "cargo check": [0, 1] })
+    );
+}
+
+#[tokio::test]
+async fn agent_team_spawn_rejects_malformed_verify_exit_codes() {
+    let rig = Rig::new().await;
+    let token = rig.issue_token(Some("turn-bad-exit-codes"), false).await;
+    for bad in [
+        json!(["100"]),
+        json!({ "exit 0": "0" }),
+        json!({ "exit 0": ["0"] }),
+        json!({ "exit 0": 0 }),
+    ] {
+        let result = call_tool(
+            &rig,
+            &token,
+            "agent_team_spawn",
+            json!({
+                "targets": [{
+                    "provider": "alpha",
+                    "model": "model-a",
+                    "permission_policy": "read_only",
+                    "goal": "bad exit codes",
+                    "verify_exit_codes": bad
+                }]
+            }),
+        )
+        .await;
+        assert_eq!(result["isError"], json!(true), "{result}");
+        let text = result["content"][0]["text"].as_str().unwrap_or_default();
+        assert!(
+            text.contains("validation_failed"),
+            "malformed verify_exit_codes must fail validation: {text}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn agent_team_spawn_rejects_placeholder_and_read_only_network_over_mcp() {
+    let rig = Rig::new().await;
+    let token = rig.issue_token(Some("turn-preflight"), false).await;
+
+    let placeholder = call_tool(
+        &rig,
+        &token,
+        "agent_team_spawn",
+        json!({
+            "targets": [{
+                "provider": "alpha",
+                "model": "model-a",
+                "permission_policy": "read_only",
+                "goal": "placeholder check",
+                "verify_commands": ["pnpm --filter <pkg> test"]
+            }]
+        }),
+    )
+    .await;
+    assert_eq!(placeholder["isError"], json!(true), "{placeholder}");
+    let text = placeholder["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(text.contains("validation_failed"), "{text}");
+    assert!(text.contains("<pkg>"), "{text}");
+
+    let capability = call_tool(
+        &rig,
+        &token,
+        "agent_team_spawn",
+        json!({
+            "targets": [{
+                "provider": "alpha",
+                "model": "model-a",
+                "permission_policy": "read_only",
+                "goal": "network check",
+                "required_capabilities": ["network"]
+            }]
+        }),
+    )
+    .await;
+    assert_eq!(capability["isError"], json!(true), "{capability}");
+    let text = capability["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(text.contains("validation_failed"), "{text}");
+    assert!(
+        text.contains("read-only worker cannot perform required capability `network`"),
+        "{text}"
+    );
+}
+
+#[tokio::test]
+async fn agent_team_tools_require_existing_bound_thread() {
+    let rig = Rig::new().await;
+    let token = rig.issue_token(Some("turn-missing-thread"), false).await;
+    rig.storage
+        .delete_thread(&rig.thread_id)
+        .await
+        .expect("delete bound thread");
+    let result = call_tool(&rig, &token, "agent_team_status", json!({})).await;
+    assert_eq!(result["isError"], json!(true), "{result}");
+    let text = result["content"][0]["text"].as_str().expect("error text");
+    let body: Value = serde_json::from_str(text).expect("error json");
+    assert_eq!(body["code"], json!("not_found"));
+    assert!(
+        body["message"]
+            .as_str()
+            .expect("message")
+            .contains(&rig.thread_id),
+        "missing thread error must name the missing thread: {body}"
+    );
+}

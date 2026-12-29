@@ -231,7 +231,15 @@ auto_feedback_to_lead?: boolean, };
 /**
  * Structured task delegation packet delivered to an Agent Worker.
  */
-export type AgentTeamTaskPacket = { goal: string, read_scope: Array<string>, write_scope: Array<string>, anchor_refs: Array<string>, verify_commands: Array<string>, expected_verdict?: string | null, 
+export type AgentTeamTaskPacket = { goal: string, read_scope: Array<string>, write_scope: Array<string>, anchor_refs: Array<string>, verify_commands: Array<string>, 
+/**
+ * Optional capability names the worker requires (`network`, `shell`, `write`, `browser`).
+ */
+required_capabilities?: Array<string> | null, 
+/**
+ * Optional per-command accepted exit codes overriding the default `[0]`.
+ */
+verify_exit_codes?: { [key in string]: Array<number> } | null, expected_verdict?: string | null, 
 /**
  * Inline or line-start worker references that supply upstream context.
  */
@@ -304,7 +312,11 @@ export type AgentTeamWorkerSummary = { worker_id: string,
 /**
  * Human-readable short id used by `@worker:<short_id>` mentions.
  */
-short_id: string, parent_thread_id: string, parent_turn_id?: string | null, trigger_source: AgentTeamTriggerSource, agent_id?: string | null, title: string, provider: string, provider_session_id?: string | null, model: string, reasoning_effort?: string | null, permission_policy: AgentTeamPermissionPolicy, isolation_mode: AgentTeamIsolationMode, workspace_id: string, worktree_branch?: string | null, worktree_merge_state: AgentTeamWorktreeMergeState, merge_conflict?: MergeConflict | null, task_packet: AgentTeamTaskPacket, status: AgentTeamWorkerStatus, verdict?: AgentTeamVerdict | null, result_summary?: string | null, error_code?: string | null, error_message?: string | null, 
+short_id: string, parent_thread_id: string, parent_turn_id?: string | null, trigger_source: AgentTeamTriggerSource, agent_id?: string | null, title: string, provider: string, provider_session_id?: string | null, model: string, reasoning_effort?: string | null, permission_policy: AgentTeamPermissionPolicy, isolation_mode: AgentTeamIsolationMode, workspace_id: string, worktree_branch?: string | null, worktree_merge_state: AgentTeamWorktreeMergeState, merge_conflict?: MergeConflict | null, task_packet: AgentTeamTaskPacket, status: AgentTeamWorkerStatus, verdict?: AgentTeamVerdict | null, 
+/**
+ * Verdict parsed from the worker report before host completion gating.
+ */
+reported_verdict?: AgentTeamVerdict | null, result_summary?: string | null, error_code?: string | null, error_message?: string | null, 
 /**
  * Usage of the most recent worker turn.
  */

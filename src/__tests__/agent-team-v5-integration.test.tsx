@@ -920,6 +920,11 @@ describe("Agent Team v5 end-to-end integration", () => {
     });
 
     const reviewerRow = screen.getByTestId("agent-team-worker-worker-reviewer");
+    await user.click(
+      within(reviewerRow).getByRole("button", {
+        name: "Expand Agent Worker details",
+      }),
+    );
     expect(reviewerRow).toHaveTextContent(
       "Switched to Codex / gpt-5.4 to avoid upstream Claude.",
     );
