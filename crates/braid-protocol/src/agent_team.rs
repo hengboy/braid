@@ -334,6 +334,27 @@ pub struct AgentTeamVerificationResult {
     pub log_blob_sha256: Option<String>,
 }
 
+/// One failed tool call recorded for an Agent Worker turn.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
+pub struct AgentTeamToolFailure {
+    pub tool_call_id: String,
+    pub name: String,
+    pub error: String,
+}
+
+/// Deterministic summary of failed tool calls and successful evidence tool calls.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
+pub struct AgentTeamToolExecutionSummary {
+    #[serde(default)]
+    pub failed_calls: Vec<AgentTeamToolFailure>,
+    #[serde(default)]
+    pub evidence_count: u32,
+}
+
 /// Persisted projection of one Agent Worker attached to a parent thread.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
 #[serde(default)]
@@ -401,6 +422,11 @@ pub struct AgentTeamWorkerSummary {
     /// Deterministic verification gate results recorded by the host.
     #[serde(default)]
     pub verification_results: Vec<AgentTeamVerificationResult>,
+    /// Deterministic summary of failed tool calls and successful evidence tool calls.
+    #[serde(default)]
+    #[ts(as = "Option<AgentTeamToolExecutionSummary>")]
+    #[ts(optional)]
+    pub tool_execution: AgentTeamToolExecutionSummary,
     /// Persisted heterogeneous routing explanation when a provider was switched.
     #[serde(default)]
     #[ts(optional = nullable)]

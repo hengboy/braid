@@ -19,9 +19,7 @@ import { isRejectedCommandResult } from "@/lib/errors";
 import {
   type AgentTeamDispatchPlan,
   agentTeamWorkerActive,
-  buildAgentTeamDispatch,
-  parseAgentTeamMentions,
-  stripLeadingAgentTeamMention,
+  resolveAgentTeamDispatch,
   workerShortId,
 } from "../features/thread/agent-team-runs";
 import type { ComposerDraft } from "../features/thread/Composer";
@@ -743,22 +741,11 @@ export function useProjectActions(input: {
       );
     }
     const workers = workersForThread(threadId);
-    const leadingMention = parseAgentTeamMentions(draft.text, {
+    const resolution = resolveAgentTeamDispatch({
+      text: draft.text,
+      permissionMode: draft.permissionMode,
       agentIds: ["scout", "implementer", "reviewer", "orchestrator"],
       playbookIds: ["feature-flow", "review-gate", "parallel-implement"],
-    }).find((mention) => mention.lineStart);
-    if (!leadingMention) {
-      return null;
-    }
-    const plan = buildAgentTeamDispatch({
-      target: {
-        kind: leadingMention.kind,
-        id: leadingMention.id,
-        token: leadingMention.token,
-      },
-      typedMessage: draft.text,
-      goal: stripLeadingAgentTeamMention(draft.text, leadingMention.token),
-      permissionMode: draft.permissionMode,
       workers,
       taskPacketOptions: {
         includeRecentDigest: true,
@@ -770,9 +757,18 @@ export function useProjectActions(input: {
         verifyCommands: "",
       },
     });
-    return plan
-      ? runAgentTeamDispatch(threadId, plan, draft.permissionMode)
-      : null;
+    if (resolution.status === "invalid") {
+      setCommandError(resolution.reason);
+      return false;
+    }
+    if (resolution.status === "none") {
+      return null;
+    }
+    return runAgentTeamDispatch(
+      threadId,
+      resolution.plan,
+      draft.permissionMode,
+    );
   };
 
   const submitMessage = async (draft: ComposerDraft): Promise<boolean> => {

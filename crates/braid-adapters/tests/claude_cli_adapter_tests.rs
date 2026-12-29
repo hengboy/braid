@@ -1286,6 +1286,50 @@ async fn thinking_blocks_and_partial_deltas_stream_without_duplicate_final_text(
 }
 
 #[tokio::test]
+async fn stream_deltas_of_two_assistant_messages_keep_message_scoped_segment_ids() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let log = dir.path().join("multi-message-deltas.log");
+    let cli = adapter(&log).with_env("FAKE_CLAUDE_MULTI_MESSAGE_DELTAS", "1");
+    let (tx, mut rx) = mpsc::channel(64);
+    cli.start_turn(ctx(dir.path(), None), tx)
+        .await
+        .expect("start multi-message delta turn");
+    let events = collect_to_completion(&mut rx, Duration::from_secs(5)).await;
+    let deltas = events
+        .iter()
+        .filter_map(|event| match event {
+            NormalizedAgentEvent::TextDelta { text, segment_id } => {
+                Some((text.as_str(), segment_id.clone()))
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let expected = vec![
+        ("narration ", Some("msg-1:block:0".to_owned())),
+        ("final report", Some("msg-2:block:0".to_owned())),
+    ];
+    let mut problems = Vec::new();
+    if deltas != expected {
+        problems.push(format!("message-scoped text deltas expected: {deltas:?}"));
+    }
+    let text = deltas.iter().map(|(text, _)| *text).collect::<String>();
+    if text != "narration final report" {
+        problems.push(format!("text deltas joined to {text:?}"));
+    }
+    if !events
+        .iter()
+        .any(|event| matches!(event, NormalizedAgentEvent::TurnCompleted { .. }))
+    {
+        problems.push(format!("turn did not complete: {events:?}"));
+    }
+    assert!(
+        problems.is_empty(),
+        "multi-message delta mismatches:\n{}",
+        problems.join("\n")
+    );
+}
+
+#[tokio::test]
 async fn assistant_message_with_two_text_parts_keeps_both_without_duplicating_the_first() {
     let dir = tempfile::tempdir().expect("tempdir");
     let log = dir.path().join("two-text-parts.log");

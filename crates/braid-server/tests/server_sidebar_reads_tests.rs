@@ -263,6 +263,7 @@ async fn agent_team_workers_route_lists_every_thread_and_status() {
         total_usage: None,
         changed_files: Vec::new(),
         verification_results: Vec::new(),
+        tool_execution: Default::default(),
         routing_note: None,
         review_round: 0,
         summarized_to_lead: false,

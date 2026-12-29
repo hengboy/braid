@@ -4,7 +4,9 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use braid_protocol::agent_team::{AgentTeamVerdict, AgentTeamVerificationResult};
+use braid_protocol::agent_team::{
+    AgentTeamToolExecutionSummary, AgentTeamVerdict, AgentTeamVerificationResult,
+};
 use tokio::process::Command;
 
 /// Default bound on one host verification command.
@@ -78,15 +80,18 @@ pub fn accepted_exit_codes_for<'a>(
 }
 
 /// Derive the host-effective completion verdict from the worker-reported verdict, deterministic
-/// verification results and the worker report text.
+/// verification results, the worker report text and the deterministic tool-execution summary.
 ///
 /// `blocked`, `gap` and `changes_requested` are preserved as reported. A reported `done` or
-/// `approved` is downgraded to `blocked` when any verification result failed, or to `gap` when
-/// the report status is gap/blocked-ish or unresolved `Open items` remain.
+/// `approved` is downgraded to `blocked` when any verification result failed, or to `gap` when the
+/// report is not a complete four-field report, its `Evidence` is not substantive, the report status
+/// is gap/blocked-ish, unresolved `Open items` remain, or a failed tool call has no substantive
+/// evidence or successful evidence tool call backing it.
 pub fn effective_agent_team_verdict(
     reported_verdict: AgentTeamVerdict,
     verification_results: &[AgentTeamVerificationResult],
     report_text: &str,
+    tool_execution: &AgentTeamToolExecutionSummary,
 ) -> AgentTeamVerdict {
     match reported_verdict {
         AgentTeamVerdict::Done | AgentTeamVerdict::Approved => {
@@ -99,14 +104,346 @@ pub fn effective_agent_team_verdict(
             let open_items_unresolved = extract_report_field(report_text, "open items")
                 .as_deref()
                 .is_some_and(|value| open_items_are_unresolved(value));
-            if status_unresolved || open_items_unresolved {
-                AgentTeamVerdict::Gap
-            } else {
-                reported_verdict
+            let has_substantive_evidence = report_has_substantive_evidence(report_text);
+            if status_unresolved
+                || open_items_unresolved
+                || !report_has_all_four_fields(report_text)
+                || !has_substantive_evidence
+            {
+                return AgentTeamVerdict::Gap;
             }
+            if !tool_execution.failed_calls.is_empty()
+                && (!has_substantive_evidence || tool_execution.evidence_count == 0)
+            {
+                return AgentTeamVerdict::Gap;
+            }
+            reported_verdict
         }
         other => other,
     }
+}
+
+/// Whether a worker report contains all four required fields with non-empty values.
+fn report_has_all_four_fields(report_text: &str) -> bool {
+    ["status", "summary", "evidence", "open items"]
+        .iter()
+        .all(|label| {
+            extract_report_field(report_text, label).is_some_and(|value| !value.trim().is_empty())
+        })
+}
+
+/// Whether a worker report's `Evidence` field is concrete enough to support a done or approved
+/// verdict.
+///
+/// Empty or vague evidence such as `ok`, `done`, `verified`, `ran checks`, `tests pass` or `无` is
+/// rejected, as is any text without a concrete evidence token such as backtick code, a URL, a
+/// path or filename, a line reference, an exit code, an explicit test/count result or a command.
+pub fn report_has_substantive_evidence(report_text: &str) -> bool {
+    let Some(evidence) = extract_report_field_section(report_text, "evidence") else {
+        return false;
+    };
+    evidence_is_substantive(&evidence)
+}
+
+fn evidence_is_substantive(evidence: &str) -> bool {
+    let trimmed = evidence.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let normalized = strip_inline_markdown(trimmed)
+        .to_ascii_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let normalized = normalized
+        .trim_matches(|character: char| {
+            character.is_whitespace()
+                || matches!(
+                    character,
+                    '.' | '。' | '!' | '！' | ',' | '，' | ';' | '；' | ':' | '：' | '"' | '\''
+                )
+        })
+        .trim();
+    if normalized.is_empty() {
+        return false;
+    }
+    const VAGUE_EVIDENCE: [&str; 29] = [
+        "ok",
+        "okay",
+        "done",
+        "verified",
+        "verified ok",
+        "ran checks",
+        "ran check",
+        "ran tests",
+        "tests pass",
+        "tests passed",
+        "test passes",
+        "test passed",
+        "checks pass",
+        "checks passed",
+        "all checks pass",
+        "all tests pass",
+        "verification passed",
+        "pass",
+        "passed",
+        "good",
+        "looks good",
+        "all good",
+        "works",
+        "it works",
+        "lgtm",
+        "none",
+        "n/a",
+        "na",
+        "无",
+    ];
+    if VAGUE_EVIDENCE.contains(&normalized) {
+        return false;
+    }
+    has_concrete_evidence_marker(trimmed)
+}
+
+fn has_concrete_evidence_marker(evidence: &str) -> bool {
+    if evidence.contains('`') {
+        return true;
+    }
+    let lower = evidence.to_ascii_lowercase();
+    if lower.contains("http://")
+        || lower.contains("https://")
+        || lower.contains("file://")
+        || lower.contains("www.")
+    {
+        return true;
+    }
+    contains_path_or_filename_reference(&lower)
+        || contains_line_reference(&lower)
+        || contains_exit_code_reference(&lower)
+        || contains_count_or_duration_result(&lower)
+        || contains_command_hint(&lower)
+}
+
+fn contains_path_or_filename_reference(lower: &str) -> bool {
+    for token in lower.split_whitespace() {
+        let trimmed = token
+            .trim_matches(|character: char| {
+                matches!(
+                    character,
+                    '(' | ')'
+                        | '['
+                        | ']'
+                        | '{'
+                        | '}'
+                        | '<'
+                        | '>'
+                        | '"'
+                        | '\''
+                        | ','
+                        | ';'
+                        | '。'
+                        | '，'
+                        | '；'
+                        | '`'
+                )
+            })
+            .trim_end_matches(['.', ':', '!', '？', '?']);
+        let chars: Vec<char> = trimmed.chars().collect();
+        if chars.iter().enumerate().any(|(index, &character)| {
+            (character == '/' || character == '\\')
+                && ((index > 0 && chars[index - 1].is_ascii_alphanumeric())
+                    || chars
+                        .get(index + 1)
+                        .is_some_and(|next| next.is_ascii_alphanumeric()))
+        }) {
+            return true;
+        }
+        if token_has_real_file_extension(trimmed) {
+            return true;
+        }
+    }
+    false
+}
+
+fn token_has_real_file_extension(token: &str) -> bool {
+    const FILE_EXTENSIONS: [&str; 53] = [
+        "rs", "ts", "tsx", "js", "jsx", "mjs", "cjs", "json", "jsonc", "md", "mdx", "toml", "yaml",
+        "yml", "sql", "sh", "bash", "zsh", "py", "go", "java", "kt", "c", "h", "cc", "cpp", "hpp",
+        "cs", "rb", "php", "css", "scss", "html", "htm", "xml", "txt", "lock", "csv", "png", "jpg",
+        "jpeg", "gif", "svg", "pdf", "log", "env", "ini", "cfg", "conf", "proto", "vue", "swift",
+        "m",
+    ];
+    let token =
+        token.trim_end_matches(|character: char| character.is_ascii_digit() || character == ':');
+    let Some((name, extension)) = token.rsplit_once('.') else {
+        return false;
+    };
+    if name.is_empty()
+        || !name
+            .chars()
+            .any(|character| character.is_ascii_alphanumeric() || character == '_')
+    {
+        return false;
+    }
+    !extension.is_empty()
+        && extension
+            .chars()
+            .all(|character| character.is_ascii_lowercase())
+        && FILE_EXTENSIONS.contains(&extension)
+}
+
+fn contains_line_reference(lower: &str) -> bool {
+    let bytes = lower.as_bytes();
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if bytes[index] == b':' && bytes.get(index + 1).is_some_and(u8::is_ascii_digit) {
+            return true;
+        }
+        index += 1;
+    }
+    let mut cursor = 0usize;
+    while let Some(offset) = lower[cursor..].find("line") {
+        let start = cursor + offset;
+        let before_ok = start == 0
+            || !lower[..start]
+                .chars()
+                .next_back()
+                .is_some_and(|character| character.is_ascii_alphanumeric());
+        let mut rest = &lower[start + "line".len()..];
+        if let Some(stripped) = rest.strip_prefix('s') {
+            rest = stripped;
+        }
+        let rest = rest.trim_start();
+        if before_ok && rest.starts_with(|character: char| character.is_ascii_digit()) {
+            return true;
+        }
+        cursor = start + "line".len();
+    }
+    false
+}
+
+fn contains_exit_code_reference(lower: &str) -> bool {
+    let mut cursor = 0usize;
+    while let Some(offset) = lower[cursor..].find("exit") {
+        let start = cursor + offset;
+        let before_ok = start == 0
+            || !lower[..start]
+                .chars()
+                .next_back()
+                .is_some_and(|character| character.is_ascii_alphanumeric());
+        let mut rest = &lower[start + "exit".len()..];
+        rest = rest.trim_start_matches(['_', ' ', '-']);
+        if let Some(stripped) = rest.strip_prefix("code") {
+            rest = stripped.trim_start_matches(['_', ' ', '-']);
+        }
+        if before_ok && rest.starts_with(|character: char| character.is_ascii_digit()) {
+            return true;
+        }
+        cursor = start + "exit".len();
+    }
+    false
+}
+
+fn contains_count_or_duration_result(lower: &str) -> bool {
+    const COUNT_OR_DURATION_UNITS: [&str; 16] = [
+        "test",
+        "tests",
+        "passed",
+        "passing",
+        "failed",
+        "failing",
+        "failure",
+        "failures",
+        "error",
+        "errors",
+        "warning",
+        "warnings",
+        "ms",
+        "millisecond",
+        "milliseconds",
+        "sec",
+    ];
+    let tokens: Vec<&str> = lower
+        .split_whitespace()
+        .map(|token| {
+            token
+                .trim_matches(|character: char| {
+                    matches!(
+                        character,
+                        '(' | ')'
+                            | '['
+                            | ']'
+                            | '{'
+                            | '}'
+                            | '<'
+                            | '>'
+                            | '"'
+                            | '\''
+                            | ','
+                            | ';'
+                            | ':'
+                            | '.'
+                            | '!'
+                            | '。'
+                            | '，'
+                            | '；'
+                            | '！'
+                    )
+                })
+                .trim_matches([':', ','])
+        })
+        .filter(|token| !token.is_empty())
+        .collect();
+    for (index, token) in tokens.iter().enumerate() {
+        if COUNT_OR_DURATION_UNITS.contains(token)
+            && index > 0
+            && tokens[index - 1]
+                .chars()
+                .all(|character| character.is_ascii_digit() || character == ',' || character == '.')
+            && tokens[index - 1]
+                .chars()
+                .any(|character| character.is_ascii_digit())
+        {
+            return true;
+        }
+        let split_at = token
+            .find(|character: char| !character.is_ascii_digit())
+            .unwrap_or(0);
+        if split_at > 0 {
+            let unit = &token[split_at..];
+            if COUNT_OR_DURATION_UNITS.contains(&unit) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn contains_command_hint(lower: &str) -> bool {
+    const COMMAND_HINTS: [&str; 29] = [
+        "cargo ", "pnpm ", "npm ", "yarn ", "pytest", "tsc ", "vitest", "go test", "git ", "rg ",
+        "grep ", "sed ", "sh ", "bash ", "node ", "python", "python3 ", "curl ", "ls ", "find ",
+        "make ", "rustc ", "rustup ", "deno ", "bun ", "npx ", "jest", "eslint ", "clippy",
+    ];
+    COMMAND_HINTS
+        .iter()
+        .any(|hint| contains_word_phrase(lower, hint.trim_end()))
+}
+
+fn contains_word_phrase(haystack: &str, phrase: &str) -> bool {
+    let mut cursor = 0usize;
+    while let Some(offset) = haystack[cursor..].find(phrase) {
+        let start = cursor + offset;
+        let end = start + phrase.len();
+        let boundary = |character: char| character.is_ascii_alphanumeric() || character == '_';
+        let before_ok = start == 0 || !haystack[..start].chars().next_back().is_some_and(boundary);
+        let after_ok =
+            end == haystack.len() || !haystack[end..].chars().next().is_some_and(boundary);
+        if before_ok && after_ok {
+            return true;
+        }
+        cursor = start + phrase.len().max(1);
+    }
+    false
 }
 
 fn strip_inline_markdown(value: &str) -> String {
@@ -116,50 +453,95 @@ fn strip_inline_markdown(value: &str) -> String {
         .collect()
 }
 
-fn extract_report_field(text: &str, label: &str) -> Option<String> {
-    let label_lower = label.to_ascii_lowercase();
+const REPORT_FIELD_LABELS: [&str; 5] = ["verdict", "status", "summary", "evidence", "open items"];
+
+/// Parse one labelled report field line, tolerating list/heading/quote prefixes and Markdown
+/// emphasis around the label while preserving the raw value text after the label separator so
+/// evidence values retain underscores, backticks, paths and identifiers.
+fn parse_report_field_line<'a>(line: &'a str, label: &str) -> Option<&'a str> {
+    let mut start = 0usize;
+    while start < line.len() {
+        let character = line[start..].chars().next()?;
+        if character.is_whitespace() || matches!(character, '-' | '#' | '>' | '*' | '_' | '`') {
+            start += character.len_utf8();
+        } else {
+            break;
+        }
+    }
+    let rest = &line[start..];
+    let label_prefix = rest.get(..label.len())?;
+    if !label_prefix.eq_ignore_ascii_case(label) {
+        return None;
+    }
+    let raw_after = &rest[label.len()..];
+    let after = raw_after.trim_start_matches(['*', '_', '`', ' ', '\t']);
+    if let Some(separated) = after.strip_prefix(':').or_else(|| after.strip_prefix('：')) {
+        return Some(separated.trim_start_matches(['*', '_']).trim());
+    }
+    if raw_after.starts_with(char::is_whitespace) {
+        return Some(raw_after.trim());
+    }
+    if after.is_empty() {
+        return Some("");
+    }
+    None
+}
+
+fn parse_report_field_prefix(line: &str) -> Option<&'static str> {
+    REPORT_FIELD_LABELS
+        .iter()
+        .copied()
+        .find(|label| parse_report_field_line(line, label).is_some())
+}
+
+fn trim_report_continuation(line: &str) -> &str {
+    line.trim().trim_start_matches(['-', '#', '>', ' ']).trim()
+}
+
+/// Extract one report field and any continuation lines up to the next report field, preserving
+/// inline backticks, underscores and identifiers in the field value.
+fn extract_report_field_section(text: &str, label: &str) -> Option<String> {
     let lines: Vec<&str> = text.lines().collect();
     for (index, line) in lines.iter().enumerate() {
-        let normalized = strip_inline_markdown(&line.replace('：', ":"));
-        let trimmed = normalized
-            .trim()
-            .trim_start_matches(['-', '#', '>', ' '])
-            .trim();
-        let lower = trimmed.to_ascii_lowercase();
-        let Some(rest) = lower.strip_prefix(&label_lower) else {
+        let Some(first) = parse_report_field_line(line, label) else {
             continue;
         };
-        if !rest.is_empty()
-            && !rest.starts_with(':')
-            && !rest.chars().next().is_some_and(char::is_whitespace)
-        {
-            continue;
-        }
-        let rest_original = &trimmed[label_lower.len()..];
-        let value = match rest_original.split_once(':') {
-            Some((_, after)) => after.trim().to_owned(),
-            None => rest_original.trim().to_owned(),
-        };
-        if !value.is_empty() {
-            return Some(value);
-        }
+        let mut collected = first.trim().to_owned();
         for next in &lines[index + 1..] {
-            let next_clean = strip_inline_markdown(&next.replace('：', ":"));
-            let next_trimmed = next_clean
-                .trim()
-                .trim_start_matches(['-', '#', '>', ' '])
-                .trim();
+            if parse_report_field_prefix(next).is_some() {
+                break;
+            }
+            let next_trimmed = trim_report_continuation(next);
             if next_trimmed.is_empty() {
                 continue;
             }
-            let next_lower = next_trimmed.to_ascii_lowercase();
-            if next_lower.starts_with("verdict")
-                || next_lower.starts_with("status")
-                || next_lower.starts_with("summary")
-                || next_lower.starts_with("evidence")
-                || next_lower.starts_with("open items")
-            {
+            if !collected.is_empty() {
+                collected.push('\n');
+            }
+            collected.push_str(next_trimmed);
+        }
+        return Some(collected.trim().to_owned());
+    }
+    None
+}
+
+fn extract_report_field(text: &str, label: &str) -> Option<String> {
+    let lines: Vec<&str> = text.lines().collect();
+    for (index, line) in lines.iter().enumerate() {
+        let Some(value) = parse_report_field_line(line, label) else {
+            continue;
+        };
+        let value = value.trim();
+        if !value.is_empty() {
+            return Some(value.to_owned());
+        }
+        for next in &lines[index + 1..] {
+            if parse_report_field_prefix(next).is_some() {
                 return Some(String::new());
+            }
+            let next_trimmed = trim_report_continuation(next);
+            if next_trimmed.is_empty() {
+                continue;
             }
             return Some(next_trimmed.to_owned());
         }
@@ -174,7 +556,7 @@ fn status_indicates_gap_or_blocked(value: &str) -> bool {
 }
 
 fn open_items_are_unresolved(value: &str) -> bool {
-    let normalized = value
+    let normalized = strip_inline_markdown(value)
         .trim()
         .trim_matches(|character: char| {
             matches!(
@@ -533,14 +915,37 @@ mod tests {
         assert_eq!(results[0].exit_code, Some(100));
     }
 
+    fn report(status: &str, open_items: &str) -> String {
+        format!(
+            "**Status**: {status}\n**Summary**: checked the change\n**Evidence**: \
+             `cargo test -p braid-core runtime::agent_team_verification` passed with 12 tests at \
+             crates/braid-core/src/runtime/agent_team_verification.rs:80\n\
+             **Open items**: {open_items}\n\nVERDICT: done"
+        )
+    }
+
+    fn tool_execution(failed: usize, evidence_count: u32) -> AgentTeamToolExecutionSummary {
+        AgentTeamToolExecutionSummary {
+            failed_calls: (0..failed)
+                .map(|index| braid_protocol::agent_team::AgentTeamToolFailure {
+                    tool_call_id: format!("call-{index}"),
+                    name: "mcp__braid-browser__web_search".to_owned(),
+                    error: "timeout".to_owned(),
+                })
+                .collect(),
+            evidence_count,
+        }
+    }
+
     #[test]
     fn done_with_failed_verification_downgrades_to_blocked() {
-        let report = "**Status**: done\n**Open items**: none\nVERDICT: done";
+        let report = report("done", "none");
         assert_eq!(
             effective_agent_team_verdict(
                 AgentTeamVerdict::Done,
                 &[verification_result(false, Some(3))],
-                report,
+                &report,
+                &tool_execution(0, 0),
             ),
             AgentTeamVerdict::Blocked
         );
@@ -548,12 +953,13 @@ mod tests {
 
     #[test]
     fn done_with_placeholder_result_downgrades_to_blocked() {
-        let report = "**Status**: done\n**Open items**: none\nVERDICT: done";
+        let report = report("done", "none");
         assert_eq!(
             effective_agent_team_verdict(
                 AgentTeamVerdict::Done,
                 &[verification_result(false, None)],
-                report,
+                &report,
+                &tool_execution(0, 0),
             ),
             AgentTeamVerdict::Blocked
         );
@@ -561,28 +967,35 @@ mod tests {
 
     #[test]
     fn done_with_clear_open_items_stays_done() {
-        let report = "- **Status**: `done`\n- **Open items**: `none`\n\nVERDICT: done";
+        for open_items in ["`none`", "n/a", "无"] {
+            let report = report("done", open_items);
+            assert_eq!(
+                effective_agent_team_verdict(
+                    AgentTeamVerdict::Done,
+                    &[],
+                    &report,
+                    &tool_execution(0, 0),
+                ),
+                AgentTeamVerdict::Done
+            );
+        }
+        let alt = "Status: done\nSummary: checked\nEvidence: `cargo test -p braid-core` passed (12 tests)\nOpen items: n/a\nVERDICT: done";
         assert_eq!(
-            effective_agent_team_verdict(AgentTeamVerdict::Done, &[], report),
-            AgentTeamVerdict::Done
-        );
-        let alt = "Status: done\nOpen items: n/a\nVERDICT: done";
-        assert_eq!(
-            effective_agent_team_verdict(AgentTeamVerdict::Done, &[], alt),
-            AgentTeamVerdict::Done
-        );
-        let chinese = "**Status**: done\n**Open items**: 无\nVERDICT: done";
-        assert_eq!(
-            effective_agent_team_verdict(AgentTeamVerdict::Done, &[], chinese),
+            effective_agent_team_verdict(AgentTeamVerdict::Done, &[], alt, &tool_execution(0, 0),),
             AgentTeamVerdict::Done
         );
     }
 
     #[test]
     fn done_with_unresolved_open_items_downgrades_to_gap() {
-        let report = "Status: done\nOpen items: need upstream check\nVERDICT: done";
+        let report = report("done", "need upstream check");
         assert_eq!(
-            effective_agent_team_verdict(AgentTeamVerdict::Done, &[], report),
+            effective_agent_team_verdict(
+                AgentTeamVerdict::Done,
+                &[],
+                &report,
+                &tool_execution(0, 0),
+            ),
             AgentTeamVerdict::Gap
         );
     }
@@ -596,6 +1009,7 @@ mod tests {
                 AgentTeamVerdict::ChangesRequested,
                 &[verification_result(false, Some(1))],
                 report,
+                &tool_execution(0, 0),
             ),
             AgentTeamVerdict::ChangesRequested
         );
@@ -603,14 +1017,274 @@ mod tests {
 
     #[test]
     fn approved_with_failing_check_downgrades_to_blocked() {
-        let report = "**Status**: approved\n**Open items**: none\nVERDICT: approved";
+        let report = report("approved", "none");
         assert_eq!(
             effective_agent_team_verdict(
                 AgentTeamVerdict::Approved,
                 &[verification_result(false, Some(2))],
-                report,
+                &report,
+                &tool_execution(0, 0),
             ),
             AgentTeamVerdict::Blocked
         );
+    }
+
+    #[test]
+    fn done_with_missing_or_empty_four_fields_downgrades_to_gap() {
+        let complete = report("done", "none");
+        assert_eq!(
+            effective_agent_team_verdict(
+                AgentTeamVerdict::Done,
+                &[],
+                &complete,
+                &tool_execution(0, 0),
+            ),
+            AgentTeamVerdict::Done
+        );
+        for incomplete in [
+            "**Status**: done\n**Summary**: checked\n**Evidence**: `cargo test` passed\n\nVERDICT: done",
+            "**Status**: done\n**Evidence**: `cargo test` passed\n**Open items**: none\n\nVERDICT: done",
+            "**Status**: done\n**Summary**: checked\n**Open items**: none\n\nVERDICT: done",
+            "**Summary**: checked\n**Evidence**: `cargo test` passed\n**Open items**: none\n\nVERDICT: done",
+            "**Status**: \n**Summary**: checked\n**Evidence**: `cargo test` passed\n**Open items**: none\n\nVERDICT: done",
+        ] {
+            assert_eq!(
+                effective_agent_team_verdict(
+                    AgentTeamVerdict::Done,
+                    &[],
+                    incomplete,
+                    &tool_execution(0, 0),
+                ),
+                AgentTeamVerdict::Gap,
+                "expected gap for incomplete report: {incomplete}"
+            );
+        }
+    }
+
+    #[test]
+    fn vague_or_short_evidence_is_not_substantive_and_downgrades_to_gap() {
+        for evidence in [
+            "",
+            "ok",
+            "done",
+            "verified",
+            "ran checks",
+            "tests pass",
+            "无",
+            "all good",
+            "checked it manually",
+        ] {
+            let report = format!(
+                "**Status**: done\n**Summary**: checked\n**Evidence**: {evidence}\n**Open items**: none\n\nVERDICT: done"
+            );
+            assert!(
+                !report_has_substantive_evidence(&report),
+                "evidence `{evidence}`"
+            );
+            assert_eq!(
+                effective_agent_team_verdict(
+                    AgentTeamVerdict::Done,
+                    &[],
+                    &report,
+                    &tool_execution(0, 0),
+                ),
+                AgentTeamVerdict::Gap,
+                "evidence `{evidence}`"
+            );
+        }
+        for evidence in [
+            "crates/braid-core/src/runtime/agent_team_verification.rs:80",
+            "`cargo test -p braid-core --lib runtime::agent_team_verification`",
+            "https://example.com/report",
+            "exit code 0 after 42 tests",
+        ] {
+            let report = format!(
+                "**Status**: done\n**Summary**: checked\n**Evidence**: {evidence}\n**Open items**: none\n\nVERDICT: done"
+            );
+            assert!(
+                report_has_substantive_evidence(&report),
+                "evidence `{evidence}`"
+            );
+        }
+    }
+
+    #[test]
+    fn vague_evidence_with_trailing_numbers_and_long_vague_sentences_are_not_substantive() {
+        for evidence in [
+            "ok 2",
+            "looks good 1",
+            "I reviewed the code carefully and everything looks correct",
+            "I used the docs and finished the review",
+        ] {
+            let report = format!(
+                "**Status**: done\n**Summary**: checked\n**Evidence**: {evidence}\n**Open items**: none\n\nVERDICT: done"
+            );
+            assert!(
+                !report_has_substantive_evidence(&report),
+                "evidence `{evidence}`"
+            );
+            assert_eq!(
+                effective_agent_team_verdict(
+                    AgentTeamVerdict::Done,
+                    &[],
+                    &report,
+                    &tool_execution(0, 0),
+                ),
+                AgentTeamVerdict::Gap,
+                "evidence `{evidence}`"
+            );
+        }
+    }
+
+    #[test]
+    fn failed_tool_with_successful_read_tool_and_vague_evidence_downgrades_to_gap() {
+        for evidence in ["", "ok 2", "looks good 1"] {
+            let report = format!(
+                "**Status**: done\n**Summary**: read docs\n**Evidence**: {evidence}\n**Open items**: none\n\nVERDICT: done"
+            );
+            assert_eq!(
+                effective_agent_team_verdict(
+                    AgentTeamVerdict::Done,
+                    &[],
+                    &report,
+                    &tool_execution(1, 1),
+                ),
+                AgentTeamVerdict::Gap,
+                "evidence `{evidence}`"
+            );
+            assert_eq!(
+                effective_agent_team_verdict(
+                    AgentTeamVerdict::Approved,
+                    &[],
+                    &report,
+                    &tool_execution(1, 1),
+                ),
+                AgentTeamVerdict::Gap,
+                "evidence `{evidence}`"
+            );
+        }
+    }
+
+    #[test]
+    fn concrete_filenames_commands_and_results_are_substantive() {
+        for evidence in [
+            "agent_team_worker_turns.rs",
+            "pnpm vitest run agent-team",
+            "tsc --noEmit",
+            "42 tests passed",
+            "line 12",
+            "exit 0",
+        ] {
+            let report = format!(
+                "**Status**: done\n**Summary**: checked\n**Evidence**: {evidence}\n**Open items**: none\n\nVERDICT: done"
+            );
+            assert!(
+                report_has_substantive_evidence(&report),
+                "evidence `{evidence}`"
+            );
+        }
+        let report = "**Status**: done\n**Summary**: checked\n**Evidence**: \
+                      agent_team_worker_turns.rs\n**Open items**: none\n\nVERDICT: done";
+        assert_eq!(
+            extract_report_field_section(report, "evidence").as_deref(),
+            Some("agent_team_worker_turns.rs")
+        );
+    }
+
+    #[test]
+    fn field_parsing_tolerates_markdown_and_full_width_colons_while_preserving_values() {
+        for line in [
+            "**Status**: done",
+            "- **Status**: `done`",
+            "Status: done",
+            "Status：done",
+        ] {
+            let text = format!(
+                "{line}\n**Summary**: checked `agent_team_worker_turns.rs`\n**Evidence**: \
+                 `cargo test` passed\n**Open items**: none\n\nVERDICT: done"
+            );
+            let status = extract_report_field(&text, "status").expect("status field");
+            assert_eq!(strip_inline_markdown(&status), "done", "line `{line}`");
+            assert_eq!(
+                extract_report_field(&text, "summary").as_deref(),
+                Some("checked `agent_team_worker_turns.rs`"),
+                "line `{line}`"
+            );
+        }
+    }
+
+    #[test]
+    fn failed_mcp_tool_with_missing_evidence_is_not_done() {
+        let failed = tool_execution(1, 0);
+        let missing =
+            "**Status**: done\n**Summary**: searched docs\n**Open items**: none\n\nVERDICT: done";
+        assert_eq!(
+            effective_agent_team_verdict(AgentTeamVerdict::Done, &[], missing, &failed,),
+            AgentTeamVerdict::Gap
+        );
+        let vague = "**Status**: done\n**Summary**: searched docs\n**Evidence**: ran checks\n**Open items**: none\n\nVERDICT: done";
+        assert_eq!(
+            effective_agent_team_verdict(AgentTeamVerdict::Done, &[], vague, &failed,),
+            AgentTeamVerdict::Gap
+        );
+    }
+
+    #[test]
+    fn failed_tool_with_concrete_evidence_and_successful_evidence_tool_stays_done() {
+        let complete = report("done", "none");
+        assert_eq!(
+            effective_agent_team_verdict(
+                AgentTeamVerdict::Done,
+                &[verification_result(true, Some(0))],
+                &complete,
+                &tool_execution(1, 1),
+            ),
+            AgentTeamVerdict::Done
+        );
+    }
+
+    #[test]
+    fn failed_tool_without_successful_evidence_tool_downgrades_to_gap() {
+        let complete = report("done", "none");
+        assert_eq!(
+            effective_agent_team_verdict(
+                AgentTeamVerdict::Approved,
+                &[verification_result(true, Some(0))],
+                &complete,
+                &tool_execution(1, 0),
+            ),
+            AgentTeamVerdict::Gap
+        );
+    }
+
+    #[test]
+    fn complete_four_field_report_with_passing_verification_stays_done() {
+        let complete = report("done", "none");
+        assert_eq!(
+            effective_agent_team_verdict(
+                AgentTeamVerdict::Done,
+                &[verification_result(true, Some(0))],
+                &complete,
+                &tool_execution(0, 1),
+            ),
+            AgentTeamVerdict::Done
+        );
+    }
+
+    #[test]
+    fn gap_or_blocked_status_downgrades_done_to_gap() {
+        for status in ["gap", "blocked", "blocked by upstream"] {
+            let report = report(status, "none");
+            assert_eq!(
+                effective_agent_team_verdict(
+                    AgentTeamVerdict::Done,
+                    &[],
+                    &report,
+                    &tool_execution(0, 0),
+                ),
+                AgentTeamVerdict::Gap,
+                "status `{status}`"
+            );
+        }
     }
 }

@@ -501,7 +501,7 @@ async fn v5_full_chain_scout_artifact_implement_review_followup_merge_usage_and_
 
     // 1. Main Session mentions @scout (provider beta) and receives a completed worker.
     rig.beta.queue_turn(text_turn(
-        "Scout mapped the repository\nVERDICT: done",
+        "Scout mapped the repository\n\n**Status**: done\n**Summary**: mapped the repository\n**Evidence**: `rg --files crates/braid-core/src` listed 12 source files\n**Open items**: none\n\nVERDICT: done",
         Some(usage(12, 8, 0.2)),
     ));
     let scout_response = rig
@@ -563,7 +563,7 @@ async fn v5_full_chain_scout_artifact_implement_review_followup_merge_usage_and_
     rig.alpha.queue_turn(MockTurnScript {
         events: vec![
             NormalizedAgentEvent::TextDelta {
-                text: "Implemented the feature\nVERDICT: done".to_owned(),
+                text: "Implemented the feature\n\n**Status**: done\n**Summary**: implemented the feature\n**Evidence**: `cargo test` verification gate ran on src/feature.rs:24\n**Open items**: none\n\nVERDICT: done".to_owned(),
                 segment_id: None,
             },
             NormalizedAgentEvent::ToolStarted {
@@ -842,7 +842,7 @@ async fn v5_full_chain_scout_artifact_implement_review_followup_merge_usage_and_
     rig.alpha.queue_turn(MockTurnScript {
         events: vec![
             NormalizedAgentEvent::TextDelta {
-                text: "Fixed the edge case\nVERDICT: done".to_owned(),
+                text: "Fixed the edge case\n\n**Status**: done\n**Summary**: fixed the missing edge case\n**Evidence**: `cargo test` at src/feature.rs:24 covers the follow-up\n**Open items**: none\n\nVERDICT: done".to_owned(),
                 segment_id: None,
             },
             NormalizedAgentEvent::TurnCompleted {
@@ -907,7 +907,7 @@ async fn v5_full_chain_scout_artifact_implement_review_followup_merge_usage_and_
 
     // 6. Reviewer re-check approves the follow-up on the same read-only mount.
     rig.gamma.queue_turn(text_turn(
-        "Edge case covered\nVERDICT: approved",
+        "Edge case covered\n\n**Status**: approved\n**Summary**: edge case covered\n**Evidence**: reviewed src/feature.rs:24 through the review mount diff\n**Open items**: none\n\nVERDICT: approved",
         Some(usage(12, 8, 0.2)),
     ));
     let recheck = rig

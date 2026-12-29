@@ -783,6 +783,8 @@ fn legacy_agent_team_worker_defaults_orchestrator_fields() {
     assert_eq!(worker.depth, 0);
     assert!(!worker.auto_feedback);
     assert!(worker.verification_results.is_empty());
+    assert!(worker.tool_execution.failed_calls.is_empty());
+    assert_eq!(worker.tool_execution.evidence_count, 0);
     assert_eq!(worker.routing_note, None);
     assert_eq!(worker.total_usage, None);
     assert!(!worker.consumed_by_wait);
@@ -813,6 +815,22 @@ fn legacy_agent_team_worker_defaults_orchestrator_fields() {
     assert_eq!(back["auto_feedback"], json!(true));
     assert!(back.get("run_id").is_none());
     assert!(back.get("role_id").is_none());
+
+    let worker: AgentTeamWorkerSummary = serde_json::from_value(json!({
+        "worker_id": "worker-3",
+        "parent_thread_id": "thread-1",
+        "tool_execution": {
+            "failed_calls": [
+                { "tool_call_id": "call-1", "name": "mcp_search", "error": "timeout" }
+            ],
+            "evidence_count": 2
+        }
+    }))
+    .expect("worker with tool execution summary must decode");
+    assert_eq!(worker.tool_execution.failed_calls.len(), 1);
+    assert_eq!(worker.tool_execution.failed_calls[0].name, "mcp_search");
+    assert_eq!(worker.tool_execution.failed_calls[0].error, "timeout");
+    assert_eq!(worker.tool_execution.evidence_count, 2);
 }
 
 #[test]

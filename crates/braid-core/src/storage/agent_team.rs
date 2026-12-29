@@ -7,8 +7,9 @@
 use braid_protocol::agent_team::{
     AgentTeamAgentUpsertInput, AgentTeamIsolationMode, AgentTeamPermissionPolicy,
     AgentTeamPlaybookRun, AgentTeamPlaybookRunStatus, AgentTeamPlaybookStageState, AgentTeamPolicy,
-    AgentTeamTriggerSource, AgentTeamVerdict, AgentTeamVerificationResult, AgentTeamWorkerItem,
-    AgentTeamWorkerItemKind, AgentTeamWorkerStatus, AgentTeamWorkerSummary, AgentTeamWorkerTurn,
+    AgentTeamToolExecutionSummary, AgentTeamTriggerSource, AgentTeamVerdict,
+    AgentTeamVerificationResult, AgentTeamWorkerItem, AgentTeamWorkerItemKind,
+    AgentTeamWorkerStatus, AgentTeamWorkerSummary, AgentTeamWorkerTurn,
     AgentTeamWorktreeMergeState,
 };
 use braid_protocol::domain::{
@@ -63,7 +64,7 @@ pub(crate) const AGENT_TEAM_WORKER_COLUMNS: &str = "worker_id, short_id, parent_
      error_code, error_message, usage_json, total_usage_json, changed_files_json, \
      verification_results_json, routing_note, review_round, summarized_to_lead, consumed_by_wait, \
      item_count, turn_count, last_sequence, created_at, started_at, finished_at, \
-     parent_worker_id, depth, auto_feedback, playbook_run_id";
+     parent_worker_id, depth, auto_feedback, playbook_run_id, tool_execution_json";
 
 /// Selected columns of `proj_agent_team_items`, matching [`agent_team_worker_item_from_row`].
 const AGENT_TEAM_WORKER_ITEM_COLUMNS: &str =
@@ -140,6 +141,7 @@ pub struct AgentTeamWorkerPatch {
     pub total_usage: Option<Option<TurnUsage>>,
     pub changed_files: Option<Vec<ToolFileChange>>,
     pub verification_results: Option<Vec<AgentTeamVerificationResult>>,
+    pub tool_execution: Option<AgentTeamToolExecutionSummary>,
     pub routing_note: Option<Option<String>>,
     pub review_round: Option<u32>,
     pub summarized_to_lead: Option<bool>,
@@ -497,6 +499,7 @@ impl Storage {
         };
         let changed_files_json = serde_json::to_string(&worker.changed_files)?;
         let verification_results_json = serde_json::to_string(&worker.verification_results)?;
+        let tool_execution_json = serde_json::to_string(&worker.tool_execution)?;
 
         sqlx::query(
             "UPDATE proj_agent_team_workers SET \
@@ -506,8 +509,8 @@ impl Storage {
              verdict = ?, reported_verdict = ?, result_summary = ?, error_code = ?, error_message = ?, \
              usage_json = ?, \
              total_usage_json = ?, changed_files_json = ?, verification_results_json = ?, \
-             routing_note = ?, review_round = ?, summarized_to_lead = ?, consumed_by_wait = ?, \
-             started_at = ?, finished_at = ?, playbook_run_id = ? \
+             tool_execution_json = ?, routing_note = ?, review_round = ?, summarized_to_lead = ?, \
+             consumed_by_wait = ?, started_at = ?, finished_at = ?, playbook_run_id = ? \
              WHERE worker_id = ?",
         )
         .bind(worker.agent_id.as_deref())
@@ -532,6 +535,7 @@ impl Storage {
         .bind(total_usage_json.as_deref())
         .bind(&changed_files_json)
         .bind(&verification_results_json)
+        .bind(&tool_execution_json)
         .bind(worker.routing_note.as_deref())
         .bind(i64::from(worker.review_round))
         .bind(i64::from(worker.summarized_to_lead))
@@ -896,6 +900,9 @@ pub(crate) fn agent_team_worker_from_row(
     let changed_files = parse_json_vec::<ToolFileChange>(row.try_get("changed_files_json")?)?;
     let verification_results =
         parse_json_vec::<AgentTeamVerificationResult>(row.try_get("verification_results_json")?)?;
+    let tool_execution =
+        parse_optional_json::<AgentTeamToolExecutionSummary>(row.try_get("tool_execution_json")?)?
+            .unwrap_or_default();
     let review_round = u32::try_from(row.try_get::<i64, _>("review_round")?)
         .map_err(|_| CoreError::Internal("stored review_round must not be negative".to_owned()))?;
     let depth = u32::try_from(row.try_get::<i64, _>("depth")?)
@@ -938,6 +945,7 @@ pub(crate) fn agent_team_worker_from_row(
         total_usage,
         changed_files,
         verification_results,
+        tool_execution,
         routing_note: row.try_get("routing_note")?,
         review_round,
         summarized_to_lead: row.try_get::<i64, _>("summarized_to_lead")? != 0,
@@ -1141,6 +1149,9 @@ fn apply_agent_team_worker_patch(
     if let Some(verification_results) = &patch.verification_results {
         worker.verification_results = verification_results.clone();
     }
+    if let Some(tool_execution) = &patch.tool_execution {
+        worker.tool_execution = tool_execution.clone();
+    }
     if let Some(routing_note) = &patch.routing_note {
         worker.routing_note = routing_note.clone();
     }
@@ -1184,6 +1195,7 @@ pub(crate) async fn insert_agent_team_worker_on(
     };
     let changed_files_json = serde_json::to_string(&worker.changed_files)?;
     let verification_results_json = serde_json::to_string(&worker.verification_results)?;
+    let tool_execution_json = serde_json::to_string(&worker.tool_execution)?;
     let short_id = resolved_worker_short_id(worker);
 
     sqlx::query(
@@ -1193,10 +1205,10 @@ pub(crate) async fn insert_agent_team_worker_on(
           isolation_mode, workspace_id, worktree_branch, worktree_merge_state, \
           merge_conflict_json, task_packet_json, status, verdict, reported_verdict, result_summary, error_code, \
           error_message, usage_json, total_usage_json, changed_files_json, \
-          verification_results_json, routing_note, review_round, summarized_to_lead, \
+          verification_results_json, tool_execution_json, routing_note, review_round, summarized_to_lead, \
           consumed_by_wait, item_count, turn_count, last_sequence, created_at, started_at, \
           finished_at, parent_worker_id, depth, auto_feedback, playbook_run_id) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&worker.worker_id)
     .bind(&short_id)
@@ -1226,6 +1238,7 @@ pub(crate) async fn insert_agent_team_worker_on(
     .bind(total_usage_json.as_deref())
     .bind(&changed_files_json)
     .bind(&verification_results_json)
+    .bind(&tool_execution_json)
     .bind(worker.routing_note.as_deref())
     .bind(i64::from(worker.review_round))
     .bind(i64::from(worker.summarized_to_lead))

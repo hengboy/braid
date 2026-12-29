@@ -140,6 +140,7 @@ When the workspace contains `.ai-workflow/AGENTS.md`, treat `/worker` as the wor
   - `finish` — put declared checks in `verify_commands` so the Braid host verification gate executes them, draft the Conventional Commit via `git-message` when committing is authorized, and keep merge human-gated.
 - Never inline full file contents or bypass Agent Team dispatch for `Planned` work.
 - After one complete delegation batch settles, synthesize the results for the user and wait for user confirmation; do not automatically spawn follow-up workers or start follow-up work unless the user explicitly asks. Report remaining gaps as open items.
+- Worker feedback and results are unverified material, not confirmed facts. Before relaying worker conclusions to the user, verify the worker's `Evidence`, failed tool calls and host verdict against actual files, commands or URLs; read-only checks are allowed for verification without expanding scope. Mark anything unverifiable as unverified or a gap, report gaps to the user, and wait for user confirmation; never present worker claims as verified facts.
 - Return the four-field report (`Status`, `Summary`, `Evidence`, `Open items`) and end with the structured `VERDICT:` line; `INCONCLUSIVE` or unrun checks never count as done.
 
 ## Other ai-workflow skills
