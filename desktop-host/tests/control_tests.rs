@@ -485,3 +485,258 @@ fn notification_wire_shape_matches_control_protocol() {
         })
     );
 }
+
+fn attach_record(home: &Path) -> Value {
+    let path = home.join(".braid").join("desktop-host-attach.json");
+    let raw = fs::read_to_string(&path)
+        .unwrap_or_else(|error| panic!("attach record {} must exist: {error}", path.display()));
+    serde_json::from_str(&raw).expect("attach record is JSON")
+}
+
+fn send_json(stream: &mut std::net::TcpStream, value: &Value) {
+    stream
+        .write_all(format!("{value}\n").as_bytes())
+        .expect("write control line");
+    stream.flush().expect("flush control line");
+}
+
+fn read_json_line(reader: &mut BufReader<std::net::TcpStream>) -> Value {
+    let mut line = String::new();
+    reader.read_line(&mut line).expect("read control line");
+    assert!(!line.trim().is_empty(), "control line must not be empty");
+    serde_json::from_str(line.trim())
+        .unwrap_or_else(|error| panic!("control line must be JSON: {line:?}: {error}"))
+}
+
+#[test]
+fn detached_sidecar_survives_stdin_eof_and_serves_the_next_desktop_connection() {
+    let home = tempfile::tempdir().expect("isolated home");
+    let mut sidecar = Sidecar::spawn(home.path());
+    let ready = sidecar.wait_ready();
+    let original_token = ready["endpoint"]["session_token"]
+        .as_str()
+        .expect("session token")
+        .to_owned();
+    let original_host = ready["endpoint"]["host_id"].clone();
+
+    let detach = sidecar.request(&json!({"id": 1, "command": "detach_for_update"}));
+    assert_eq!(detach, json!({"id": 1, "ok": true, "result": null}));
+
+    let record = attach_record(home.path());
+    let raw = fs::read_to_string(home.path().join(".braid").join("desktop-host-attach.json"))
+        .expect("read attach record");
+    assert!(
+        !raw.contains(&original_token),
+        "the session token must never be written into the attach record: {raw}"
+    );
+    assert_eq!(record["version"], json!(1));
+    assert_eq!(record["pid"], json!(sidecar.child.id()));
+    assert!(
+        record["attach_token"]
+            .as_str()
+            .is_some_and(|token| token.len() == 64),
+        "attach record carries a 256-bit token: {record}"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(home.path().join(".braid").join("desktop-host-attach.json"))
+            .expect("attach metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "attach record must be owner-only");
+    }
+
+    // The old desktop process exits and closes the pipe; a detached sidecar must stay alive.
+    drop(sidecar.stdin.take().expect("sidecar stdin open"));
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        sidecar.child.try_wait().expect("poll sidecar").is_none(),
+        "detached sidecar must survive the old desktop process"
+    );
+
+    // A wrong attach token is rejected without taking the host down.
+    {
+        let mut stream = std::net::TcpStream::connect((
+            "127.0.0.1",
+            record["port"].as_u64().expect("port") as u16,
+        ))
+        .expect("connect for rejected attach");
+        stream
+            .set_read_timeout(Some(RESPONSE_TIMEOUT))
+            .expect("read timeout");
+        send_json(
+            &mut stream,
+            &json!({"id": 2, "command": "attach", "attach_token": "wrong"}),
+        );
+        let mut reader = BufReader::new(stream);
+        let rejected = read_json_line(&mut reader);
+        assert_eq!(rejected["ok"], json!(false));
+    }
+
+    // The new desktop process attaches and receives the same live endpoint and session token.
+    let stream =
+        std::net::TcpStream::connect(("127.0.0.1", record["port"].as_u64().expect("port") as u16))
+            .expect("connect for attach");
+    stream
+        .set_read_timeout(Some(RESPONSE_TIMEOUT))
+        .expect("read timeout");
+    let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
+    let mut writer = stream;
+    send_json(
+        &mut writer,
+        &json!({
+            "id": 3,
+            "command": "attach",
+            "attach_token": record["attach_token"],
+        }),
+    );
+    let attached = read_json_line(&mut reader);
+    assert_eq!(attached["id"], json!(3));
+    assert_eq!(
+        attached["ok"],
+        json!(true),
+        "attach must succeed: {attached}"
+    );
+    assert_eq!(attached["result"]["type"], json!("ready"));
+    assert_eq!(attached["result"]["endpoint"]["host_id"], original_host);
+    assert_eq!(
+        attached["result"]["endpoint"]["session_token"],
+        json!(original_token),
+        "the reattached desktop process keeps the same in-memory session token"
+    );
+    assert!(
+        !home
+            .path()
+            .join(".braid")
+            .join("desktop-host-attach.json")
+            .exists(),
+        "the attach record is consumed once the new desktop process attaches"
+    );
+
+    send_json(&mut writer, &json!({"id": 4, "command": "status"}));
+    let status = read_json_line(&mut reader);
+    assert_eq!(status["ok"], json!(true), "status over attach: {status}");
+
+    send_json(&mut writer, &json!({"id": 5, "command": "shutdown"}));
+    let shutdown = read_json_line(&mut reader);
+    assert_eq!(shutdown, json!({"id": 5, "ok": true, "result": null}));
+    let exit = sidecar.wait_exit();
+    assert_eq!(exit.code(), Some(0), "shutdown must exit cleanly");
+}
+
+#[test]
+fn attached_sidecar_shuts_down_when_the_reattached_desktop_process_disconnects() {
+    let home = tempfile::tempdir().expect("isolated home");
+    let mut sidecar = Sidecar::spawn(home.path());
+    let _ready = sidecar.wait_ready();
+    let detach = sidecar.request(&json!({"id": 1, "command": "detach_for_update"}));
+    assert_eq!(detach["ok"], json!(true));
+    let record = attach_record(home.path());
+    drop(sidecar.stdin.take().expect("sidecar stdin open"));
+
+    let mut writer =
+        std::net::TcpStream::connect(("127.0.0.1", record["port"].as_u64().expect("port") as u16))
+            .expect("connect for attach");
+    writer
+        .set_read_timeout(Some(RESPONSE_TIMEOUT))
+        .expect("read timeout");
+    let mut reader = BufReader::new(writer.try_clone().expect("clone"));
+    send_json(
+        &mut writer,
+        &json!({
+            "id": 2,
+            "command": "attach",
+            "attach_token": record["attach_token"],
+        }),
+    );
+    let attached = read_json_line(&mut reader);
+    assert_eq!(
+        attached["ok"],
+        json!(true),
+        "attach must succeed: {attached}"
+    );
+
+    // A normal abrupt desktop exit closes the attach connection; the host stops like stdin EOF.
+    drop(writer);
+    drop(reader);
+    let exit = sidecar.wait_exit();
+    assert_eq!(
+        exit.code(),
+        Some(0),
+        "disconnecting the attached desktop process must shut the sidecar down cleanly"
+    );
+}
+
+#[test]
+fn detached_sidecar_reattaches_across_consecutive_updates() {
+    let home = tempfile::tempdir().expect("isolated home");
+    let mut sidecar = Sidecar::spawn(home.path());
+    let _ready = sidecar.wait_ready();
+    let first = sidecar.request(&json!({"id": 1, "command": "detach_for_update"}));
+    assert_eq!(first["ok"], json!(true));
+    let record = attach_record(home.path());
+    drop(sidecar.stdin.take().expect("sidecar stdin open"));
+
+    let mut writer =
+        std::net::TcpStream::connect(("127.0.0.1", record["port"].as_u64().expect("port") as u16))
+            .expect("connect first attach");
+    writer
+        .set_read_timeout(Some(RESPONSE_TIMEOUT))
+        .expect("read timeout");
+    let mut reader = BufReader::new(writer.try_clone().expect("clone"));
+    send_json(
+        &mut writer,
+        &json!({
+            "id": 2,
+            "command": "attach",
+            "attach_token": record["attach_token"],
+        }),
+    );
+    let attached = read_json_line(&mut reader);
+    assert_eq!(attached["ok"], json!(true), "first attach: {attached}");
+
+    // The reattached app triggers a second update: detach again over the attach connection.
+    send_json(
+        &mut writer,
+        &json!({"id": 3, "command": "detach_for_update"}),
+    );
+    let detached = read_json_line(&mut reader);
+    assert_eq!(detached, json!({"id": 3, "ok": true, "result": null}));
+    let second_record = attach_record(home.path());
+    assert_eq!(second_record["port"], record["port"]);
+    assert_eq!(second_record["attach_token"], record["attach_token"]);
+    drop(writer);
+    drop(reader);
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(
+        sidecar.child.try_wait().expect("poll sidecar").is_none(),
+        "the sidecar must stay alive after the second detach"
+    );
+
+    let mut second_writer = std::net::TcpStream::connect((
+        "127.0.0.1",
+        second_record["port"].as_u64().expect("port") as u16,
+    ))
+    .expect("connect second attach");
+    second_writer
+        .set_read_timeout(Some(RESPONSE_TIMEOUT))
+        .expect("read timeout");
+    let mut second_reader = BufReader::new(second_writer.try_clone().expect("clone"));
+    send_json(
+        &mut second_writer,
+        &json!({
+            "id": 4,
+            "command": "attach",
+            "attach_token": second_record["attach_token"],
+        }),
+    );
+    let reattached = read_json_line(&mut second_reader);
+    assert_eq!(reattached["ok"], json!(true), "second attach: {reattached}");
+    send_json(&mut second_writer, &json!({"id": 5, "command": "shutdown"}));
+    let shutdown = read_json_line(&mut second_reader);
+    assert_eq!(shutdown["ok"], json!(true));
+    let exit = sidecar.wait_exit();
+    assert_eq!(exit.code(), Some(0));
+}

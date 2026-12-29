@@ -122,14 +122,20 @@ Order on a tag release (`.github/workflows/release.yml`):
 - Update state machine: `idle → checking → up_to_date | available →
   downloading → restart | error`. `autoDownload=false` and
   `autoInstallOnAppQuit=false`; installation runs only from the user's restart
-  action, after the sidecar is stopped and the active-turn guard is satisfied.
+  action: the shell asks the sidecar to detach, keeps the embedded host and its
+  running turns alive, and then calls `quitAndInstall(false, true)`. The
+  replacement desktop process attaches over the sidecar's owner-only loopback
+  control port and receives the same live in-memory endpoint and session token;
+  an update never stops or restarts the backend service. A normal Quit still
+  stops the sidecar explicitly.
 - updater traffic uses the `electron-updater` partition with the same relay
   proxy as the workbench, and its logs pass through the sidecar's redacted
   logger.
 - Update drill: install the previous Electron version in `/Applications`
   (macOS) or per-machine Windows, publish a higher version, check, download,
-  restart, confirm the sidecar exited before install and the new version keeps
-  all `~/.braid` data.
+  restart, confirm the detached sidecar stayed alive with active work intact,
+  the new desktop process reattached to its live endpoint and the new version
+  keeps all `~/.braid` data; then Quit normally and confirm the sidecar exits.
 - Rollback drill: uninstall the Electron version, manually install the last
   Tauri build (`dmg`/NSIS) or previous Electron installer. Chromium
   `app://braid` localStorage does not transfer back to WebKit/WebView2; host

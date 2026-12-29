@@ -57,7 +57,7 @@ Read this file first: it is the map. Layer ownership, boundaries, commands, conv
 
 ## Host entry points
 
-`crates/braid-cli` and `desktop-host` (`braid-desktop-host` sidecar) both assemble host state through `braid_server::assembly`, so neither reimplements persistence, scheduling or the wire protocol; Electron main in `desktop/` owns the window, tray, menu, popover, updater, host relay proxy and sender-validated IPC around the sidecar's NDJSON stdin/stdout pipe, the sandboxed preload exposes `window.braidDesktop`, and both write redacted rotating logs under `~/.braid/logs/`. Detail: `docs/host-entry-points.md`; packaging, signing, release feeds and migration: `docs/desktop-release-runbook.md`.
+`crates/braid-cli` and `desktop-host` (`braid-desktop-host` sidecar) both assemble host state through `braid_server::assembly`, so neither reimplements persistence, scheduling or the wire protocol; Electron main in `desktop/` owns the window, tray, menu, popover, updater, host relay proxy and sender-validated IPC around the sidecar's NDJSON stdin/stdout pipe and its update-time loopback attach handshake, the sandboxed preload exposes `window.braidDesktop`, and both write redacted rotating logs under `~/.braid/logs/`. Detail: `docs/host-entry-points.md`; packaging, signing, release feeds and migration: `docs/desktop-release-runbook.md`.
 
 ## Workbench
 

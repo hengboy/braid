@@ -1,7 +1,9 @@
+import { spawn } from "node:child_process";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { waitForWorkbench } from "../../scripts/e2e/helpers.js";
 import {
+  appEnvironment,
   closeElectron,
   createSandbox,
   launchElectron,
@@ -179,6 +181,155 @@ export async function run({ appMain, sidecar, electronBinary, keepEnv }) {
   } finally {
     await closeElectron(app);
     await existing.cleanup();
+  }
+  // Scenario 3: a detached sidecar survives the old desktop process and the
+  // replacement desktop app reattaches to the same live host and session token.
+  const updated = await createSandbox({ keepEnv });
+  app = undefined;
+  let detachedSidecar = null;
+  try {
+    const child = spawn(sidecar, [], {
+      env: appEnvironment(updated, sidecar),
+      stdio: ["pipe", "pipe", "pipe"],
+      windowsHide: true,
+    });
+    detachedSidecar = child;
+    let buffer = "";
+    const lines = [];
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", (chunk) => {
+      buffer += chunk;
+      for (;;) {
+        const newline = buffer.indexOf("\n");
+        if (newline === -1) {
+          break;
+        }
+        const line = buffer.slice(0, newline).trim();
+        buffer = buffer.slice(newline + 1);
+        if (line) {
+          lines.push(JSON.parse(line));
+        }
+      }
+    });
+    const nextLine = async () => {
+      const deadline = Date.now() + 45_000;
+      while (lines.length === 0) {
+        if (Date.now() > deadline) {
+          throw new Error("detached sidecar did not answer within 45s");
+        }
+        if (child.exitCode !== null) {
+          throw new Error(`detached sidecar exited early with ${child.exitCode}`);
+        }
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      return lines.shift();
+    };
+    const ready = await nextLine();
+    addCheck(
+      checks,
+      "detached sidecar announces its initial handshake",
+      ready?.type === "ready",
+      JSON.stringify(ready),
+    );
+    child.stdin.write(
+      `${JSON.stringify({ id: 1, command: "detach_for_update" })}\n`,
+    );
+    const detached = await nextLine();
+    addCheck(
+      checks,
+      "sidecar acknowledges detach for app update",
+      detached?.ok === true && detached?.id === 1,
+      JSON.stringify(detached),
+    );
+    const attachPath = path.join(
+      updated.home,
+      ".braid",
+      "desktop-host-attach.json",
+    );
+    addCheck(
+      checks,
+      "detached sidecar publishes an attach record",
+      existsSync(attachPath),
+      attachPath,
+    );
+    child.stdin.end();
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    addCheck(
+      checks,
+      "sidecar stays alive after the old desktop process closes stdin",
+      child.exitCode === null,
+      String(child.exitCode),
+    );
+
+    const relaunched = await launch(updated, artifacts);
+    app = relaunched.app;
+    await waitForWorkbench(relaunched.page);
+    const attachedEndpoint = await relaunched.page.evaluate(() =>
+      window.braidDesktop.getLocalHostEndpoint(),
+    );
+    addCheck(
+      checks,
+      "new desktop process reattaches to the same live host",
+      attachedEndpoint.host_id === ready.endpoint.host_id &&
+        attachedEndpoint.session_token === ready.endpoint.session_token,
+      JSON.stringify({
+        before: ready.endpoint.host_id,
+        after: attachedEndpoint.host_id,
+      }),
+    );
+    addCheck(
+      checks,
+      "attach record is consumed after the new desktop attaches",
+      !existsSync(attachPath),
+      attachPath,
+    );
+    addCheck(
+      checks,
+      "reattached sidecar process is still the original pid",
+      child.exitCode === null,
+      String(child.exitCode),
+    );
+    addCheck(
+      checks,
+      "no renderer page errors after attaching to the live host",
+      relaunched.pageErrors.length === 0,
+      relaunched.pageErrors.join(" | "),
+    );
+    const liveHostId = attachedEndpoint.host_id;
+    const exitPromise = new Promise((resolve) => {
+      child.once("exit", (code) => resolve(code));
+    });
+    await closeElectron(app);
+    app = undefined;
+    const exited =
+      child.exitCode !== null
+        ? child.exitCode
+        : await Promise.race([
+            exitPromise,
+            new Promise((resolve) =>
+              setTimeout(() => resolve("timeout"), 10_000),
+            ),
+          ]);
+    addCheck(
+      checks,
+      "normal desktop exit still stops the reattached sidecar",
+      exited === 0,
+      String(exited),
+    );
+    addCheck(
+      checks,
+      "reattached host id stayed stable through the update handoff",
+      liveHostId === ready.endpoint.host_id,
+    );
+  } finally {
+    await closeElectron(app);
+    if (detachedSidecar && detachedSidecar.exitCode === null) {
+      detachedSidecar.kill("SIGTERM");
+      await new Promise((resolve) =>
+        detachedSidecar.once("exit", resolve),
+      ).catch(() => undefined);
+    }
+    await updated.cleanup();
   }
   return checks;
 }
