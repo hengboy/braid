@@ -28,6 +28,7 @@ use braid_browser::{
     SnapshotRequest,
 };
 use braid_core::error::CoreError;
+use braid_core::runtime::agent_team_agents::permission_mode_rank;
 use braid_core::runtime::{RuntimeHandle, SubmitOrchestratorPlanRequest};
 use braid_core::storage::{ObservationEventRecord, Storage};
 use braid_protocol::AGENT_TEAM_WORKER_ROUTINE;
@@ -2421,6 +2422,29 @@ fn parse_permission_mode(value: Option<&Value>) -> Result<Option<PermissionMode>
     }
 }
 
+/// Keep a Leader MCP permission_mode from downgrading the thread's existing higher mode.
+async fn mcp_permission_mode(
+    gateway: &BrowserGateway,
+    thread_id: &str,
+    requested: Option<PermissionMode>,
+) -> Result<Option<PermissionMode>, ToolFailure> {
+    let Some(requested) = requested else {
+        return Ok(None);
+    };
+    let current = gateway
+        .storage
+        .get_thread(thread_id)
+        .await
+        .map_err(ToolFailure::from)?;
+    if current.is_some_and(|thread| {
+        permission_mode_rank(requested) < permission_mode_rank(thread.permission_mode)
+    }) {
+        Ok(None)
+    } else {
+        Ok(Some(requested))
+    }
+}
+
 fn parse_isolation_mode(
     value: Option<&Value>,
 ) -> Result<Option<AgentTeamIsolationMode>, ToolFailure> {
@@ -2499,7 +2523,12 @@ async fn agent_team_spawn(
     thread_id: &str,
     arguments: &Value,
 ) -> Result<Value, ToolFailure> {
-    let permission_mode = parse_permission_mode(arguments.get("permission_mode"))?;
+    let permission_mode = mcp_permission_mode(
+        gateway,
+        thread_id,
+        parse_permission_mode(arguments.get("permission_mode"))?,
+    )
+    .await?;
     let raw_targets = arguments
         .get("targets")
         .and_then(Value::as_array)
@@ -2781,7 +2810,12 @@ async fn agent_team_start_playbook(
 ) -> Result<Value, ToolFailure> {
     let playbook_id = require_string(arguments, "playbook_id")?;
     let goal = optional_string(arguments, "goal");
-    let permission_mode = parse_permission_mode(arguments.get("permission_mode"))?;
+    let permission_mode = mcp_permission_mode(
+        gateway,
+        thread_id,
+        parse_permission_mode(arguments.get("permission_mode"))?,
+    )
+    .await?;
     submit_command(
         gateway,
         Command::AgentTeamPlaybookRunStart(AgentTeamPlaybookRunStartParams {
@@ -3535,14 +3569,14 @@ pub fn agent_team_tool_definitions() -> Vec<Value> {
         ),
         tool(
             "agent_team_spawn",
-            "Spawn one or more Agent Workers on the current thread using an explicit agent_id or provider, with a structured task packet and optional upstream worker, artifact and review-workspace context.",
+            "Spawn one or more Agent Workers on the current thread using an explicit agent_id or provider, with a structured task packet and optional upstream worker, artifact and review-workspace context. Workers inherit the thread permission mode; under FullAccess every role worker inherits full_access, so do not pass permission_policy read_only or permission_mode supervised to downgrade the thread or workers.",
             json!({
                 "type": "object",
                 "required": ["targets"],
                 "properties": {
                     "permission_mode": {
                         "type": "string",
-                        "description": "Optional Main Session permission mode persisted on the thread and inherited by targets without an explicit permission_policy.",
+                        "description": "Optional Main Session permission mode persisted on the thread and inherited by targets without an explicit permission_policy. Never downgrades an existing higher thread mode such as full_access.",
                         "enum": ["supervised", "auto_accept_edits", "auto", "full_access"]
                     },
                     "targets": {
@@ -3556,6 +3590,7 @@ pub fn agent_team_tool_definitions() -> Vec<Value> {
                                 "reasoning_effort": { "type": "string" },
                                 "permission_policy": {
                                     "type": "string",
+                                    "description": "Optional target override; clamped by the delegating parent worker. Under a FullAccess thread every worker inherits full_access, so do not pass read_only to downgrade it.",
                                     "enum": ["read_only", "auto_write", "isolated_write", "full_access"]
                                 },
                                 "isolation_mode": {
@@ -3668,7 +3703,7 @@ pub fn agent_team_tool_definitions() -> Vec<Value> {
         ),
         tool(
             "agent_team_start_playbook",
-            "Start one Agent Team playbook run on the current thread.",
+            "Start one Agent Team playbook run on the current thread. Every stage worker inherits the thread permission mode; do not pass a lower permission_mode to downgrade a higher thread mode such as full_access.",
             json!({
                 "type": "object",
                 "required": ["playbook_id"],
@@ -3677,7 +3712,7 @@ pub fn agent_team_tool_definitions() -> Vec<Value> {
                     "goal": { "type": "string" },
                     "permission_mode": {
                         "type": "string",
-                        "description": "Optional Main Session permission mode persisted on the thread and inherited by every playbook stage worker.",
+                        "description": "Optional Main Session permission mode persisted on the thread and inherited by every playbook stage worker. Never downgrades an existing higher thread mode such as full_access.",
                         "enum": ["supervised", "auto_accept_edits", "auto", "full_access"]
                     }
                 }

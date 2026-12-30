@@ -176,17 +176,27 @@ fn validate_optional_non_empty<'a>(
 /// Persist a caller-selected Main Session permission mode on the thread when it changed.
 ///
 /// Shared by worker spawn and playbook start so every Team Agent surface applies the same session
-/// permission inheritance before workers are resolved.
+/// permission inheritance before workers are resolved. With `allow_downgrade` unset (Leader MCP
+/// spawn and playbook start), an existing higher permission mode is never downgraded; explicit
+/// operator switches remain available through spawns marked `user_mention` and message
+/// submission's thread update.
 pub(super) async fn apply_thread_permission_mode_in_tx(
     transaction: &mut Transaction<'_, Sqlite>,
     thread: &mut Thread,
     permission_mode: Option<PermissionMode>,
+    allow_downgrade: bool,
     now: i64,
 ) -> Result<bool, CoreError> {
     let Some(mode) = permission_mode else {
         return Ok(false);
     };
     if mode == thread.permission_mode {
+        return Ok(false);
+    }
+    if !allow_downgrade
+        && agent_team_agents::permission_mode_rank(mode)
+            < agent_team_agents::permission_mode_rank(thread.permission_mode)
+    {
         return Ok(false);
     }
     sqlx::query("UPDATE proj_threads SET permission_mode = ?, updated_at = ? WHERE thread_id = ?")
@@ -3369,10 +3379,12 @@ impl Actor {
                 ),
             ));
         }
+        let allow_permission_downgrade = params.trigger_source != AgentTeamTriggerSource::LeadMcp;
         let permission_mode_changed = apply_thread_permission_mode_in_tx(
             transaction,
             &mut thread,
             params.permission_mode,
+            allow_permission_downgrade,
             now,
         )
         .await?;

@@ -2533,6 +2533,7 @@ impl Actor {
             transaction,
             &mut thread,
             params.permission_mode,
+            false,
             now,
         )
         .await?;

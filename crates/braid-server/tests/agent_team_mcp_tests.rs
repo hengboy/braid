@@ -836,6 +836,160 @@ async fn agent_team_mcp_playbook_inherits_main_session_permission_mode() {
 }
 
 #[tokio::test]
+async fn agent_team_mcp_never_downgrades_full_access_thread_or_worker() {
+    let rig = Rig::new().await;
+    let token = rig.issue_token(Some("turn-guard"), false).await;
+
+    rig.provider.queue_turn(MockTurnScript::default());
+    let first = call_tool(
+        &rig,
+        &token,
+        "agent_team_spawn",
+        json!({
+            "permission_mode": "full_access",
+            "targets": [{
+                "agent_id": "scout",
+                "provider": "alpha",
+                "model": "model-a",
+                "goal": "start in full access"
+            }]
+        }),
+    )
+    .await;
+    assert_eq!(first["isError"], json!(false), "{first}");
+    let first_id = first["structuredContent"]["workers"][0]["worker_id"]
+        .as_str()
+        .expect("worker id")
+        .to_owned();
+    let stored = rig
+        .storage
+        .get_thread(&rig.thread_id)
+        .await
+        .expect("thread lookup")
+        .expect("thread");
+    assert_eq!(stored.permission_mode, PermissionMode::FullAccess);
+
+    rig.provider.queue_turn(MockTurnScript::default());
+    let downgraded = call_tool(
+        &rig,
+        &token,
+        "agent_team_spawn",
+        json!({
+            "permission_mode": "supervised",
+            "targets": [{
+                "agent_id": "implementer",
+                "provider": "alpha",
+                "model": "model-a",
+                "permission_policy": "read_only",
+                "goal": "must keep full access"
+            }]
+        }),
+    )
+    .await;
+    assert_eq!(downgraded["isError"], json!(false), "{downgraded}");
+    let second_worker = &downgraded["structuredContent"]["workers"][0];
+    assert_eq!(second_worker["permission_policy"], json!("full_access"));
+    let second_id = second_worker["worker_id"]
+        .as_str()
+        .expect("worker id")
+        .to_owned();
+    let stored = rig
+        .storage
+        .get_thread(&rig.thread_id)
+        .await
+        .expect("thread lookup")
+        .expect("thread");
+    assert_eq!(
+        stored.permission_mode,
+        PermissionMode::FullAccess,
+        "MCP permission_mode supervised must not downgrade the thread"
+    );
+
+    rig.provider.queue_turn(MockTurnScript::default());
+    let started = call_tool(
+        &rig,
+        &token,
+        "agent_team_start_playbook",
+        json!({
+            "playbook_id": "feature-flow",
+            "goal": "playbook must keep full access",
+            "permission_mode": "supervised"
+        }),
+    )
+    .await;
+    assert_eq!(started["isError"], json!(false), "{started}");
+    let stored = rig
+        .storage
+        .get_thread(&rig.thread_id)
+        .await
+        .expect("thread lookup")
+        .expect("thread");
+    assert_eq!(
+        stored.permission_mode,
+        PermissionMode::FullAccess,
+        "MCP playbook start must not downgrade the thread"
+    );
+    assert!(
+        wait_until(|| {
+            let storage = rig.storage.clone();
+            let thread_id = rig.thread_id.clone();
+            async move {
+                storage
+                    .list_agent_team_workers(&thread_id)
+                    .await
+                    .map(|workers| {
+                        workers
+                            .iter()
+                            .filter(|worker| worker.playbook_run_id.is_some())
+                            .count()
+                            >= 1
+                    })
+                    .unwrap_or(false)
+            }
+        })
+        .await,
+        "playbook stage worker should be created"
+    );
+    let workers = rig
+        .storage
+        .list_agent_team_workers(&rig.thread_id)
+        .await
+        .expect("workers");
+    let playbook_worker = workers
+        .iter()
+        .find(|worker| worker.playbook_run_id.is_some())
+        .expect("playbook stage worker");
+    assert_eq!(
+        playbook_worker.permission_policy,
+        AgentTeamPermissionPolicy::FullAccess
+    );
+    let provider = rig.provider.clone();
+    let ids = [first_id, second_id, playbook_worker.worker_id.clone()];
+    let ids_for_wait = ids.clone();
+    assert!(
+        wait_until(move || {
+            let provider = provider.clone();
+            let ids = ids_for_wait.clone();
+            async move {
+                let contexts = provider.contexts();
+                ids.iter()
+                    .all(|worker_id| contexts.iter().any(|context| &context.turn_id == worker_id))
+            }
+        })
+        .await,
+        "all worker contexts should start"
+    );
+    let contexts = rig.provider.contexts();
+    for worker_id in &ids {
+        let context = contexts
+            .iter()
+            .find(|context| &context.turn_id == worker_id)
+            .expect("worker context");
+        assert_eq!(context.permission_mode, PermissionMode::FullAccess);
+    }
+}
+
+#[tokio::test]
 async fn agent_team_leaf_token_lists_only_worker_communication_tools_and_rejects_direct_calls() {
     let rig = Rig::new().await;
     let token = rig.issue_token(Some("turn-leaf"), true).await;

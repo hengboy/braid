@@ -303,9 +303,30 @@ export function agentTeamPlanRows(
 }
 
 /** Direction count of a worker set derived from their readable directions. */
-function directionCount(workers: readonly AgentTeamWorkerSummary[]): number {
+const MERGED_WRITE_PERMISSION_POLICIES = new Set([
+  "auto_write",
+  "isolated_write",
+  "full_access",
+]);
+
+/**
+ * Distinct business directions whose write-capable workers merged into the main workspace.
+ * Read-only research/scout and reviewer workers never contribute a merged write direction.
+ */
+export function mergedWriteDirectionCount(
+  workers: readonly AgentTeamWorkerSummary[],
+): number {
   const directions = new Set<string>();
   for (const worker of workers) {
+    if (worker.worktree_merge_state !== "merged") {
+      continue;
+    }
+    if (!MERGED_WRITE_PERMISSION_POLICIES.has(worker.permission_policy)) {
+      continue;
+    }
+    if (worker.agent_id === "scout" || worker.agent_id === "reviewer") {
+      continue;
+    }
     directions.add(
       worker.direction?.trim() || workerShortId(worker) || worker.worker_id,
     );
@@ -1110,7 +1131,7 @@ export function AgentTeamDeliveryCard({
           worker.agent_id === "orchestrator" && worker.result_summary?.trim(),
       )
       ?.result_summary?.trim() ?? "";
-  const count = directionCount(workers);
+  const count = mergedWriteDirectionCount(workers);
   let additions = 0;
   let deletions = 0;
   for (const worker of workers) {
@@ -1129,9 +1150,13 @@ export function AgentTeamDeliveryCard({
       }
     }
   }
-  const summary =
-    orchestratorSummary ||
-    t("Merged {count} directions and passed verification", { count });
+  const fallbackSummary =
+    count === 0
+      ? t("Completed delivery and passed verification")
+      : count === 1
+        ? t("Merged 1 direction and passed verification")
+        : t("Merged {count} directions and passed verification", { count });
+  const summary = orchestratorSummary || fallbackSummary;
   return (
     <section
       data-testid="agent-team-delivery-card"

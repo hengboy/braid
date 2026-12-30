@@ -13,7 +13,9 @@ import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import {
   AgentTeamBatchCard,
+  AgentTeamDeliveryCard,
   leaderAutonomousEvents,
+  mergedWriteDirectionCount,
 } from "../features/thread/AgentTeamBatchCard";
 import { AgentTeamWorkerPanel } from "../features/thread/AgentTeamWorkerPanel";
 import { workerProgressPercent } from "../features/thread/AgentTeamWorkerRow";
@@ -1144,5 +1146,147 @@ describe("Agent Team orchestrator UI", () => {
     expect(delivery).toHaveTextContent("Final delivery");
     expect(delivery).toHaveTextContent("+10");
     expect(delivery).toHaveTextContent("-2");
+  });
+
+  it("counts only merged write directions in the delivery card subtitle", () => {
+    const scout = worker({
+      worker_id: "worker-scout",
+      short_id: "scout-1",
+      agent_id: "scout",
+      direction: "research",
+      permission_policy: "read_only",
+      worktree_merge_state: "none",
+      status: "completed",
+    });
+    const math = worker({
+      worker_id: "worker-math",
+      short_id: "impl-math",
+      agent_id: "implementer",
+      direction: "math",
+      permission_policy: "isolated_write",
+      worktree_merge_state: "merged",
+      status: "completed",
+    });
+    const string = worker({
+      worker_id: "worker-string",
+      short_id: "impl-string",
+      agent_id: "implementer",
+      direction: "string",
+      permission_policy: "isolated_write",
+      worktree_merge_state: "merged",
+      status: "completed",
+    });
+    const reviewerMath = worker({
+      worker_id: "worker-review-math",
+      short_id: "review-math",
+      agent_id: "reviewer",
+      direction: "math",
+      permission_policy: "full_access",
+      worktree_merge_state: "merged",
+      status: "completed",
+    });
+    const reviewerString = worker({
+      worker_id: "worker-review-string",
+      short_id: "review-string",
+      agent_id: "reviewer",
+      direction: "string",
+      permission_policy: "read_only",
+      worktree_merge_state: "pending",
+      status: "completed",
+    });
+    expect(
+      mergedWriteDirectionCount([
+        scout,
+        math,
+        string,
+        reviewerMath,
+        reviewerString,
+      ]),
+    ).toBe(2);
+    const completedRun = planRun({
+      status: "completed",
+      current_stage_index: 4,
+      stages: [
+        {
+          stage_id: "research",
+          status: "completed",
+          worker_id: "worker-scout",
+        },
+        { stage_id: "plan_confirm", status: "completed", worker_id: null },
+        {
+          stage_id: "implement",
+          status: "completed",
+          worker_id: "worker-math",
+          worker_ids: ["worker-math", "worker-string"],
+        },
+        {
+          stage_id: "review",
+          status: "completed",
+          worker_id: "worker-review-math",
+          worker_ids: ["worker-review-math", "worker-review-string"],
+        },
+        { stage_id: "deliver", status: "completed", worker_id: null },
+      ],
+    });
+    render(
+      <AgentTeamDeliveryCard
+        run={completedRun}
+        workers={[scout, math, string, reviewerMath, reviewerString]}
+      />,
+    );
+    const delivery = screen.getByTestId("agent-team-delivery-card");
+    expect(delivery).toHaveTextContent(
+      "Merged 2 directions and passed verification",
+    );
+    expect(delivery).not.toHaveTextContent("Merged 0 directions");
+  });
+
+  it("uses singular subtitle for exactly one merged write direction", () => {
+    const merged = worker({
+      worker_id: "worker-math",
+      short_id: "impl-math",
+      direction: "math",
+      permission_policy: "isolated_write",
+      worktree_merge_state: "merged",
+      status: "completed",
+    });
+    render(
+      <AgentTeamDeliveryCard
+        run={planRun({ status: "completed" })}
+        workers={[merged]}
+      />,
+    );
+    expect(screen.getByTestId("agent-team-delivery-card")).toHaveTextContent(
+      "Merged 1 direction and passed verification",
+    );
+  });
+
+  it("shows completed delivery subtitle without fabricated merged directions", () => {
+    const scout = worker({
+      worker_id: "worker-scout",
+      short_id: "scout-1",
+      agent_id: "scout",
+      direction: "research",
+      permission_policy: "read_only",
+      worktree_merge_state: "none",
+    });
+    const pending = worker({
+      worker_id: "worker-pending",
+      short_id: "impl-pending",
+      direction: "math",
+      permission_policy: "isolated_write",
+      worktree_merge_state: "pending",
+    });
+    render(
+      <AgentTeamDeliveryCard
+        run={planRun({ status: "completed" })}
+        workers={[scout, pending]}
+      />,
+    );
+    const delivery = screen.getByTestId("agent-team-delivery-card");
+    expect(delivery).toHaveTextContent(
+      "Completed delivery and passed verification",
+    );
+    expect(delivery).not.toHaveTextContent("Merged 0 directions");
   });
 });

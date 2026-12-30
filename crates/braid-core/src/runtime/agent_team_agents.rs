@@ -405,6 +405,16 @@ pub fn permission_policy_for_permission_mode(mode: PermissionMode) -> AgentTeamP
     }
 }
 
+/// Rank one Main Session permission mode so Agent Team calls can never downgrade a higher choice.
+pub fn permission_mode_rank(mode: PermissionMode) -> u8 {
+    match mode {
+        PermissionMode::Supervised | PermissionMode::Unknown => 0,
+        PermissionMode::AutoAcceptEdits => 1,
+        PermissionMode::Auto => 2,
+        PermissionMode::FullAccess => 3,
+    }
+}
+
 /// Clamp a child worker's permission policy to what its delegating parent worker may grant.
 pub fn clamp_child_permission(
     parent: AgentTeamPermissionPolicy,
@@ -434,9 +444,12 @@ pub fn clamp_child_permission(
 
 /// Resolve one Agent Team worker's permission policy.
 ///
-/// * Every Agent follows the Main Session permission mode by default, so a Full Access session
-///   grants `full_access` to `scout`, `reviewer`, `orchestrator`, playbook stages and custom
-///   agents instead of downgrading them to supervised approvals;
+/// * A `FullAccess` thread grants `full_access` to every dispatched worker, including built-in
+///   roles whose standalone default is read-only, explicit lower `permission_policy` values and
+///   child delegations, so Full Access never silently degrades a Team Worker to read-only;
+/// * otherwise every Agent follows the Main Session permission mode by default, so `scout`,
+///   `reviewer`, `orchestrator` and custom Agents map through
+///   `permission_policy_for_permission_mode`;
 /// * `implementer` defaults to isolated writes under the Supervised and AutoAcceptEdits sessions,
 ///   maps to auto-write under Auto and keeps FullAccess when granted;
 /// * an explicit target policy is clamped only by the delegating parent worker.
@@ -446,6 +459,9 @@ pub fn resolve_worker_permission(
     session_mode: PermissionMode,
     parent_policy: Option<AgentTeamPermissionPolicy>,
 ) -> AgentTeamPermissionPolicy {
+    if session_mode == PermissionMode::FullAccess {
+        return AgentTeamPermissionPolicy::FullAccess;
+    }
     let base = match requested {
         Some(AgentTeamPermissionPolicy::Unknown) => AgentTeamPermissionPolicy::ReadOnly,
         Some(policy) => policy,

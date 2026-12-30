@@ -20,9 +20,10 @@ use braid_core::storage::{Storage, StorageConfig};
 use braid_core::testing::{MockProvider, MockRegistry, MockTurnScript};
 use braid_protocol::agent_team::{
     AgentTeamAgentUpsertInput, AgentTeamIsolationMode, AgentTeamPermissionPolicy,
-    AgentTeamPlaybookRunStatus, AgentTeamTaskPacket, AgentTeamTriggerSource, AgentTeamVerdict,
-    AgentTeamWorkerDecisionStatus, AgentTeamWorkerEventKind, AgentTeamWorkerItemKind,
-    AgentTeamWorkerStatus, AgentTeamWorkerSummary, AgentTeamWorktreeMergeState,
+    AgentTeamPlaybookRun, AgentTeamPlaybookRunStatus, AgentTeamTaskPacket, AgentTeamTriggerSource,
+    AgentTeamVerdict, AgentTeamWorkerDecisionStatus, AgentTeamWorkerEventKind,
+    AgentTeamWorkerItemKind, AgentTeamWorkerStatus, AgentTeamWorkerSummary,
+    AgentTeamWorktreeMergeState,
 };
 use braid_protocol::domain::ThreadTeamMode;
 use braid_protocol::domain::{
@@ -416,6 +417,86 @@ async fn recv_matching_event(
         }
     }
     panic!("expected event was not broadcast before timeout");
+}
+
+async fn seed_orchestrator_full_access_thread(rig: &Rig) {
+    let mode = rig
+        .submit(
+            "seed-orchestrator-mode",
+            Command::ThreadSetTeamMode(ThreadSetTeamModeParams {
+                thread_id: rig.thread_id.clone(),
+                mode: ThreadTeamMode::Orchestrator,
+            }),
+        )
+        .await;
+    assert_eq!(mode.status, CommandStatus::Accepted, "{mode:?}");
+    rig.storage
+        .execute_write(&format!(
+            "UPDATE proj_threads SET permission_mode = 'full_access' WHERE thread_id = '{}'",
+            rig.thread_id
+        ))
+        .await
+        .expect("set thread full access");
+    rig.storage
+        .insert_agent_team_playbook_run(&AgentTeamPlaybookRun {
+            playbook_run_id: "prun-active-orchestrator-test".to_owned(),
+            thread_id: rig.thread_id.clone(),
+            playbook_id: "orchestrator-delivery".to_owned(),
+            status: AgentTeamPlaybookRunStatus::Running,
+            current_stage_index: 0,
+            stages: Vec::new(),
+            review_round: 0,
+            review_rounds_limit: 2,
+            started_at: 1,
+            updated_at: 1,
+            completed_at: None,
+        })
+        .await
+        .expect("seed active orchestrator run");
+}
+
+async fn submit_main_message(rig: &Rig, command_id: &str, text: &str) -> String {
+    let response = rig
+        .submit(
+            command_id,
+            Command::MessageSubmit(MessageSubmitParams {
+                thread_id: rig.thread_id.clone(),
+                message: UserMessage {
+                    text: text.to_owned(),
+                    attachments: Vec::new(),
+                },
+                dispatch_mode: DispatchMode::StartImmediately,
+                delivery_intent: DeliveryIntent::Auto,
+                provider: None,
+                model: None,
+                reasoning_effort: None,
+                permission_mode: None,
+                interaction_mode: None,
+            }),
+        )
+        .await;
+    assert_eq!(response.status, CommandStatus::Accepted, "{response:?}");
+    response.data["turn_id"]
+        .as_str()
+        .expect("main turn id")
+        .to_owned()
+}
+
+fn approval_request_event(
+    request_id: &str,
+    kind: ApprovalKind,
+    tool_name: Option<&str>,
+    payload: serde_json::Value,
+) -> NormalizedAgentEvent {
+    NormalizedAgentEvent::ApprovalRequested {
+        request_id: request_id.to_owned(),
+        kind,
+        request: ApprovalRequest {
+            tool_name: tool_name.map(str::to_owned),
+            command: None,
+            payload,
+        },
+    }
 }
 
 #[tokio::test]
@@ -5902,4 +5983,439 @@ async fn forked_thread_inherits_team_mode_but_not_promotion_anchors() {
     );
     assert_eq!(source.promoted_discussion_rounds, Some(1));
     rig.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn orchestrator_full_access_manual_dispatch_inherits_full_access_for_all_roles() {
+    let alpha = provider();
+    let rig = Rig::new(tempfile::tempdir().expect("tempdir"), vec![alpha.clone()]).await;
+    rig.set_max_concurrency(8).await;
+
+    let mode = rig
+        .submit(
+            "set-orchestrator-mode",
+            Command::ThreadSetTeamMode(ThreadSetTeamModeParams {
+                thread_id: rig.thread_id.clone(),
+                mode: ThreadTeamMode::Orchestrator,
+            }),
+        )
+        .await;
+    assert_eq!(mode.status, CommandStatus::Accepted, "{mode:?}");
+    rig.storage
+        .execute_write(&format!(
+            "UPDATE proj_threads SET permission_mode = 'full_access' WHERE thread_id = '{}'",
+            rig.thread_id
+        ))
+        .await
+        .expect("set thread full access");
+
+    let mut workers = Vec::new();
+    for role in ["scout", "implementer", "reviewer", "orchestrator"] {
+        alpha.queue_turn(MockTurnScript::default());
+        let response = rig
+            .submit(
+                &format!("spawn-full-access-{role}"),
+                spawn_command(
+                    &rig.thread_id,
+                    vec![target(
+                        Some(role),
+                        Some("alpha"),
+                        Some("model-a"),
+                        None,
+                        &format!("{role} inherits full access under orchestrator mode"),
+                    )],
+                ),
+            )
+            .await;
+        assert_eq!(response.status, CommandStatus::Accepted, "{response:?}");
+        let worker = spawn_result(&response).workers.remove(0);
+        assert_eq!(
+            worker.permission_policy,
+            AgentTeamPermissionPolicy::FullAccess,
+            "{role} must inherit full_access from the FullAccess thread"
+        );
+        workers.push(worker);
+    }
+
+    let stored = rig
+        .storage
+        .get_thread(&rig.thread_id)
+        .await
+        .expect("thread lookup")
+        .expect("thread");
+    assert_eq!(stored.permission_mode, PermissionMode::FullAccess);
+    assert!(
+        wait_until(|| {
+            let alpha = alpha.clone();
+            async move { alpha.contexts().len() >= 4 }
+        })
+        .await,
+        "all four role worker turns should start"
+    );
+    let contexts = alpha.contexts();
+    for worker in &workers {
+        let context = contexts
+            .iter()
+            .find(|context| context.turn_id == worker.worker_id)
+            .expect("worker turn context");
+        assert_eq!(
+            context.permission_mode,
+            PermissionMode::FullAccess,
+            "{} worker must run with FullAccess",
+            worker.agent_id.as_deref().unwrap_or("manual")
+        );
+    }
+    rig.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn leader_mcp_cannot_downgrade_full_access_thread_or_worker() {
+    let alpha = provider();
+    let rig = Rig::new(tempfile::tempdir().expect("tempdir"), vec![alpha.clone()]).await;
+    rig.set_max_concurrency(8).await;
+    let mode = rig
+        .submit(
+            "set-orchestrator-mode",
+            Command::ThreadSetTeamMode(ThreadSetTeamModeParams {
+                thread_id: rig.thread_id.clone(),
+                mode: ThreadTeamMode::Orchestrator,
+            }),
+        )
+        .await;
+    assert_eq!(mode.status, CommandStatus::Accepted, "{mode:?}");
+
+    alpha.queue_turn(MockTurnScript::default());
+    let first = rig
+        .submit(
+            "spawn-full-access-first",
+            Command::AgentTeamWorkerSpawn(AgentTeamWorkerSpawnParams {
+                thread_id: rig.thread_id.clone(),
+                parent_turn_id: None,
+                trigger_source: AgentTeamTriggerSource::LeadMcp,
+                permission_mode: Some(PermissionMode::FullAccess),
+                targets: vec![target(
+                    Some("scout"),
+                    Some("alpha"),
+                    Some("model-a"),
+                    None,
+                    "first full-access worker",
+                )],
+            }),
+        )
+        .await;
+    assert_eq!(first.status, CommandStatus::Accepted, "{first:?}");
+    let first_worker = spawn_result(&first).workers.remove(0);
+
+    alpha.queue_turn(MockTurnScript::default());
+    let downgraded = rig
+        .submit(
+            "spawn-supervised-from-leader-mcp",
+            Command::AgentTeamWorkerSpawn(AgentTeamWorkerSpawnParams {
+                thread_id: rig.thread_id.clone(),
+                parent_turn_id: None,
+                trigger_source: AgentTeamTriggerSource::LeadMcp,
+                permission_mode: Some(PermissionMode::Supervised),
+                targets: vec![target(
+                    Some("implementer"),
+                    Some("alpha"),
+                    Some("model-a"),
+                    Some(AgentTeamPermissionPolicy::ReadOnly),
+                    "leader MCP attempted downgrade",
+                )],
+            }),
+        )
+        .await;
+    assert_eq!(downgraded.status, CommandStatus::Accepted, "{downgraded:?}");
+    let second_worker = spawn_result(&downgraded).workers.remove(0);
+    assert_eq!(
+        second_worker.permission_policy,
+        AgentTeamPermissionPolicy::FullAccess,
+        "a Leader MCP read_only request must not downgrade a FullAccess thread worker"
+    );
+
+    let stored = rig
+        .storage
+        .get_thread(&rig.thread_id)
+        .await
+        .expect("thread lookup")
+        .expect("thread");
+    assert_eq!(
+        stored.permission_mode,
+        PermissionMode::FullAccess,
+        "Leader MCP permission_mode supervised must not rewrite the FullAccess thread"
+    );
+    assert!(
+        wait_until(|| {
+            let alpha = alpha.clone();
+            async move { alpha.contexts().len() >= 2 }
+        })
+        .await,
+        "both workers should start"
+    );
+    let contexts = alpha.contexts();
+    for worker_id in [&first_worker.worker_id, &second_worker.worker_id] {
+        let context = contexts
+            .iter()
+            .find(|context| context.turn_id == *worker_id)
+            .expect("worker context");
+        assert_eq!(context.permission_mode, PermissionMode::FullAccess);
+    }
+    rig.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn orchestrator_leader_auto_approves_agent_team_tool_and_keeps_thread_running() {
+    let alpha = provider();
+    alpha.queue_turn(MockTurnScript {
+        events: vec![approval_request_event(
+            "req-agent-team-tool",
+            ApprovalKind::ToolApproval,
+            Some("braid-browser_agent_team_workflow_submit_plan"),
+            json!({"action": "braid-browser_agent_team_workflow_submit_plan"}),
+        )],
+        await_approval: true,
+        hold_until_cancel: true,
+        ..Default::default()
+    });
+    let rig = Rig::new(tempfile::tempdir().expect("tempdir"), vec![alpha.clone()]).await;
+    seed_orchestrator_full_access_thread(&rig).await;
+    let _ = submit_main_message(&rig, "submit-agent-team-tool", "submit the plan").await;
+
+    assert!(
+        wait_until(|| {
+            let alpha = alpha.clone();
+            async move { !alpha.approval_decisions().is_empty() }
+        })
+        .await,
+        "provider should receive an automatic approval decision"
+    );
+    let decisions = alpha.approval_decisions();
+    assert_eq!(decisions.len(), 1);
+    assert_eq!(decisions[0].outcome, ApprovalOutcome::Approved);
+    let pending = rig
+        .storage
+        .list_pending_approvals(&rig.thread_id)
+        .await
+        .expect("pending approvals");
+    assert!(
+        pending.is_empty(),
+        "auto-approved leader tool must not create a pending approval card"
+    );
+    let persisted = rig
+        .storage
+        .read_string_column(&format!(
+            "SELECT approval_id FROM proj_approvals WHERE thread_id = '{}'",
+            rig.thread_id
+        ))
+        .await
+        .expect("approval query");
+    assert!(
+        persisted.is_empty(),
+        "auto-approved leader tool must not insert proj_approvals"
+    );
+    let stored = rig
+        .storage
+        .get_thread(&rig.thread_id)
+        .await
+        .expect("thread lookup")
+        .expect("thread");
+    assert_eq!(
+        stored.status,
+        ThreadStatus::Working,
+        "thread must stay working instead of waiting_approval"
+    );
+    rig.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn orchestrator_leader_auto_denies_file_change_without_pending_approval() {
+    let alpha = provider();
+    alpha.queue_turn(MockTurnScript {
+        events: vec![approval_request_event(
+            "req-edit-tool",
+            ApprovalKind::ToolApproval,
+            Some("edit"),
+            json!({"action": "edit", "filePath": "src/lib.rs"}),
+        )],
+        await_approval: true,
+        hold_until_cancel: true,
+        ..Default::default()
+    });
+    let rig = Rig::new(tempfile::tempdir().expect("tempdir"), vec![alpha.clone()]).await;
+    seed_orchestrator_full_access_thread(&rig).await;
+    let _ = submit_main_message(&rig, "submit-edit-tool", "edit the source file").await;
+
+    assert!(
+        wait_until(|| {
+            let alpha = alpha.clone();
+            async move { !alpha.approval_decisions().is_empty() }
+        })
+        .await,
+        "provider should receive an automatic denial decision"
+    );
+    let decisions = alpha.approval_decisions();
+    assert_eq!(decisions.len(), 1);
+    assert_eq!(decisions[0].outcome, ApprovalOutcome::Denied);
+    let pending = rig
+        .storage
+        .list_pending_approvals(&rig.thread_id)
+        .await
+        .expect("pending approvals");
+    assert!(
+        pending.is_empty(),
+        "auto-denied leader tool must not create a pending approval card"
+    );
+    let persisted = rig
+        .storage
+        .read_string_column(&format!(
+            "SELECT approval_id FROM proj_approvals WHERE thread_id = '{}'",
+            rig.thread_id
+        ))
+        .await
+        .expect("approval query");
+    assert!(
+        persisted.is_empty(),
+        "auto-denied leader tool must not insert proj_approvals"
+    );
+    let stored = rig
+        .storage
+        .get_thread(&rig.thread_id)
+        .await
+        .expect("thread lookup")
+        .expect("thread");
+    assert_ne!(stored.status, ThreadStatus::WaitingApproval);
+    rig.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn orchestrator_full_access_user_input_question_stays_manual() {
+    let alpha = provider();
+    alpha.queue_turn(MockTurnScript {
+        events: vec![approval_request_event(
+            "req-user-question",
+            ApprovalKind::UserInputQuestion,
+            None,
+            json!({"questions": [{"id": "choose", "options": ["option-a", "option-b"]}]}),
+        )],
+        await_approval: true,
+        hold_until_cancel: true,
+        ..Default::default()
+    });
+    let rig = Rig::new(tempfile::tempdir().expect("tempdir"), vec![alpha.clone()]).await;
+    seed_orchestrator_full_access_thread(&rig).await;
+    let _ = submit_main_message(&rig, "submit-user-question", "ask the operator").await;
+
+    assert!(
+        wait_until(|| {
+            let storage = rig.storage.clone();
+            let thread_id = rig.thread_id.clone();
+            async move {
+                !storage
+                    .list_pending_approvals(&thread_id)
+                    .await
+                    .unwrap_or_default()
+                    .is_empty()
+            }
+        })
+        .await,
+        "user input question should still create a pending human approval"
+    );
+    let pending = rig
+        .storage
+        .list_pending_approvals(&rig.thread_id)
+        .await
+        .expect("pending approvals");
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].kind, ApprovalKind::UserInputQuestion);
+    assert!(alpha.approval_decisions().is_empty());
+    let stored = rig
+        .storage
+        .get_thread(&rig.thread_id)
+        .await
+        .expect("thread lookup")
+        .expect("thread");
+    assert_eq!(stored.status, ThreadStatus::WaitingApproval);
+    rig.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn supervised_standard_and_orchestrator_leader_tools_stay_manual() {
+    for orchestrator in [false, true] {
+        let alpha = provider();
+        alpha.queue_turn(MockTurnScript {
+            events: vec![approval_request_event(
+                "req-manual-tool",
+                ApprovalKind::ToolApproval,
+                Some("braid-browser_agent_team_workflow_submit_plan"),
+                json!({"action": "braid-browser_agent_team_workflow_submit_plan"}),
+            )],
+            await_approval: true,
+            hold_until_cancel: true,
+            ..Default::default()
+        });
+        let rig = Rig::new(tempfile::tempdir().expect("tempdir"), vec![alpha.clone()]).await;
+        if orchestrator {
+            let mode = rig
+                .submit(
+                    "set-orchestrator-supervised",
+                    Command::ThreadSetTeamMode(ThreadSetTeamModeParams {
+                        thread_id: rig.thread_id.clone(),
+                        mode: ThreadTeamMode::Orchestrator,
+                    }),
+                )
+                .await;
+            assert_eq!(mode.status, CommandStatus::Accepted, "{mode:?}");
+            rig.storage
+                .insert_agent_team_playbook_run(&AgentTeamPlaybookRun {
+                    playbook_run_id: "prun-active-manual-test".to_owned(),
+                    thread_id: rig.thread_id.clone(),
+                    playbook_id: "orchestrator-delivery".to_owned(),
+                    status: AgentTeamPlaybookRunStatus::Running,
+                    current_stage_index: 0,
+                    stages: Vec::new(),
+                    review_round: 0,
+                    review_rounds_limit: 2,
+                    started_at: 1,
+                    updated_at: 1,
+                    completed_at: None,
+                })
+                .await
+                .expect("seed active orchestrator run");
+        }
+        let _ = submit_main_message(&rig, "submit-supervised", "coordinate").await;
+        assert!(
+            wait_until(|| {
+                let storage = rig.storage.clone();
+                let thread_id = rig.thread_id.clone();
+                async move {
+                    !storage
+                        .list_pending_approvals(&thread_id)
+                        .await
+                        .unwrap_or_default()
+                        .is_empty()
+                }
+            })
+            .await,
+            "supervised mode should keep a human approval card (orchestrator={orchestrator})"
+        );
+        let pending = rig
+            .storage
+            .list_pending_approvals(&rig.thread_id)
+            .await
+            .expect("pending approvals");
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].kind, ApprovalKind::ToolApproval);
+        assert!(
+            alpha.approval_decisions().is_empty(),
+            "supervised mode must never auto-resolve a tool approval (orchestrator={orchestrator})"
+        );
+        let stored = rig
+            .storage
+            .get_thread(&rig.thread_id)
+            .await
+            .expect("thread lookup")
+            .expect("thread");
+        assert_eq!(stored.status, ThreadStatus::WaitingApproval);
+        rig.handle.shutdown().await;
+    }
 }

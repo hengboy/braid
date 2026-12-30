@@ -27,7 +27,7 @@ use braid_protocol::agent_team::{
     AgentTeamWorktreeMergeState, ThreadArtifactKind,
 };
 use braid_protocol::domain::{
-    InteractionMode, PermissionMode, ServerEvent, TurnOrigin, TurnStatus,
+    InteractionMode, PermissionMode, ServerEvent, ThreadTeamMode, TurnOrigin, TurnStatus,
 };
 use braid_protocol::error::ErrorCode;
 use braid_protocol::host::ProviderCapabilities;
@@ -37,6 +37,7 @@ use braid_protocol::rpc::{
     AgentTeamPlaybookRunListParams, AgentTeamPlaybookRunListResult,
     AgentTeamPlaybookRunStartParams, AgentTeamPlaybookRunStartResult, AgentTeamPolicyUpdateParams,
     AgentTeamWorktreeMergeParams, Command, CommandEnvelope, CommandStatus, ThreadCreateParams,
+    ThreadSetTeamModeParams,
 };
 use tempfile::TempDir;
 
@@ -1009,6 +1010,211 @@ async fn playbook_stages_inherit_session_permission_mode() {
             .expect("stage worker context");
         assert_eq!(context.permission_mode, PermissionMode::FullAccess);
     }
+    rig.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn orchestrator_full_access_playbook_stages_inherit_full_access_for_all_roles() {
+    let alpha = provider();
+    for _ in 0..3 {
+        alpha.queue_turn(MockTurnScript::default());
+    }
+    let rig = Rig::new(alpha.clone(), RuntimeConfig::default()).await;
+    let mode = rig
+        .submit(
+            "set-orchestrator-mode",
+            Command::ThreadSetTeamMode(ThreadSetTeamModeParams {
+                thread_id: rig.thread_id.clone(),
+                mode: ThreadTeamMode::Orchestrator,
+            }),
+        )
+        .await;
+    assert_eq!(mode.status, CommandStatus::Accepted, "{mode:?}");
+
+    let response = rig
+        .submit(
+            "start-full-access-feature-flow",
+            Command::AgentTeamPlaybookRunStart(AgentTeamPlaybookRunStartParams {
+                thread_id: rig.thread_id.clone(),
+                playbook_id: "feature-flow".to_owned(),
+                parent_turn_id: None,
+                goal: Some("ship with full access".to_owned()),
+                permission_mode: Some(PermissionMode::FullAccess),
+            }),
+        )
+        .await;
+    assert_eq!(
+        response.status,
+        CommandStatus::Accepted,
+        "{:?}",
+        response.error
+    );
+    let started: AgentTeamPlaybookRunStartResult =
+        serde_json::from_value(response.data).expect("start result");
+    let run_id = started.run.playbook_run_id.clone();
+    let stored_thread = rig
+        .storage
+        .get_thread(&rig.thread_id)
+        .await
+        .expect("thread lookup")
+        .expect("thread");
+    assert_eq!(stored_thread.permission_mode, PermissionMode::FullAccess);
+
+    rig.wait_worker_count(1).await;
+    let scout_id = rig
+        .workers()
+        .await
+        .into_iter()
+        .find(|worker| worker.agent_id.as_deref() == Some("scout"))
+        .expect("research scout")
+        .worker_id;
+    rig.wait_worker_terminal(&scout_id).await;
+    rig.wait_run(&run_id, |run| {
+        run.status == AgentTeamPlaybookRunStatus::WaitingGate && run.current_stage_index == 1
+    })
+    .await;
+
+    let advanced = rig
+        .submit(
+            "confirm-plan",
+            Command::AgentTeamPlaybookRunAdvance(AgentTeamPlaybookRunAdvanceParams {
+                thread_id: rig.thread_id.clone(),
+                playbook_run_id: run_id.clone(),
+                note: None,
+            }),
+        )
+        .await;
+    assert_eq!(
+        advanced.status,
+        CommandStatus::Accepted,
+        "{:?}",
+        advanced.error
+    );
+    rig.wait_worker_count(2).await;
+    let implementer_id = rig
+        .workers()
+        .await
+        .into_iter()
+        .find(|worker| worker.agent_id.as_deref() == Some("implementer"))
+        .expect("implementer worker")
+        .worker_id;
+    rig.wait_worker_terminal(&implementer_id).await;
+
+    rig.wait_worker_count(3).await;
+    rig.wait_run(&run_id, |run| {
+        run.status == AgentTeamPlaybookRunStatus::WaitingGate && run.current_stage_index == 4
+    })
+    .await;
+    let workers = rig.workers().await;
+    let reviewer = workers
+        .iter()
+        .find(|worker| worker.agent_id.as_deref() == Some("reviewer"))
+        .expect("reviewer worker");
+    rig.wait_worker_terminal(&reviewer.worker_id).await;
+
+    for worker in &workers {
+        assert_eq!(
+            worker.permission_policy,
+            AgentTeamPermissionPolicy::FullAccess,
+            "{} stage worker must inherit full_access",
+            worker.agent_id.as_deref().unwrap_or("unknown")
+        );
+    }
+    assert!(
+        wait_until(|| {
+            let alpha = alpha.clone();
+            async move { alpha.contexts().len() >= 3 }
+        })
+        .await,
+        "all stage turn contexts recorded"
+    );
+    let contexts = alpha.contexts();
+    for worker in &workers {
+        let context = contexts
+            .iter()
+            .find(|context| context.turn_id == worker.worker_id)
+            .expect("stage worker context");
+        assert_eq!(
+            context.permission_mode,
+            PermissionMode::FullAccess,
+            "{} worker turn must use FullAccess",
+            worker.agent_id.as_deref().unwrap_or("unknown")
+        );
+    }
+    rig.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn leader_mcp_playbook_start_cannot_downgrade_full_access_thread() {
+    let alpha = provider();
+    alpha.queue_turn(MockTurnScript::default());
+    let rig = Rig::new(alpha.clone(), RuntimeConfig::default()).await;
+    rig.storage
+        .execute_write(&format!(
+            "UPDATE proj_threads SET permission_mode = 'full_access' WHERE thread_id = '{}'",
+            rig.thread_id
+        ))
+        .await
+        .expect("set thread full access");
+
+    let response = rig
+        .submit(
+            "start-supervised-playbook-on-full-access",
+            Command::AgentTeamPlaybookRunStart(AgentTeamPlaybookRunStartParams {
+                thread_id: rig.thread_id.clone(),
+                playbook_id: "feature-flow".to_owned(),
+                parent_turn_id: None,
+                goal: Some("attempt downgrade".to_owned()),
+                permission_mode: Some(PermissionMode::Supervised),
+            }),
+        )
+        .await;
+    assert_eq!(
+        response.status,
+        CommandStatus::Accepted,
+        "{:?}",
+        response.error
+    );
+    let stored_thread = rig
+        .storage
+        .get_thread(&rig.thread_id)
+        .await
+        .expect("thread lookup")
+        .expect("thread");
+    assert_eq!(
+        stored_thread.permission_mode,
+        PermissionMode::FullAccess,
+        "a Leader MCP playbook start must not downgrade a FullAccess thread"
+    );
+
+    rig.wait_worker_count(1).await;
+    let workers = rig.workers().await;
+    let scout = workers.first().expect("research scout");
+    assert_eq!(
+        scout.permission_policy,
+        AgentTeamPermissionPolicy::FullAccess
+    );
+    rig.wait_worker_terminal(&scout.worker_id).await;
+    assert!(
+        wait_until(|| {
+            let alpha = alpha.clone();
+            let worker_id = scout.worker_id.clone();
+            async move {
+                alpha
+                    .contexts()
+                    .iter()
+                    .any(|context| context.turn_id == worker_id)
+            }
+        })
+        .await,
+        "scout context recorded"
+    );
+    let context = alpha
+        .contexts()
+        .into_iter()
+        .find(|context| context.turn_id == scout.worker_id)
+        .expect("scout context");
+    assert_eq!(context.permission_mode, PermissionMode::FullAccess);
     rig.handle.shutdown().await;
 }
 

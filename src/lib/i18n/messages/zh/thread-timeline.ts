@@ -415,6 +415,8 @@ export const zhThreadTimeline: Record<string, string> = {
     "无法将线程切换为 Orchestrator 模式。",
   "Merged {count} directions and passed verification":
     "已合入 {count} 个业务方向并通过验证",
+  "Completed delivery and passed verification": "已完成交付并通过验证",
+  "Merged 1 direction and passed verification": "已合入 1 个业务方向并通过验证",
   "Final delivery": "最终交付",
   "Rework R{current}/{limit}": "返工 R{current}/{limit}",
   "Rework {current}/{limit}": "返工 {current}/{limit}",
