@@ -264,6 +264,19 @@ pub fn no_project_thread_directory(data_dir: &Path, thread_id: &str) -> PathBuf 
     no_project_root(data_dir).join(thread_id)
 }
 
+/// Directory under the host data directory that holds one folder per thread's session documents.
+pub const SESSION_DOCUMENTS_DIRECTORY: &str = "session-documents";
+
+/// Root of the temporary session documents under the host data directory.
+pub fn session_documents_root(data_dir: &Path) -> PathBuf {
+    data_dir.join(SESSION_DOCUMENTS_DIRECTORY)
+}
+
+/// Folder one thread owns beneath [`session_documents_root`].
+pub fn session_documents_thread_directory(data_dir: &Path, thread_id: &str) -> PathBuf {
+    session_documents_root(data_dir).join(thread_id)
+}
+
 /// Outcome of a background maintenance pass.
 #[derive(Debug, Clone)]
 pub struct MaintenanceReport {

@@ -290,6 +290,7 @@ const RESULT_DTO_METHODS: &[&str] = &[
     "agent_team_policy_update",
     "thread_artifact_list",
     "thread_artifact_upsert",
+    "thread_artifact_save_document",
     "thread_artifact_set_pinned",
     "thread_artifact_delete",
     "agent_team_playbook_list",

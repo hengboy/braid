@@ -4,19 +4,23 @@ import type {
   ThreadArtifact,
   ThreadArtifactKind,
   ThreadArtifactSource,
-  ToolCallProgress,
   ToolFileChange,
   Turn,
-  TurnHotSnapshot,
 } from "@braid/protocol-ts";
+import { splitCompletionReport } from "@/components/agentic/completion-report";
+import { parseMarkdownDocument } from "@/components/agentic/markdown-document";
+import {
+  buildSessionChangedFilesIndex,
+  turnHasImplementationChanges,
+} from "./session-changes";
 
 /**
  * One artifact row shown in the Session Context panel.
  *
- * `path` and `updatedAt` stay the stable display keys for auto-derived
- * documents, while persisted `ThreadArtifact` rows add their badge kind,
- * handoff pin and origin metadata. Persisted rows win when both describe the
- * same path.
+ * Only persisted `ThreadArtifact` rows backed by a Markdown document card
+ * (`source === "card_document"`) enter the panel list. `path` and `updatedAt`
+ * stay the stable display keys and newest-first sort inputs, while persisted
+ * rows add their badge kind, handoff pin and origin metadata.
  */
 export type SessionArtifact = {
   /** Absolute or workspace-relative path of the document. */
@@ -66,10 +70,6 @@ const DOCUMENT_EXTENSIONS = new Set([
   "tex",
 ]);
 
-/** First line some providers print when a write created a brand-new file. */
-const CREATED_OUTPUT_PATTERN =
-  /(?:^|\n)(?:Created file successfully:|File created successfully at:)\s*([^\n]+?)\s*(?:\n|$)/;
-
 /** Basename of one path. */
 export function artifactBaseName(path: string): string {
   const normalized = path.replace(/\\/g, "/");
@@ -114,20 +114,29 @@ export function classifySessionArtifact(
   const base = artifactBaseName(normalized);
   if (
     /(^|[/_.-])plans?([/_.-]|$)/.test(normalized) ||
-    /(^|[_.-])plans?([_.-]|$)/.test(base)
+    /(^|[_.-])plans?([_.-]|$)/.test(base) ||
+    normalized.includes("方案") ||
+    normalized.includes("计划")
   ) {
     return "plan";
   }
   if (
     /(^|[/_.-])specs?([/_.-]|$)/.test(normalized) ||
     /(^|[_.-])specs?([_.-]|$)/.test(base) ||
-    /(^|[_.-])requirements?([_.-]|$)/.test(base)
+    /(^|[_.-])requirements?([_.-]|$)/.test(base) ||
+    normalized.includes("规范") ||
+    normalized.includes("需求") ||
+    normalized.includes("手册") ||
+    normalized.includes("指南") ||
+    normalized.includes("设计文档") ||
+    normalized.includes("技术文档")
   ) {
     return "spec";
   }
   if (
     /(^|[/_.-])reports?([/_.-]|$)/.test(normalized) ||
-    /(^|[_.-])reports?([_.-]|$)/.test(base)
+    /(^|[_.-])reports?([_.-]|$)/.test(base) ||
+    normalized.includes("报告")
   ) {
     return "report";
   }
@@ -231,24 +240,6 @@ function documentArtifactPath(
   return path;
 }
 
-/** The path a provider names when its completed write created a new file. */
-function createdPathFromOutput(tool: ToolCallProgress): string | null {
-  const match = tool.output_preview?.match(CREATED_OUTPUT_PATTERN);
-  return match?.[1]?.trim() || null;
-}
-
-/** The completion time of one tool write, falling back to its owning turn. */
-function writeTime(tool: ToolCallProgress, turn: Turn | null): number {
-  const toolTime = tool.finished_at ?? tool.started_at;
-  if (toolTime != null) {
-    return toolTime;
-  }
-  if (!turn) {
-    return 0;
-  }
-  return turn.finished_at ?? turn.started_at ?? turn.created_at;
-}
-
 /** Records one artifact, keeping the greatest write time per path. */
 function recordArtifact(
   into: Map<string, SessionArtifact>,
@@ -276,53 +267,6 @@ function recordArtifact(
   }
 }
 
-/**
- * Records every document newly created by the completed `file_change` tools in
- * `tools`, keeping the greatest write time per path.
- */
-function collectArtifacts(
-  tools: readonly ToolCallProgress[],
-  turn: Turn | null,
-  into: Map<string, SessionArtifact>,
-  sessionRoot?: string | null,
-  source: ThreadArtifactSource = "main_session",
-): void {
-  for (const tool of tools) {
-    if (tool.category !== "file_change" || tool.status !== "completed") {
-      continue;
-    }
-    const updatedAt = writeTime(tool, turn);
-    const createdFromOutput = createdPathFromOutput(tool);
-    const files = (tool.metadata?.files ?? []).filter(
-      (file) => file.path?.trim().length > 0,
-    );
-    if (files.length > 0) {
-      for (const file of files) {
-        const isNew =
-          file.is_new === true ||
-          (file.is_new == null && createdFromOutput !== null);
-        if (!isNew) {
-          continue;
-        }
-        const path = documentArtifactPath(
-          file.path.trim() || createdFromOutput || "",
-          sessionRoot,
-        );
-        if (path) {
-          recordArtifact(into, path, updatedAt, { source });
-        }
-      }
-      continue;
-    }
-    if (createdFromOutput) {
-      const path = documentArtifactPath(createdFromOutput, sessionRoot);
-      if (path) {
-        recordArtifact(into, path, updatedAt, { source });
-      }
-    }
-  }
-}
-
 /** Records new documents reported as changed files of a child run/worker. */
 function collectChangedFileDocuments(
   files: readonly ToolFileChange[] | undefined,
@@ -343,55 +287,101 @@ function collectChangedFileDocuments(
   }
 }
 
-/**
- * The documents the selected conversation newly created, newest first,
- * whether they came from a persisted turn, the live hot buffer, a native
- * subagent run or an Agent Worker. Only completed `file_change` tools and
- * reported `changed_files` that created a new document count; ordinary code
- * edits never enter the list. Workspace documents such as Spec and Plan files
- * are included alongside out-of-workspace documents.
- */
-export function latestSessionArtifacts(
-  turns: readonly Turn[],
-  hot?: Pick<TurnHotSnapshot, "active_tools"> | null,
-  sessionRoot?: string | null,
-  subagents?: readonly SubagentSummary[],
-  workers?: readonly AgentTeamWorkerSummary[],
-): SessionArtifact[] {
-  const byPath = new Map<string, SessionArtifact>();
-  if (hot) {
-    collectArtifacts(
-      hot.active_tools,
-      null,
-      byPath,
-      sessionRoot,
-      "main_session",
-    );
+/** One card-formatted Markdown document extracted from a persisted turn. */
+export type CardDocument = {
+  turnId: string;
+  title: string;
+  markdown: string;
+  kind: Exclude<ThreadArtifactKind, "unknown">;
+  updatedAt: number;
+};
+
+/** The last non-empty assistant reply of one persisted turn, if any. */
+function finalAssistantReply(turn: Turn): string | null {
+  if (turn.items && turn.items.length > 0) {
+    for (let index = turn.items.length - 1; index >= 0; index -= 1) {
+      const item = turn.items[index];
+      if (item?.kind !== "assistant_text") {
+        continue;
+      }
+      const text = item.text ?? "";
+      if (text.trim()) {
+        return text;
+      }
+    }
   }
+  const fallback = turn.assistant_message ?? "";
+  return fallback.trim() ? fallback : null;
+}
+
+/**
+ * Formal Markdown document cards rendered by the conversation's completed
+ * assistant replies. A reply qualifies through `parseMarkdownDocument`, and an
+ * implementation turn whose final reply renders as the enhanced structured
+ * completion report is excluded exactly as the timeline excludes it. Rolled-back
+ * turns never produce a card document.
+ */
+export function collectCardDocuments(
+  turns: readonly Turn[],
+  subagents: readonly SubagentSummary[] = [],
+): CardDocument[] {
+  const index = buildSessionChangedFilesIndex({ turns, subagents });
+  const documents: CardDocument[] = [];
   for (const turn of turns) {
     if (turn.rolled_back_at != null) {
       continue;
     }
-    collectArtifacts(
-      turn.tool_calls ?? [],
-      turn,
-      byPath,
-      sessionRoot,
-      "main_session",
-    );
+    const text = finalAssistantReply(turn);
+    if (!text) {
+      continue;
+    }
+    if (
+      turnHasImplementationChanges(turn, index, subagents) &&
+      splitCompletionReport(text).report !== null
+    ) {
+      continue;
+    }
+    const model = parseMarkdownDocument(text);
+    if (!model) {
+      continue;
+    }
+    documents.push({
+      turnId: turn.turn_id,
+      title: model.title,
+      markdown: model.rawMarkdown,
+      kind: classifySessionArtifact(model.title),
+      updatedAt: turn.finished_at ?? turn.started_at ?? turn.created_at,
+    });
   }
-  for (const run of subagents ?? []) {
-    const updatedAt = run.finished_at ?? run.started_at;
-    collectChangedFileDocuments(
-      run.changed_files,
-      updatedAt,
-      byPath,
-      sessionRoot,
-      "main_session",
-      null,
-    );
-  }
-  for (const worker of workers ?? []) {
+  return documents;
+}
+
+/**
+ * Panel artifacts from persisted `ThreadArtifact` rows: only rows whose source
+ * is `card_document` enter the Session Context document list, sorted pinned
+ * first, then newest update, then path. Historical `workspace`,
+ * `main_session` and `agent_worker` rows stay out.
+ */
+export function cardDocumentSessionArtifacts(
+  persisted: readonly ThreadArtifact[] = [],
+): SessionArtifact[] {
+  return persisted
+    .filter((artifact) => artifact.source === "card_document")
+    .map(fromPersistedArtifact)
+    .sort(compareSessionArtifacts);
+}
+
+/**
+ * Worker-only derived document rows for the Agent Team worker row Pin action.
+ * These rows never enter the Session Context document list; the worker row
+ * persists one through `thread_artifact_upsert` with source `agent_worker`.
+ */
+export function latestWorkerArtifacts(
+  workers: readonly AgentTeamWorkerSummary[],
+  sessionRoot?: string | null,
+): SessionArtifact[] {
+  const byPath = new Map<string, SessionArtifact>();
+  for (const worker of workers) {
     const updatedAt =
       worker.finished_at ?? worker.started_at ?? worker.created_at;
     collectChangedFileDocuments(
@@ -420,18 +410,10 @@ function sameArtifactPath(left: string, right: string): boolean {
   );
 }
 
-function fromPersistedArtifact(
-  artifact: ThreadArtifact,
-  derivedPath?: string,
-  derivedUpdatedAt?: number,
-): SessionArtifact {
+function fromPersistedArtifact(artifact: ThreadArtifact): SessionArtifact {
   return {
-    path: artifact.path || derivedPath || artifact.title,
-    updatedAt: Math.max(
-      artifact.updated_at ?? 0,
-      derivedUpdatedAt ?? 0,
-      artifact.created_at ?? 0,
-    ),
+    path: artifact.path || artifact.title,
+    updatedAt: Math.max(artifact.updated_at ?? 0, artifact.created_at ?? 0),
     id: artifact.artifact_id,
     title: artifact.title.trim() || artifactBaseName(artifact.path),
     kind: artifact.kind,
@@ -441,45 +423,6 @@ function fromPersistedArtifact(
     artifact,
     derived: false,
   };
-}
-
-/**
- * Merges auto-derived documents with persisted `ThreadArtifact` rows. A
- * persisted row always wins for the same path so its badge, pin and identity
- * survive refreshes; pinned rows sort first, then newest writes.
- */
-export function mergeSessionArtifacts(
-  derived: readonly SessionArtifact[],
-  persisted: readonly ThreadArtifact[] = [],
-): SessionArtifact[] {
-  const merged: SessionArtifact[] = derived.map((row) => ({
-    ...row,
-    id: row.id ?? `derived:${row.path}`,
-    title: row.title ?? artifactBaseName(row.path),
-    kind: row.kind ?? classifySessionArtifact(row.path),
-    source: row.source ?? "main_session",
-    pinned: row.pinned === true,
-    sourceWorkerId: row.sourceWorkerId ?? null,
-    derived: row.derived !== false,
-  }));
-  for (const artifact of persisted) {
-    const index = merged.findIndex(
-      (row) =>
-        row.artifact?.artifact_id === artifact.artifact_id ||
-        sameArtifactPath(row.path, artifact.path),
-    );
-    if (index >= 0) {
-      const existing = merged[index];
-      merged[index] = fromPersistedArtifact(
-        artifact,
-        existing.path,
-        existing.updatedAt,
-      );
-    } else {
-      merged.push(fromPersistedArtifact(artifact));
-    }
-  }
-  return merged.sort(compareSessionArtifacts);
 }
 
 function compareSessionArtifacts(

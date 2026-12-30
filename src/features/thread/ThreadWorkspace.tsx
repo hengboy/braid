@@ -93,9 +93,10 @@ import { SessionContextPanel } from "./SessionContextPanel";
 import { SubagentPanel } from "./SubagentPanel";
 import {
   artifactBaseName,
+  cardDocumentSessionArtifacts,
   classifySessionArtifact,
-  latestSessionArtifacts,
-  mergeSessionArtifacts,
+  collectCardDocuments,
+  latestWorkerArtifacts,
   type SessionArtifact,
   sameSessionArtifactPath,
 } from "./session-artifacts";
@@ -1150,7 +1151,7 @@ export function ThreadWorkspace({
     [turns, queuedTurns],
   );
 
-  /** The conversation's markdown deliverables, newest first. */
+  /** Project root path used to resolve worker changed-file documents. */
   const projectRootPath = useMemo(
     () =>
       projectId && projectId !== NO_PROJECT_ID
@@ -1163,25 +1164,66 @@ export function ThreadWorkspace({
     const root = workspace?.worktree_path?.trim() || projectRootPath?.trim();
     return root || null;
   }, [workspace?.worktree_path, projectRootPath]);
-  const derivedSessionArtifacts = useMemo(
-    () =>
-      latestSessionArtifacts(
-        turns,
-        hotToolsSnapshot,
-        sessionWorkingRoot,
-        subagents,
-        agentTeamWorkers,
-      ),
-    [turns, hotToolsSnapshot, sessionWorkingRoot, subagents, agentTeamWorkers],
+  const cardDocuments = useMemo(
+    () => collectCardDocuments(turns, subagents),
+    [turns, subagents],
   );
+  /** Card document content already dispatched from this thread's turns. */
+  const savedCardDocumentsRef = useRef<Record<string, Record<string, string>>>(
+    {},
+  );
+  // Card-formatted replies are auto-temp-saved through the host; the host emits
+  // `thread_artifact_updated` so there is no optimistic row. Unchanged content
+  // is never re-sent, a failed send retries, and changed content sends again.
+  useEffect(() => {
+    if (!threadId || hiddenSpace || cardDocuments.length === 0) {
+      return;
+    }
+    const savedByThread = savedCardDocumentsRef.current;
+    const sentForThread = savedByThread[threadId] ?? {};
+    savedByThread[threadId] = sentForThread;
+    for (const document of cardDocuments) {
+      if (sentForThread[document.turnId] === document.markdown) {
+        continue;
+      }
+      sentForThread[document.turnId] = document.markdown;
+      const forget = () => {
+        const sent = savedByThread[threadId];
+        if (sent && sent[document.turnId] === document.markdown) {
+          delete sent[document.turnId];
+        }
+      };
+      void (async () => {
+        try {
+          const result = await onCommand({
+            method: "thread_artifact_save_document",
+            thread_id: threadId,
+            turn_id: document.turnId,
+            title: document.title,
+            kind: document.kind,
+            markdown: document.markdown,
+          });
+          if (isRejectedCommandResult(result)) {
+            forget();
+          }
+        } catch {
+          forget();
+        }
+      })();
+    }
+  }, [cardDocuments, hiddenSpace, onCommand, threadId]);
   const sessionArtifacts = useMemo(
-    () => mergeSessionArtifacts(derivedSessionArtifacts, threadArtifacts),
-    [derivedSessionArtifacts, threadArtifacts],
+    () => cardDocumentSessionArtifacts(threadArtifacts),
+    [threadArtifacts],
+  );
+  const workerDocumentArtifacts = useMemo(
+    () => latestWorkerArtifacts(agentTeamWorkers, sessionWorkingRoot),
+    [agentTeamWorkers, sessionWorkingRoot],
   );
   const workerArtifacts = useMemo(() => {
     const byWorker: Record<string, SessionArtifact | undefined> = {};
     for (const worker of agentTeamWorkers) {
-      const match = sessionArtifacts.find(
+      const match = workerDocumentArtifacts.find(
         (artifact) =>
           artifact.sourceWorkerId === worker.worker_id ||
           (worker.changed_files ?? []).some(
@@ -1190,12 +1232,38 @@ export function ThreadWorkspace({
               sameSessionArtifactPath(file.path, artifact.path),
           ),
       );
-      if (match) {
-        byWorker[worker.worker_id] = match;
+      if (!match) {
+        continue;
       }
+      // Overlay the matching persisted row so the worker row Pin reflects the
+      // stored pin and toggles it through `thread_artifact_set_pinned`.
+      const persistedMatches = threadArtifacts.filter((artifact) =>
+        sameSessionArtifactPath(artifact.path, match.path),
+      );
+      const persisted =
+        persistedMatches.find(
+          (artifact) => artifact.source === "agent_worker",
+        ) ?? persistedMatches[0];
+      byWorker[worker.worker_id] = persisted
+        ? {
+            ...match,
+            id: persisted.artifact_id,
+            title: persisted.title.trim() || match.title,
+            kind: persisted.kind,
+            source: persisted.source,
+            sourceWorkerId: persisted.source_worker_id ?? match.sourceWorkerId,
+            pinned: persisted.pinned === true,
+            updatedAt: Math.max(
+              persisted.updated_at ?? 0,
+              persisted.created_at ?? 0,
+            ),
+            artifact: persisted,
+            derived: false,
+          }
+        : match;
     }
     return byWorker;
-  }, [agentTeamWorkers, sessionArtifacts]);
+  }, [agentTeamWorkers, threadArtifacts, workerDocumentArtifacts]);
 
   /** Pending questions answer from the panel above the composer only. */
   const pendingQuestions = parentApprovals.filter(
@@ -1935,7 +2003,7 @@ export function ThreadWorkspace({
       path: artifact.path,
       title: artifact.title ?? artifactBaseName(artifact.path),
       kind: artifact.kind ?? classifySessionArtifact(artifact.path),
-      source: artifact.source ?? "main_session",
+      source: artifact.source ?? "card_document",
       source_worker_id: artifact.sourceWorkerId ?? null,
       pinned,
     });

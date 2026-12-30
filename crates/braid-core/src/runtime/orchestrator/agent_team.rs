@@ -6,6 +6,7 @@ use braid_protocol::agent_team::{
     AgentTeamWorkerDecisionStatus, AgentTeamWorkerEvent, AgentTeamWorkerEventKind,
     AgentTeamWorkerItem, AgentTeamWorkerItemKind, AgentTeamWorkerStatus, AgentTeamWorkerSummary,
     AgentTeamWorkerTurn, AgentTeamWorkerTurnDelta, AgentTeamWorktreeMergeState,
+    ThreadArtifactSource,
 };
 use braid_protocol::domain::{
     Approval, ApprovalDecision, ApprovalKind, ApprovalOutcome, ApprovalRequest, ApprovalStatus,
@@ -23,8 +24,9 @@ use braid_protocol::rpc::{
     AgentTeamWorkerSpawnResult, AgentTeamWorkerSpawnTarget, AgentTeamWorkerSteerParams,
     AgentTeamWorktreeDiscardParams, AgentTeamWorktreeMergeParams, AgentTeamWorktreeMergeResult,
     MessageSubmitParams, ThreadArtifactDeleteParams, ThreadArtifactDeleteResult,
-    ThreadArtifactListParams, ThreadArtifactListResult, ThreadArtifactSetPinnedParams,
-    ThreadArtifactSetPinnedResult, ThreadArtifactUpsertParams, ThreadArtifactUpsertResult,
+    ThreadArtifactListParams, ThreadArtifactListResult, ThreadArtifactSaveDocumentParams,
+    ThreadArtifactSetPinnedParams, ThreadArtifactSetPinnedResult, ThreadArtifactUpsertParams,
+    ThreadArtifactUpsertResult,
 };
 
 use super::*;
@@ -171,6 +173,28 @@ fn validate_optional_non_empty<'a>(
             }
         }
     }
+}
+
+/// Whether one identifier can safely name a file or directory component.
+fn is_safe_file_component(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+}
+
+/// Atomically write one session document, replacing an existing file at `path`.
+async fn write_session_document(path: &std::path::Path, markdown: &str) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    let temporary = path.with_extension(format!("md.tmp-{}", uuid::Uuid::now_v7()));
+    tokio::fs::write(&temporary, markdown).await?;
+    if let Err(error) = tokio::fs::rename(&temporary, path).await {
+        let _ = tokio::fs::remove_file(&temporary).await;
+        return Err(error);
+    }
+    Ok(())
 }
 
 /// Persist a caller-selected Main Session permission mode on the thread when it changed.
@@ -3146,6 +3170,107 @@ impl Actor {
             source: params.source,
             source_worker_id: params.source_worker_id.as_deref(),
             pinned: params.pinned,
+        };
+        let artifact = match crate::storage::artifacts::upsert_thread_artifact_on(
+            transaction,
+            &params.thread_id,
+            &input,
+            now,
+        )
+        .await
+        {
+            Ok(artifact) => artifact,
+            Err(CoreError::InvalidInput(message)) => {
+                return Ok(Outcome::rejected_with(
+                    &params.thread_id,
+                    ErrorCode::InvalidRequest,
+                    message,
+                ));
+            }
+            Err(CoreError::NotFound) => {
+                return Ok(Outcome::rejected_with(
+                    &params.thread_id,
+                    ErrorCode::NotFound,
+                    format!("thread `{}` not found", params.thread_id),
+                ));
+            }
+            Err(error) => return Err(error),
+        };
+        let mut outcome = Outcome::accepted(&params.thread_id);
+        outcome.events.push((
+            "thread_artifact_updated",
+            ServerEvent::ThreadArtifactUpdated {
+                artifact: artifact.clone(),
+            },
+        ));
+        outcome.data = serde_json::to_value(ThreadArtifactUpsertResult { artifact })?;
+        Ok(outcome)
+    }
+
+    /// Save one card-formatted Markdown document under the host data directory and upsert its
+    /// thread artifact, preserving an existing artifact's pinned flag.
+    pub(super) async fn plan_thread_artifact_save_document(
+        &self,
+        transaction: &mut Transaction<'_, Sqlite>,
+        params: ThreadArtifactSaveDocumentParams,
+        now: i64,
+    ) -> Result<Outcome, CoreError> {
+        if load_thread(transaction, &params.thread_id).await?.is_none() {
+            return Ok(Outcome::rejected_with(
+                &params.thread_id,
+                ErrorCode::NotFound,
+                format!("thread `{}` not found", params.thread_id),
+            ));
+        }
+        if params.title.trim().is_empty() {
+            return Ok(Outcome::rejected_with(
+                &params.thread_id,
+                ErrorCode::InvalidRequest,
+                "thread artifact title must not be empty",
+            ));
+        }
+        if params.markdown.trim().is_empty() {
+            return Ok(Outcome::rejected_with(
+                &params.thread_id,
+                ErrorCode::InvalidRequest,
+                "session document markdown must not be empty",
+            ));
+        }
+        if !is_safe_file_component(&params.turn_id) {
+            return Ok(Outcome::rejected_with(
+                &params.thread_id,
+                ErrorCode::InvalidRequest,
+                "turn_id must contain only letters, digits, `_` or `-`",
+            ));
+        }
+        let path = crate::storage::session_documents_thread_directory(
+            self.storage.data_dir(),
+            &params.thread_id,
+        )
+        .join(format!("{}.md", params.turn_id));
+        if let Err(error) = write_session_document(&path, &params.markdown).await {
+            return Ok(Outcome::rejected_with(
+                &params.thread_id,
+                ErrorCode::Internal,
+                format!("could not save session document: {error}"),
+            ));
+        }
+        let path_text = path.to_string_lossy().into_owned();
+        let existing_pinned: Option<i64> = sqlx::query_scalar(
+            "SELECT pinned FROM proj_thread_artifacts WHERE thread_id = ? AND path = ?",
+        )
+        .bind(&params.thread_id)
+        .bind(&path_text)
+        .fetch_optional(&mut **transaction)
+        .await?;
+        let input = crate::storage::ThreadArtifactUpsert {
+            artifact_id: None,
+            path: &path_text,
+            title: &params.title,
+            kind: params.kind,
+            source: ThreadArtifactSource::CardDocument,
+            source_worker_id: None,
+            pinned: existing_pinned.is_some_and(|pinned| pinned != 0),
         };
         let artifact = match crate::storage::artifacts::upsert_thread_artifact_on(
             transaction,

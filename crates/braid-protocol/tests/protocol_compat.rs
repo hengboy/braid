@@ -3953,6 +3953,51 @@ fn thread_artifact_round_trips_as_generic_thread_domain_type() {
 }
 
 #[test]
+fn card_document_source_and_save_document_command_round_trip() {
+    let artifact: braid_protocol::ThreadArtifact = serde_json::from_value(json!({
+        "artifact_id": "artifact-card",
+        "thread_id": "thread-1",
+        "path": "/tmp/data/session-documents/thread-1/turn-1.md",
+        "title": "Card",
+        "kind": "doc",
+        "source": "card_document",
+        "pinned": false,
+        "created_at": 1,
+        "updated_at": 2
+    }))
+    .unwrap();
+    assert_eq!(
+        artifact.source,
+        braid_protocol::ThreadArtifactSource::CardDocument
+    );
+    assert_eq!(
+        serde_json::to_value(&artifact).unwrap()["source"],
+        json!("card_document")
+    );
+
+    let command: Command = serde_json::from_value(json!({
+        "method": "thread_artifact_save_document",
+        "thread_id": "thread-1",
+        "turn_id": "turn-1",
+        "title": "Card",
+        "kind": "doc",
+        "markdown": "# Card\n\nBody"
+    }))
+    .unwrap();
+    match &command {
+        Command::ThreadArtifactSaveDocument(params) => {
+            assert_eq!(params.thread_id, "thread-1");
+            assert_eq!(params.turn_id, "turn-1");
+            assert_eq!(params.markdown, "# Card\n\nBody");
+        }
+        other => panic!("expected thread_artifact_save_document, got {other:?}"),
+    }
+    let value = serde_json::to_value(&command).unwrap();
+    assert_eq!(value["method"], json!("thread_artifact_save_document"));
+    assert_eq!(value["turn_id"], json!("turn-1"));
+}
+
+#[test]
 fn agent_team_playbook_run_and_events_round_trip() {
     let definition: braid_protocol::AgentTeamPlaybookDefinition = serde_json::from_value(json!({
         "playbook_id": "feature-flow",

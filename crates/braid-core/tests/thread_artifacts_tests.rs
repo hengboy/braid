@@ -1,12 +1,22 @@
 //! Integration tests for generic persisted thread artifacts.
 
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
+use braid_core::blob_store::BlobStore;
 use braid_core::error::CoreError;
+use braid_core::ports::ProviderRegistry;
+use braid_core::runtime::{Runtime, RuntimeConfig, RuntimeHandle};
 use braid_core::storage::{Storage, StorageConfig, ThreadArtifactUpsert};
+use braid_core::testing::MockRegistry;
 use braid_protocol::agent_team::{ThreadArtifactKind, ThreadArtifactSource};
-use braid_protocol::domain::WorkspaceKind;
+use braid_protocol::domain::{ServerEvent, WorkspaceKind};
+use braid_protocol::error::ErrorCode;
+use braid_protocol::rpc::{
+    Command, CommandEnvelope, CommandResponse, CommandStatus, ThreadArtifactSaveDocumentParams,
+    ThreadArtifactUpsertResult,
+};
 
 async fn open_storage(dir: &Path) -> Storage {
     Storage::open(StorageConfig {
@@ -406,4 +416,195 @@ async fn thread_artifacts_upsert_by_path_explicit_id_pin_and_delete() {
             .len(),
         1
     );
+}
+
+async fn spawn_runtime(storage: &Storage, dir: &Path) -> RuntimeHandle {
+    let registry: Arc<dyn ProviderRegistry> = Arc::new(MockRegistry::new(Vec::new()));
+    let blobs = BlobStore::new(dir.join("blobs"));
+    Runtime::spawn(storage.clone(), registry, blobs, RuntimeConfig::default())
+        .await
+        .expect("runtime should spawn")
+}
+
+async fn submit_command(handle: &RuntimeHandle, id: &str, command: Command) -> CommandResponse {
+    handle
+        .submit(CommandEnvelope {
+            command_id: id.to_owned(),
+            command,
+        })
+        .await
+        .expect("runtime should answer")
+}
+
+fn save_document_command(thread_id: &str, turn_id: &str, title: &str, markdown: &str) -> Command {
+    Command::ThreadArtifactSaveDocument(ThreadArtifactSaveDocumentParams {
+        thread_id: thread_id.to_owned(),
+        turn_id: turn_id.to_owned(),
+        title: title.to_owned(),
+        kind: ThreadArtifactKind::Doc,
+        markdown: markdown.to_owned(),
+    })
+}
+
+#[tokio::test]
+async fn card_document_save_writes_temp_file_preserves_pin_and_cleans_on_delete() {
+    let temp = tempfile::tempdir().expect("tempdir should exist");
+    let storage = open_storage(temp.path()).await;
+    seed_project_and_threads(
+        &storage,
+        "/tmp/braid-card-documents",
+        &["t-doc-1", "t-doc-2"],
+    )
+    .await;
+    let handle = spawn_runtime(&storage, temp.path()).await;
+    let mut events = handle.events();
+
+    let response = submit_command(
+        &handle,
+        "save-card-1",
+        save_document_command("t-doc-1", "turn-1", "Card", "# Card\n\nBody"),
+    )
+    .await;
+    assert_eq!(response.status, CommandStatus::Accepted);
+    let result: ThreadArtifactUpsertResult =
+        serde_json::from_value(response.data).expect("save result");
+    let artifact = result.artifact;
+    let expected_path = temp
+        .path()
+        .join("session-documents")
+        .join("t-doc-1")
+        .join("turn-1.md");
+    assert_eq!(artifact.path, expected_path.to_string_lossy());
+    assert_eq!(artifact.thread_id, "t-doc-1");
+    assert_eq!(artifact.title, "Card");
+    assert_eq!(artifact.kind, ThreadArtifactKind::Doc);
+    assert_eq!(artifact.source, ThreadArtifactSource::CardDocument);
+    assert_eq!(artifact.source_worker_id, None);
+    assert!(!artifact.pinned);
+    assert_eq!(
+        std::fs::read_to_string(&expected_path).expect("temp document should exist"),
+        "# Card\n\nBody"
+    );
+
+    let mut saw_update = false;
+    for _ in 0..10 {
+        let Ok(Ok(envelope)) = tokio::time::timeout(Duration::from_secs(2), events.recv()).await
+        else {
+            break;
+        };
+        if let ServerEvent::ThreadArtifactUpdated { artifact: emitted } = &envelope.event
+            && emitted.artifact_id == artifact.artifact_id
+        {
+            saw_update = true;
+            break;
+        }
+    }
+    assert!(
+        saw_update,
+        "saving a card must emit thread_artifact_updated"
+    );
+
+    let pinned = storage
+        .set_thread_artifact_pinned("t-doc-1", &artifact.artifact_id, true, 5)
+        .await
+        .expect("pin artifact")
+        .expect("artifact exists");
+    assert!(pinned.pinned);
+
+    let repeated = submit_command(
+        &handle,
+        "save-card-2",
+        save_document_command("t-doc-1", "turn-1", "Card v2", "# Card v2"),
+    )
+    .await;
+    assert_eq!(repeated.status, CommandStatus::Accepted);
+    let repeated: ThreadArtifactUpsertResult =
+        serde_json::from_value(repeated.data).expect("repeated save result");
+    assert_eq!(repeated.artifact.artifact_id, artifact.artifact_id);
+    assert_eq!(repeated.artifact.title, "Card v2");
+    assert!(
+        repeated.artifact.pinned,
+        "repeated save must preserve pinned"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&expected_path).expect("temp document should exist"),
+        "# Card v2"
+    );
+    assert_eq!(
+        storage
+            .list_thread_artifacts("t-doc-1")
+            .await
+            .expect("list artifacts")
+            .len(),
+        1,
+        "repeated save must reuse the artifact row"
+    );
+
+    for (index, turn_id) in ["", "../escape", "turn/1", "turn\\1", "turn id", ".."]
+        .into_iter()
+        .enumerate()
+    {
+        let rejected = submit_command(
+            &handle,
+            &format!("save-invalid-{index}"),
+            save_document_command("t-doc-1", turn_id, "Card", "# Card"),
+        )
+        .await;
+        assert_eq!(rejected.status, CommandStatus::Rejected, "turn `{turn_id}`");
+        assert_eq!(
+            rejected.error.expect("rejection error").code,
+            ErrorCode::InvalidRequest,
+            "turn `{turn_id}`"
+        );
+    }
+    let missing = submit_command(
+        &handle,
+        "save-missing-thread",
+        save_document_command("t-missing", "turn-1", "Card", "# Card"),
+    )
+    .await;
+    assert_eq!(missing.status, CommandStatus::Rejected);
+    assert_eq!(
+        missing.error.expect("missing error").code,
+        ErrorCode::NotFound
+    );
+
+    let sibling = submit_command(
+        &handle,
+        "save-card-sibling",
+        save_document_command("t-doc-2", "turn-1", "Sibling", "# Sibling"),
+    )
+    .await;
+    assert_eq!(sibling.status, CommandStatus::Accepted);
+
+    let deleted = submit_command(
+        &handle,
+        "delete-doc-thread",
+        Command::ThreadDelete {
+            thread_id: "t-doc-1".to_owned(),
+        },
+    )
+    .await;
+    assert_eq!(deleted.status, CommandStatus::Accepted);
+    assert!(!temp.path().join("session-documents/t-doc-1").exists());
+    assert!(temp.path().join("session-documents/t-doc-2").exists());
+
+    let project_id = storage
+        .list_projects()
+        .await
+        .expect("list projects")
+        .into_iter()
+        .next()
+        .expect("seeded project")
+        .project_id;
+    let project_deleted = submit_command(
+        &handle,
+        "delete-doc-project",
+        Command::ProjectDelete {
+            project_id: project_id.clone(),
+        },
+    )
+    .await;
+    assert_eq!(project_deleted.status, CommandStatus::Accepted);
+    assert!(!temp.path().join("session-documents/t-doc-2").exists());
 }

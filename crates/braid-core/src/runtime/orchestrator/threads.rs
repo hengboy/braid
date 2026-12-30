@@ -1084,6 +1084,7 @@ impl Actor {
             .bind(thread_id)
             .execute(&mut **transaction)
             .await?;
+        remove_thread_session_documents(self.storage.data_dir(), thread_id).await;
         let mut outcome = Outcome::accepted(thread_id);
         if !pending_agent_team_approvals.is_empty() {
             outcome.actions.push(Action::ReleaseAgentTeamApprovals {

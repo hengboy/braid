@@ -137,6 +137,12 @@ impl Actor {
         .bind(project_id)
         .fetch_optional(&mut **transaction)
         .await?;
+        let deleted_thread_ids = sqlx::query_scalar::<_, String>(
+            "SELECT thread_id FROM proj_threads WHERE project_id = ? ORDER BY thread_id",
+        )
+        .bind(project_id)
+        .fetch_all(&mut **transaction)
+        .await?;
 
         for statement in [
             "DELETE FROM proj_approvals WHERE thread_id IN \
@@ -158,6 +164,9 @@ impl Actor {
                 .bind(project_id)
                 .execute(&mut **transaction)
                 .await?;
+        }
+        for thread_id in &deleted_thread_ids {
+            remove_thread_session_documents(self.storage.data_dir(), thread_id).await;
         }
 
         let mut outcome =

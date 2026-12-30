@@ -664,7 +664,7 @@ export type ThreadArtifactKind = "spec" | "plan" | "report" | "doc" | "unknown";
 /**
  * Origin that produced one thread artifact.
  */
-export type ThreadArtifactSource = "workspace" | "main_session" | "agent_worker" | "unknown";
+export type ThreadArtifactSource = "workspace" | "main_session" | "agent_worker" | "card_document" | "unknown";
 
 /**
  * Persisted conversation lifecycle state.

@@ -3,8 +3,10 @@
 //! One authenticated request names either a workspace checkout or a registered project root and a
 //! path that is either relative to it or absolute. The path is canonicalized and must still resolve
 //! inside that root, so a relative `..` segment, a symbolic link that escapes, a directory, a device
-//! or a path inside the host data directory is refused before any byte is read. A regular file above
-//! a fixed preview ceiling is refused instead of being streamed or truncated.
+//! or a path inside the host data directory is refused before any byte is read. The sole exception
+//! is a regular file inside the host data directory's `session-documents` subtree, which the
+//! absolute-path preview route serves so saved card documents open in a file tab. A regular file
+//! above a fixed preview ceiling is refused instead of being streamed or truncated.
 //!
 //! A previewable response carries exactly the stored bytes: a raster image keeps its `image/*`
 //! type and a valid UTF-8 file is announced as `text/plain` with an explicit charset. Active markup
@@ -244,7 +246,9 @@ fn requested_path(query: &HashMap<String, String>) -> Result<&str, ApiError> {
 ///
 /// Used by session artifacts that were created outside the conversation's
 /// working directory. The same regular-file ceiling, safe typing and attachment
-/// disposition as confined previews apply, and the host data directory stays
+/// disposition as confined previews apply. Regular files under the host data
+/// directory's `session-documents` subtree stay readable so saved card documents
+/// open in a file tab; every other path under the host data directory stays
 /// unreadable.
 pub(crate) async fn preview_absolute(
     State(state): State<Arc<ServerState>>,
@@ -281,8 +285,9 @@ pub(crate) async fn preview_absolute(
             )
         })?;
     if canonical.starts_with(&data_dir) {
+        let session_docs_root = braid_core::storage::session_documents_root(&data_dir);
         let plan_root = data_dir.join(braid_core::storage::artifacts::AGENT_TEAM_PLAN_DIRECTORY);
-        if !canonical.starts_with(&plan_root) {
+        if !canonical.starts_with(&session_docs_root) && !canonical.starts_with(&plan_root) {
             return Err(forbidden(
                 "the requested path is inside the host data directory",
             ));
