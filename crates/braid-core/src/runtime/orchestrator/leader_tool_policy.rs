@@ -28,18 +28,22 @@ pub(super) fn evaluate_orchestrator_leader_tool_approval(
         .map(|name| normalize_tool_name(name))
         .filter(|name| !name.is_empty())
         .collect();
+    let has_wrapped_mcp_call = normalized.iter().any(|name| is_wrapped_mcp_call_tool(name));
+    let has_command = request
+        .command
+        .as_deref()
+        .is_some_and(|command| !command.trim().is_empty())
+        || payload_has_command(&request.payload, 0);
+    if has_wrapped_mcp_call && has_command {
+        return OrchestratorLeaderToolDecision::AutoDeny;
+    }
     if normalized
         .iter()
         .any(|name| is_agent_team_orchestration_tool(name))
     {
         return OrchestratorLeaderToolDecision::AutoApprove;
     }
-    if request
-        .command
-        .as_deref()
-        .is_some_and(|command| !command.trim().is_empty())
-        || payload_has_command(&request.payload, 0)
-    {
+    if has_command {
         return OrchestratorLeaderToolDecision::AutoDeny;
     }
     let categories: Vec<ToolCallCategory> = names
@@ -87,7 +91,40 @@ fn tool_name_candidates(request: &ApprovalRequest) -> Vec<String> {
         }
     }
     extract_payload_tool_names(&request.payload, &mut names);
+    if names
+        .iter()
+        .map(|name| normalize_tool_name(name))
+        .any(|name| is_wrapped_mcp_call_tool(&name))
+    {
+        extract_wrapped_mcp_tool_names(&request.payload, &mut names);
+    }
     names
+}
+
+fn is_wrapped_mcp_call_tool(normalized: &str) -> bool {
+    normalized == "callmcptool"
+}
+
+fn extract_wrapped_mcp_tool_names(value: &Value, out: &mut Vec<String>) {
+    const PATHS: &[&str] = &[
+        "/toolCall/rawInput/ToolName",
+        "/toolCall/rawInput/toolName",
+        "/toolCall/rawInput/tool_name",
+        "/toolCall/args/ToolName",
+        "/toolCall/args/toolName",
+        "/toolCall/args/tool_name",
+        "/ToolName",
+        "/toolName",
+        "/tool_name",
+    ];
+    for pointer in PATHS {
+        if let Some(Value::String(name)) = value.pointer(pointer) {
+            let trimmed = name.trim();
+            if !trimmed.is_empty() {
+                out.push(trimmed.to_owned());
+            }
+        }
+    }
 }
 
 fn extract_payload_tool_names(value: &Value, out: &mut Vec<String>) {
@@ -399,6 +436,127 @@ mod tests {
                     Some("mcp__braid-browser__browser_act"),
                     None,
                     serde_json::json!({"action": "browser_act", "kind": "click"}),
+                ),
+                OrchestratorLeaderToolDecision::AutoDeny,
+            ),
+            (
+                "antigravity call_mcp_tool wrapping agent_team_wait rawInput",
+                request(
+                    Some("call_mcp_tool"),
+                    None,
+                    serde_json::json!({
+                        "toolCall": {
+                            "name": "call_mcp_tool",
+                            "rawInput": {
+                                "ServerName": "braid-browser",
+                                "ToolName": "agent_team_wait",
+                                "Arguments": {"worker_id": "w1"}
+                            }
+                        }
+                    }),
+                ),
+                OrchestratorLeaderToolDecision::AutoApprove,
+            ),
+            (
+                "antigravity call_mcp_tool wrapping agent_team_workflow_status args",
+                request(
+                    Some("call_mcp_tool"),
+                    None,
+                    serde_json::json!({
+                        "toolCall": {
+                            "name": "call_mcp_tool",
+                            "args": {
+                                "ServerName": "braid-browser",
+                                "ToolName": "agent_team_workflow_status",
+                                "Arguments": {"playbook_run_id": "run1"}
+                            }
+                        }
+                    }),
+                ),
+                OrchestratorLeaderToolDecision::AutoApprove,
+            ),
+            (
+                "antigravity call_mcp_tool wrapping agent_team tool at top level",
+                request(
+                    Some("call_mcp_tool"),
+                    None,
+                    serde_json::json!({
+                        "ServerName": "braid-browser",
+                        "ToolName": "agent_team_spawn",
+                        "Arguments": {}
+                    }),
+                ),
+                OrchestratorLeaderToolDecision::AutoApprove,
+            ),
+            (
+                "antigravity call_mcp_tool wrapping browser_act is denied",
+                request(
+                    Some("call_mcp_tool"),
+                    None,
+                    serde_json::json!({
+                        "toolCall": {
+                            "name": "call_mcp_tool",
+                            "rawInput": {
+                                "ServerName": "braid-browser",
+                                "ToolName": "browser_act",
+                                "Arguments": {"kind": "click"}
+                            }
+                        }
+                    }),
+                ),
+                OrchestratorLeaderToolDecision::AutoDeny,
+            ),
+            (
+                "antigravity call_mcp_tool wrapping browser_navigate is denied",
+                request(
+                    Some("call_mcp_tool"),
+                    None,
+                    serde_json::json!({
+                        "toolCall": {
+                            "name": "call_mcp_tool",
+                            "rawInput": {
+                                "ServerName": "braid-browser",
+                                "ToolName": "browser_navigate",
+                                "Arguments": {"url": "https://example.com"}
+                            }
+                        }
+                    }),
+                ),
+                OrchestratorLeaderToolDecision::AutoDeny,
+            ),
+            (
+                "antigravity call_mcp_tool wrapping unknown tool is denied",
+                request(
+                    Some("call_mcp_tool"),
+                    None,
+                    serde_json::json!({
+                        "toolCall": {
+                            "name": "call_mcp_tool",
+                            "rawInput": {
+                                "ServerName": "braid-browser",
+                                "ToolName": "mystery_tool",
+                                "Arguments": {}
+                            }
+                        }
+                    }),
+                ),
+                OrchestratorLeaderToolDecision::AutoDeny,
+            ),
+            (
+                "antigravity call_mcp_tool carrying a command field is denied",
+                request(
+                    Some("call_mcp_tool"),
+                    None,
+                    serde_json::json!({
+                        "toolCall": {
+                            "name": "call_mcp_tool",
+                            "rawInput": {
+                                "ServerName": "braid-browser",
+                                "ToolName": "agent_team_wait",
+                                "CommandLine": "rm -rf src"
+                            }
+                        }
+                    }),
                 ),
                 OrchestratorLeaderToolDecision::AutoDeny,
             ),

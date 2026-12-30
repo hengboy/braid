@@ -6228,6 +6228,155 @@ async fn orchestrator_leader_auto_approves_agent_team_tool_and_keeps_thread_runn
 }
 
 #[tokio::test]
+async fn orchestrator_leader_auto_approves_wrapped_antigravity_agent_team_tool_and_keeps_thread_running()
+ {
+    let alpha = provider();
+    alpha.queue_turn(MockTurnScript {
+        events: vec![approval_request_event(
+            "req-wrapped-agent-team-tool",
+            ApprovalKind::ToolApproval,
+            Some("call_mcp_tool"),
+            json!({
+                "toolCall": {
+                    "name": "call_mcp_tool",
+                    "rawInput": {
+                        "ServerName": "braid-browser",
+                        "ToolName": "agent_team_wait",
+                        "Arguments": {"worker_id": "w1"}
+                    }
+                }
+            }),
+        )],
+        await_approval: true,
+        hold_until_cancel: true,
+        ..Default::default()
+    });
+    let rig = Rig::new(tempfile::tempdir().expect("tempdir"), vec![alpha.clone()]).await;
+    seed_orchestrator_full_access_thread(&rig).await;
+    let _ = submit_main_message(
+        &rig,
+        "submit-wrapped-agent-team-tool",
+        "wait for the worker",
+    )
+    .await;
+
+    assert!(
+        wait_until(|| {
+            let alpha = alpha.clone();
+            async move { !alpha.approval_decisions().is_empty() }
+        })
+        .await,
+        "provider should receive an automatic approval decision for the wrapped tool"
+    );
+    let decisions = alpha.approval_decisions();
+    assert_eq!(decisions.len(), 1);
+    assert_eq!(decisions[0].outcome, ApprovalOutcome::Approved);
+    let pending = rig
+        .storage
+        .list_pending_approvals(&rig.thread_id)
+        .await
+        .expect("pending approvals");
+    assert!(
+        pending.is_empty(),
+        "auto-approved wrapped leader tool must not create a pending approval card"
+    );
+    let persisted = rig
+        .storage
+        .read_string_column(&format!(
+            "SELECT approval_id FROM proj_approvals WHERE thread_id = '{}'",
+            rig.thread_id
+        ))
+        .await
+        .expect("approval query");
+    assert!(
+        persisted.is_empty(),
+        "auto-approved wrapped leader tool must not insert proj_approvals"
+    );
+    let stored = rig
+        .storage
+        .get_thread(&rig.thread_id)
+        .await
+        .expect("thread lookup")
+        .expect("thread");
+    assert_eq!(
+        stored.status,
+        ThreadStatus::Working,
+        "thread must stay working instead of waiting_approval"
+    );
+    rig.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn orchestrator_leader_auto_denies_wrapped_antigravity_browser_tool_without_pending_approval()
+{
+    let alpha = provider();
+    alpha.queue_turn(MockTurnScript {
+        events: vec![approval_request_event(
+            "req-wrapped-browser-tool",
+            ApprovalKind::ToolApproval,
+            Some("call_mcp_tool"),
+            json!({
+                "toolCall": {
+                    "name": "call_mcp_tool",
+                    "rawInput": {
+                        "ServerName": "braid-browser",
+                        "ToolName": "browser_act",
+                        "Arguments": {"kind": "click"}
+                    }
+                }
+            }),
+        )],
+        await_approval: true,
+        hold_until_cancel: true,
+        ..Default::default()
+    });
+    let rig = Rig::new(tempfile::tempdir().expect("tempdir"), vec![alpha.clone()]).await;
+    seed_orchestrator_full_access_thread(&rig).await;
+    let _ = submit_main_message(&rig, "submit-wrapped-browser-tool", "click the page").await;
+
+    assert!(
+        wait_until(|| {
+            let alpha = alpha.clone();
+            async move { !alpha.approval_decisions().is_empty() }
+        })
+        .await,
+        "provider should receive an automatic denial decision for the wrapped browser tool"
+    );
+    let decisions = alpha.approval_decisions();
+    assert_eq!(decisions.len(), 1);
+    assert_eq!(decisions[0].outcome, ApprovalOutcome::Denied);
+    let pending = rig
+        .storage
+        .list_pending_approvals(&rig.thread_id)
+        .await
+        .expect("pending approvals");
+    assert!(
+        pending.is_empty(),
+        "auto-denied wrapped leader tool must not create a pending approval card"
+    );
+    let persisted = rig
+        .storage
+        .read_string_column(&format!(
+            "SELECT approval_id FROM proj_approvals WHERE thread_id = '{}'",
+            rig.thread_id
+        ))
+        .await
+        .expect("approval query");
+    assert!(
+        persisted.is_empty(),
+        "auto-denied wrapped leader tool must not insert proj_approvals"
+    );
+    let stored = rig
+        .storage
+        .get_thread(&rig.thread_id)
+        .await
+        .expect("thread lookup")
+        .expect("thread");
+    assert_ne!(stored.status, ThreadStatus::WaitingApproval);
+    rig.handle.shutdown().await;
+}
+
+#[tokio::test]
 async fn orchestrator_leader_auto_denies_file_change_without_pending_approval() {
     let alpha = provider();
     alpha.queue_turn(MockTurnScript {
