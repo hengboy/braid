@@ -1004,6 +1004,13 @@ describe("VirtualTimeline wake source distinction", () => {
       "Agent Worker 已完成 · 结果已自动回传主会话",
     );
     expect(notice?.textContent).not.toContain("后台任务");
+    expect(notice?.getAttribute("role")).toBe("status");
+    expect(notice?.className).toContain("text-muted-foreground");
+    expect(notice?.className).not.toContain("bg-accent/10");
+    expect(notice?.className).not.toContain("border-accent/40");
+    const icon = notice?.querySelector("svg");
+    expect(icon).not.toBeNull();
+    expect(icon?.classList.contains("text-success")).toBe(true);
   });
 
   it("keeps the background-task wake copy for background_task wake turns", () => {
@@ -1024,6 +1031,87 @@ describe("VirtualTimeline wake source distinction", () => {
     expect(notice).not.toBeNull();
     expect(notice?.textContent).toContain(
       "Background task finished · continued automatically",
+    );
+  });
+});
+
+describe("VirtualTimeline delegation record rendering", () => {
+  it("formats multi-target delegation prompts and renders a structured receipt", async () => {
+    const user = userEvent.setup();
+    const onOpenWorker = vi.fn();
+    render(
+      <I18nProvider language="zh">
+        <VirtualTimeline
+          turns={[
+            mainTurn({
+              turn_id: "turn-delegation",
+              origin: "delegation_record",
+              user_message: {
+                text: "[Agent Team delegation] @implementer Build capsule UI | @reviewer Audit the result",
+                attachments: [],
+              },
+              assistant_message:
+                "Delegated to Agent Worker(s):\n- @worker:impl-2 Build capsule UI (implementer)\n- @worker:rev-3 Audit the result (reviewer)\n- @worker:orphan-9 Orphan task (direct)",
+            }),
+          ]}
+          agentTeamWorkers={[
+            worker({
+              worker_id: "worker-1",
+              short_id: "impl-2",
+              agent_id: "implementer",
+              title: "Build capsule UI",
+            }),
+            reviewerWorker({
+              worker_id: "worker-reviewer",
+              short_id: "rev-3",
+              agent_id: "reviewer",
+              title: "Audit the result",
+            }),
+          ]}
+          onOpenAgentTeamWorker={onOpenWorker}
+        />
+      </I18nProvider>,
+    );
+    const prompt = screen.getByTestId("delegation-record-prompt");
+    expect(prompt).toHaveAttribute("data-message-author", "user");
+    expect(prompt).toHaveTextContent("Agent Team 委派");
+    expect(prompt).toHaveTextContent("@implementer");
+    expect(prompt).toHaveTextContent("Build capsule UI");
+    expect(prompt).toHaveTextContent("@reviewer");
+    expect(prompt).toHaveTextContent("Audit the result");
+    expect(prompt).not.toHaveTextContent("[Agent Team delegation]");
+    expect(
+      within(prompt).getByText("@implementer").parentElement?.className,
+    ).toContain("rounded-full");
+    expect(
+      within(prompt).getByRole("button", { name: "复制你的消息" }),
+    ).not.toBeNull();
+    expect(prompt.querySelector("time")).not.toBeNull();
+
+    const receipt = screen.getByTestId("delegation-record-receipt");
+    expect(receipt).toHaveTextContent("已委派给 Agent Workers");
+    expect(receipt).toHaveTextContent("@implementer");
+    expect(receipt).toHaveTextContent("#impl-2");
+    expect(receipt).toHaveTextContent("Build capsule UI");
+    expect(receipt).toHaveTextContent("@reviewer");
+    expect(receipt).toHaveTextContent("#rev-3");
+    expect(receipt).toHaveTextContent("Audit the result");
+    expect(receipt).not.toHaveTextContent("Delegated to Agent Worker(s)");
+    expect(document.querySelector('[data-testid="turn-ttft"]')).toBeNull();
+    expect(document.querySelector('[data-testid="turn-tps"]')).toBeNull();
+    expect(
+      screen.queryByRole("button", { name: "Save as Markdown file" }),
+    ).toBeNull();
+    expect(
+      screen.getByTestId("delegation-receipt-worker-orphan-9").tagName,
+    ).toBe("DIV");
+
+    await user.click(screen.getByTestId("delegation-receipt-worker-impl-2"));
+    expect(onOpenWorker).toHaveBeenCalledWith("worker-1", "Build capsule UI");
+    await user.click(screen.getByTestId("delegation-receipt-worker-rev-3"));
+    expect(onOpenWorker).toHaveBeenCalledWith(
+      "worker-reviewer",
+      "Audit the result",
     );
   });
 });

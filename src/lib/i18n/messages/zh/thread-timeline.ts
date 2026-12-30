@@ -276,6 +276,8 @@ export const zhThreadTimeline: Record<string, string> = {
   "Auto-returned to lead": "已自动回传主会话",
   "Agent Worker finished · results were returned to the main session automatically":
     "Agent Worker 已完成 · 结果已自动回传主会话",
+  "Agent Team delegation": "Agent Team 委派",
+  "Delegated to Agent Workers": "已委派给 Agent Workers",
   "Agent Workers": "Agent Workers",
   "Agent Team concurrency slots": "Agent Team 并发槽位",
   "Agent Team plugin disabled · relay actions are read-only":

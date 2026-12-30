@@ -22,13 +22,22 @@ import type {
   Workspace,
 } from "@braid/protocol-ts";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { GitFork, Hourglass, Minimize2, TriangleAlert } from "lucide-react";
+import {
+  CheckCircle2,
+  GitFork,
+  Hourglass,
+  Minimize2,
+  TriangleAlert,
+  Users,
+} from "lucide-react";
 import type { ReactNode } from "react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ApprovalCard } from "@/components/agentic/approval-card";
+import { AttachmentChip } from "@/components/agentic/attachment-chip";
 import { BlobOutput } from "@/components/agentic/blob-output";
 import { ChangedFilesSummaryCard } from "@/components/agentic/changed-files-summary";
 import { splitCompletionReport } from "@/components/agentic/completion-report";
+import { CopyButton } from "@/components/agentic/copy-button";
 import { FilePreviewProvider } from "@/components/agentic/file-preview";
 import {
   formatMessageTime,
@@ -70,6 +79,7 @@ import {
   workerDisplayHandle,
   workerWaitingDecision,
 } from "./AgentTeamWorkerRow";
+import { findAgentTeamWorker } from "./agent-team-runs";
 import { currentPlaybookStage } from "./playbooks";
 import {
   buildSessionChangedFilesIndex,
@@ -951,6 +961,245 @@ function TurnWaitNotice({ wait }: { wait: TurnWaitSummary }) {
   );
 }
 
+const DELEGATION_RECORD_PREFIX = "[Agent Team delegation]";
+
+/** One `@agent goal` entry written into a delegation record prompt. */
+export type DelegationRecordPromptEntry = {
+  /** Agent id without its leading `@`; null when the line names no target. */
+  agent: string | null;
+  goal: string;
+};
+
+/**
+ * Parses the host-written delegation record prompt (`[Agent Team delegation]
+ * @agent goal | @agent2 goal2`) into display entries, dropping the raw
+ * bracketed prefix and splitting the ` | ` separated targets.
+ */
+export function parseDelegationRecordPrompt(
+  text: string,
+): DelegationRecordPromptEntry[] {
+  const trimmed = text.trim();
+  const body = trimmed.startsWith(DELEGATION_RECORD_PREFIX)
+    ? trimmed.slice(DELEGATION_RECORD_PREFIX.length).trim()
+    : trimmed;
+  const entries = body
+    .split(" | ")
+    .map((item) => item.trim())
+    .filter(Boolean)
+    .map((item): DelegationRecordPromptEntry => {
+      const match = /^@(\S+)(?:\s+([\s\S]*))?$/.exec(item);
+      if (!match) {
+        return { agent: null, goal: item };
+      }
+      return {
+        agent: match[1] ?? null,
+        goal: (match[2] ?? "").trim(),
+      };
+    });
+  if (entries.length === 0) {
+    return [{ agent: null, goal: body }];
+  }
+  return entries;
+}
+
+/** Pill-formatted prompt bubble for a host-written delegation record turn. */
+function DelegationRecordPrompt({
+  text,
+  attachments,
+  getAttachment,
+  onOpenAttachment,
+  timestamp,
+}: {
+  text: string;
+  attachments: readonly AttachmentInfo[];
+  getAttachment?: (attachmentId: string) => Promise<Blob>;
+  onOpenAttachment?: (attachment: AttachmentInfo) => void;
+  timestamp?: number | null;
+}) {
+  const t = useT();
+  const entries = parseDelegationRecordPrompt(text);
+  const timeLabel = formatMessageTime(timestamp);
+  return (
+    <article
+      data-message-author="user"
+      data-testid="delegation-record-prompt"
+      className="group/user relative ml-auto flex max-w-[80%] flex-col gap-1.5 rounded-2xl rounded-tr-md border border-border/50 bg-surface-muted/90 px-3.5 py-2.5"
+    >
+      <span className="sr-only">{t("You")}</span>
+      <div className="flex flex-wrap items-center gap-1.5">
+        <span className="inline-flex items-center gap-1 rounded-full border border-accent/30 bg-accent/10 py-0.5 pr-2 pl-1.5 text-xs font-medium text-accent">
+          <Users aria-hidden="true" className="size-3 shrink-0" />
+          {t("Agent Team delegation")}
+        </span>
+      </div>
+      <div className="flex flex-col gap-1.5">
+        {entries.map((entry, index) => (
+          <div
+            key={`${entry.agent ?? "goal"}-${index}`}
+            className="flex flex-col gap-1"
+          >
+            {entry.agent ? (
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="inline-flex max-w-full items-center rounded-full border border-accent/30 bg-accent/10 px-2 py-0.5 text-xs font-medium text-foreground">
+                  <span className="max-w-40 truncate">@{entry.agent}</span>
+                </span>
+              </div>
+            ) : null}
+            {entry.goal ? (
+              <p className="whitespace-pre-wrap break-words text-sm leading-relaxed text-foreground">
+                {entry.goal}
+              </p>
+            ) : null}
+          </div>
+        ))}
+      </div>
+      {attachments.length > 0 ? (
+        <div className="flex flex-wrap gap-2">
+          {attachments.map((attachment) => (
+            <AttachmentChip
+              key={attachment.attachment_id}
+              attachment={attachment}
+              getBlob={getAttachment}
+              onOpenAttachment={onOpenAttachment}
+            />
+          ))}
+        </div>
+      ) : null}
+      {text ? (
+        <div className="absolute top-1/2 right-full flex -translate-y-1/2 items-center gap-1 pr-1.5 opacity-0 transition-opacity duration-150 group-hover/user:opacity-100 focus-within:opacity-100">
+          <CopyButton text={text} label={t("Copy your message")} iconOnly />
+          {timeLabel ? (
+            <time className="text-2xs whitespace-nowrap text-muted-foreground">
+              {timeLabel}
+            </time>
+          ) : null}
+        </div>
+      ) : null}
+    </article>
+  );
+}
+
+/** One `- @worker:<short_id> <title> (<agent_id>)` line of a delegation receipt. */
+export type DelegationReceiptEntry = {
+  shortId: string;
+  title: string;
+  agentId: string;
+};
+
+const DELEGATION_RECEIPT_LINE = /^-\s+@worker:(\S+)\s+(.*?)\s+\(([^()]*)\)\s*$/;
+
+/** Parses the host-written delegation receipt lines into worker entries. */
+export function parseDelegationReceipt(text: string): DelegationReceiptEntry[] {
+  const entries: DelegationReceiptEntry[] = [];
+  for (const line of text.split("\n")) {
+    const match = DELEGATION_RECEIPT_LINE.exec(line.trim());
+    if (!match) {
+      continue;
+    }
+    entries.push({
+      shortId: match[1] ?? "",
+      title: match[2] ?? "",
+      agentId: match[3] ?? "",
+    });
+  }
+  return entries;
+}
+
+/** Lightweight structured receipt shown instead of raw delegation assistant text. */
+function DelegationRecordReceipt({
+  text,
+  workers,
+  onOpenWorker,
+}: {
+  text: string;
+  workers: readonly AgentTeamWorkerSummary[];
+  onOpenWorker?: (workerId: string, title?: string) => void;
+}) {
+  const t = useT();
+  const entries = parseDelegationReceipt(text);
+  if (entries.length === 0) {
+    if (!text.trim()) {
+      return null;
+    }
+    return (
+      <p
+        data-testid="delegation-record-receipt"
+        className="whitespace-pre-wrap break-words px-1.5 py-0.5 text-xs text-muted-foreground"
+      >
+        {text}
+      </p>
+    );
+  }
+  return (
+    <div
+      data-testid="delegation-record-receipt"
+      className="flex flex-col gap-1 rounded-card border border-border bg-surface px-3 py-2"
+    >
+      <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
+        <CheckCircle2
+          aria-hidden="true"
+          className="size-3.5 shrink-0 text-success"
+        />
+        <span className="min-w-0 truncate font-medium">
+          {t("Delegated to Agent Workers")}
+        </span>
+      </div>
+      <div className="flex flex-col gap-0.5">
+        {entries.map((entry, index) => {
+          const matched = findAgentTeamWorker(entry.shortId, workers);
+          const agentPill = (
+            <span className="inline-flex max-w-full items-center rounded-full border border-accent/30 bg-accent/10 px-2 py-0.5 text-xs font-medium text-foreground">
+              <span className="max-w-40 truncate">
+                @{entry.agentId || "direct"}
+              </span>
+            </span>
+          );
+          const shortIdPill = (
+            <span className="inline-flex max-w-full items-center rounded-full border border-border/70 bg-surface-muted px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground">
+              <span className="max-w-32 truncate">#{entry.shortId}</span>
+            </span>
+          );
+          const title = (
+            <span className="min-w-0 flex-1 truncate text-xs text-foreground">
+              {entry.title}
+            </span>
+          );
+          if (matched && onOpenWorker) {
+            const workerId = matched.worker_id;
+            return (
+              <button
+                key={`${entry.shortId}-${index}`}
+                type="button"
+                data-testid={`delegation-receipt-worker-${entry.shortId}`}
+                title={t("Details")}
+                onClick={() =>
+                  onOpenWorker(workerId, entry.title || matched.title)
+                }
+                className="flex w-full cursor-pointer items-center gap-1.5 rounded-md px-1 py-1 text-left transition-colors hover:bg-surface-muted/70 focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-focus"
+              >
+                {agentPill}
+                {shortIdPill}
+                {title}
+              </button>
+            );
+          }
+          return (
+            <div
+              key={`${entry.shortId}-${index}`}
+              data-testid={`delegation-receipt-worker-${entry.shortId}`}
+              className="flex items-center gap-1.5 px-1 py-1"
+            >
+              {agentPill}
+              {shortIdPill}
+              {title}
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
 /**
  * Separator shown instead of a user bubble for a host-directed wake turn.
  * Agent Team auto-feedback carries its own identity instead of being mislabelled
@@ -968,10 +1217,13 @@ function DirectedWakeNotice({
         role="status"
         data-directed-wake="agent_team_feedback"
         data-wake-source="agent_team_feedback"
-        className="flex flex-wrap items-center gap-2 rounded-md border border-accent/40 bg-accent/10 px-2 py-1 text-xs text-accent"
+        className="flex items-center gap-1.5 border-t border-border/50 px-1.5 py-1 text-xs text-muted-foreground"
       >
-        <span className="flex items-center gap-1 font-medium">
-          <TriangleAlert aria-hidden="true" className="size-3.5 shrink-0" />
+        <CheckCircle2
+          aria-hidden="true"
+          className="size-3.5 shrink-0 text-success"
+        />
+        <span className="min-w-0 break-words">
           {t(
             "Agent Worker finished · results were returned to the main session automatically",
           )}
@@ -1888,6 +2140,21 @@ export function VirtualTimeline({
         turnId: turn.turn_id,
         seq: current.seq + 1,
       }));
+    const isDelegationRecord = turn.origin === "delegation_record";
+    // Delegation records carry a structured receipt instead of raw assistant
+    // Markdown, so drop the assistant_text segment (and its TTFT/TPS chrome).
+    const visibleSegments = isDelegationRecord
+      ? segments.filter((segment) => segment.kind !== "assistant_text")
+      : segments;
+    let delegationReceiptText = "";
+    if (isDelegationRecord) {
+      const textSegment = segments.find(
+        (segment) => segment.kind === "assistant_text",
+      );
+      delegationReceiptText =
+        turn.assistant_message ??
+        (textSegment?.kind === "assistant_text" ? textSegment.text : "");
+    }
     return (
       <div
         data-turn-id={turn.turn_id}
@@ -1900,8 +2167,16 @@ export function VirtualTimeline({
       >
         {turn.origin === "background_wake" ? null : (
           <div data-prompt-turn-id={turn.turn_id} className="flex flex-col">
-            {turn.origin === "directed_wake" ||
-            turn.wake_source === "agent_team_feedback" ? (
+            {turn.origin === "delegation_record" ? (
+              <DelegationRecordPrompt
+                text={turn.user_message.text}
+                attachments={turnAttachments}
+                getAttachment={onGetAttachment}
+                onOpenAttachment={onOpenAttachment}
+                timestamp={turn.created_at}
+              />
+            ) : turn.origin === "directed_wake" ||
+              turn.wake_source === "agent_team_feedback" ? (
               <DirectedWakeNotice source={turn.wake_source} />
             ) : (
               <MessageBubble
@@ -1918,9 +2193,9 @@ export function VirtualTimeline({
         {turn.wait && ACTIVE_TURN_STATUSES.has(turn.status) ? (
           <TurnWaitNotice wait={turn.wait} />
         ) : null}
-        {segments.length > 0 ? (
+        {visibleSegments.length > 0 ? (
           <div className="flex min-w-0 flex-col gap-2">
-            {segments.map((segment) =>
+            {visibleSegments.map((segment) =>
               renderSegment(segment, {
                 startedAt: turn.started_at,
                 finishedAt: turn.finished_at,
@@ -1958,7 +2233,8 @@ export function VirtualTimeline({
               }),
             )}
           </div>
-        ) : !isLiveTurn &&
+        ) : !isDelegationRecord &&
+          !isLiveTurn &&
           hasAssistantOutput(turn) &&
           turn.assistant_blob_sha256 ? (
           <BlobOutput
@@ -1966,6 +2242,13 @@ export function VirtualTimeline({
             label={t("Show full output")}
             getBlob={onGetBlob ?? unavailableBlob}
             onOpenBlob={onOpenBlob}
+          />
+        ) : null}
+        {isDelegationRecord ? (
+          <DelegationRecordReceipt
+            text={delegationReceiptText}
+            workers={agentTeamWorkers}
+            onOpenWorker={onOpenAgentTeamWorker}
           />
         ) : null}
         {!hasAssistantTextSegment &&

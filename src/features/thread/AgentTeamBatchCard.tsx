@@ -47,6 +47,18 @@ export type AgentTeamWorkerBatch = {
   cumulativeCost: number | null;
 };
 
+/** One batch id per direct spawn; concurrent workers share the spawn's created_at. */
+function directWorkerBatchId(worker: AgentTeamWorkerSummary): string {
+  const createdAt = worker.created_at;
+  return typeof createdAt === "number" && Number.isFinite(createdAt)
+    ? `workers:${createdAt}`
+    : "workers";
+}
+
+function isDirectWorkerBatchId(id: string): boolean {
+  return id === "workers" || id.startsWith("workers:");
+}
+
 /** Groups workers by stage (or playbook run) while preserving dispatch order. */
 export function groupAgentTeamWorkers(
   workers: readonly AgentTeamWorkerSummary[],
@@ -61,7 +73,9 @@ export function groupAgentTeamWorkers(
   const groups = new Map<string, AgentTeamWorkerSummary[]>();
   for (const worker of ordered) {
     const id =
-      worker.stage_id?.trim() || worker.playbook_run_id?.trim() || "workers";
+      worker.stage_id?.trim() ||
+      worker.playbook_run_id?.trim() ||
+      directWorkerBatchId(worker);
     const existing = groups.get(id);
     if (existing) {
       existing.push(worker);
@@ -70,16 +84,15 @@ export function groupAgentTeamWorkers(
     }
   }
   return [...groups.entries()].map(([id, list]) => {
-    const definition =
-      id === "workers"
-        ? null
-        : ((playbooks ?? []).find((playbook) =>
-            playbook.stages.some((stage) => stage.stage_id === id),
-          ) ?? null);
-    const title =
-      id === "workers"
-        ? t("Agent Workers")
-        : playbookStageDisplayTitle(id, definition, t);
+    const direct = isDirectWorkerBatchId(id);
+    const definition = direct
+      ? null
+      : ((playbooks ?? []).find((playbook) =>
+          playbook.stages.some((stage) => stage.stage_id === id),
+        ) ?? null);
+    const title = direct
+      ? t("Agent Workers")
+      : playbookStageDisplayTitle(id, definition, t);
     let cost = 0;
     let hasCost = false;
     for (const worker of list) {
