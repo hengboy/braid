@@ -416,6 +416,7 @@ fn rpc_module(cfg: &Config) -> String {
         chunk::<ThreadArtifactDeleteResult>(cfg),
         chunk::<ThreadArtifactListParams>(cfg),
         chunk::<ThreadArtifactListResult>(cfg),
+        chunk::<ThreadArtifactSaveDocumentParams>(cfg),
         chunk::<ThreadArtifactSetPinnedParams>(cfg),
         chunk::<ThreadArtifactSetPinnedResult>(cfg),
         chunk::<ThreadArtifactUpsertParams>(cfg),

@@ -138,6 +138,7 @@ wire_enum! {
         Workspace => "workspace",
         MainSession => "main_session",
         AgentWorker => "agent_worker",
+        CardDocument => "card_document",
     }
 }
 

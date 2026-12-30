@@ -117,6 +117,23 @@ const PR_SYNC_RETRIES: u32 = 3;
 /// Completed turns of prior context a portable handoff carries.
 const HANDOFF_CONTEXT_TURNS: u32 = 6;
 
+/// Remove one thread's temporary session documents, ignoring a directory that never existed.
+pub(super) async fn remove_thread_session_documents(data_dir: &Path, thread_id: &str) {
+    let directory = crate::storage::session_documents_thread_directory(data_dir, thread_id);
+    match tokio::fs::remove_dir_all(&directory).await {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            tracing::warn!(
+                %thread_id,
+                path = %directory.display(),
+                %error,
+                "removing a thread's session documents failed"
+            );
+        }
+    }
+}
+
 /// Entry point that assembles a host runtime.
 pub struct Runtime;
 
@@ -3235,6 +3252,10 @@ impl Actor {
             }
             Command::ThreadArtifactUpsert(params) => {
                 self.plan_thread_artifact_upsert(&mut transaction, params, now)
+                    .await?
+            }
+            Command::ThreadArtifactSaveDocument(params) => {
+                self.plan_thread_artifact_save_document(&mut transaction, params, now)
                     .await?
             }
             Command::ThreadArtifactSetPinned(params) => {

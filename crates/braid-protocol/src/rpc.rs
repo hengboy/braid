@@ -411,6 +411,8 @@ pub enum Command {
     ThreadArtifactList(ThreadArtifactListParams),
     /// Create or update one persisted thread artifact.
     ThreadArtifactUpsert(ThreadArtifactUpsertParams),
+    /// Save a card-formatted Markdown document as a thread artifact.
+    ThreadArtifactSaveDocument(ThreadArtifactSaveDocumentParams),
     /// Change the pinned flag of one persisted thread artifact.
     ThreadArtifactSetPinned(ThreadArtifactSetPinnedParams),
     /// Delete one persisted thread artifact.
@@ -492,6 +494,7 @@ const KNOWN_COMMAND_METHODS: &[&str] = &[
     "agent_team_policy_update",
     "thread_artifact_list",
     "thread_artifact_upsert",
+    "thread_artifact_save_document",
     "thread_artifact_set_pinned",
     "thread_artifact_delete",
     "agent_team_playbook_list",
@@ -701,6 +704,7 @@ enum KnownCommand {
     AgentTeamPolicyUpdate(AgentTeamPolicyUpdateParams),
     ThreadArtifactList(ThreadArtifactListParams),
     ThreadArtifactUpsert(ThreadArtifactUpsertParams),
+    ThreadArtifactSaveDocument(ThreadArtifactSaveDocumentParams),
     ThreadArtifactSetPinned(ThreadArtifactSetPinnedParams),
     ThreadArtifactDelete(ThreadArtifactDeleteParams),
     AgentTeamPlaybookList(AgentTeamPlaybookListParams),
@@ -966,6 +970,9 @@ impl From<KnownCommand> for Command {
             KnownCommand::AgentTeamPolicyUpdate(params) => Self::AgentTeamPolicyUpdate(params),
             KnownCommand::ThreadArtifactList(params) => Self::ThreadArtifactList(params),
             KnownCommand::ThreadArtifactUpsert(params) => Self::ThreadArtifactUpsert(params),
+            KnownCommand::ThreadArtifactSaveDocument(params) => {
+                Self::ThreadArtifactSaveDocument(params)
+            }
             KnownCommand::ThreadArtifactSetPinned(params) => Self::ThreadArtifactSetPinned(params),
             KnownCommand::ThreadArtifactDelete(params) => Self::ThreadArtifactDelete(params),
             KnownCommand::AgentTeamPlaybookList(params) => Self::AgentTeamPlaybookList(params),
@@ -1793,6 +1800,18 @@ pub struct ThreadArtifactUpsertParams {
 #[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
 pub struct ThreadArtifactUpsertResult {
     pub artifact: ThreadArtifact,
+}
+
+/// Parameters for saving a card-formatted Markdown document as a thread artifact.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/rpc.d.ts")]
+pub struct ThreadArtifactSaveDocumentParams {
+    pub thread_id: String,
+    pub turn_id: String,
+    pub title: String,
+    pub kind: ThreadArtifactKind,
+    pub markdown: String,
 }
 
 /// Parameters for changing the pinned flag of one persisted thread artifact.

@@ -4,38 +4,39 @@ import type {
   ThreadArtifact,
   ToolCallProgress,
   Turn,
-  TurnHotSnapshot,
 } from "@braid/protocol-ts";
 import { describe, expect, it } from "vitest";
 import {
   artifactKindLabel,
+  cardDocumentSessionArtifacts,
   classifySessionArtifact,
-  latestSessionArtifacts,
-  mergeSessionArtifacts,
+  collectCardDocuments,
+  latestWorkerArtifacts,
 } from "../features/thread/session-artifacts";
 
 const ROOT = "/Users/me/worktree";
 
+/** Exactly `count` non-whitespace filler characters. */
+function filler(count: number): string {
+  return "x".repeat(count);
+}
+
+/** A formal Markdown document of at least the card character floor. */
+function documentTitle(title = "实施方案", count = 500): string {
+  return `# ${title}\n\n${filler(count)}`;
+}
+
 function writeTool(
-  id: string,
-  paths: string[],
   overrides: Partial<ToolCallProgress> = {},
-  isNew: boolean | null = true,
 ): ToolCallProgress {
   return {
-    tool_call_id: id,
+    tool_call_id: "write-1",
     name: "write",
     status: "completed",
     output_preview: null,
     blob_sha256: null,
     category: "file_change",
-    metadata: {
-      files: paths.map((path) => ({
-        path,
-        ...(isNew === null ? {} : { is_new: isNew }),
-      })),
-      todos: [],
-    },
+    metadata: { files: [], todos: [] },
     ...overrides,
   };
 }
@@ -59,20 +60,6 @@ function turn(overrides: Partial<Turn> = {}): Turn {
     finished_at: 2,
     tool_calls: [],
     ...overrides,
-  };
-}
-
-function hot(activeTools: ToolCallProgress[]): TurnHotSnapshot {
-  return {
-    turn_id: "turn-live",
-    delta_seq: 4,
-    base_seq: 0,
-    text: "",
-    reasoning: "",
-    active_tools: activeTools,
-    approx_bytes: 120,
-    overflow_blob_sha256: null,
-    overflow_truncated: false,
   };
 }
 
@@ -171,10 +158,10 @@ function persisted(overrides: Partial<ThreadArtifact> = {}): ThreadArtifact {
   return {
     artifact_id: "artifact-1",
     thread_id: "thread-1",
-    path: ".ai-workflow/plans/20261228/plan.md",
-    title: "Feature plan",
+    path: "/var/braid/session-documents/thread-1/turn-1.md",
+    title: "实施方案",
     kind: "plan",
-    source: "workspace",
+    source: "card_document",
     source_worker_id: null,
     pinned: false,
     created_at: 100,
@@ -184,7 +171,7 @@ function persisted(overrides: Partial<ThreadArtifact> = {}): ThreadArtifact {
 }
 
 describe("session artifact classification", () => {
-  it("classifies Spec, Plan, Report and Doc documents", () => {
+  it("classifies Spec, Plan, Report and Doc documents and title keywords", () => {
     expect(classifySessionArtifact("/repo/docs/api-spec.md")).toBe("spec");
     expect(classifySessionArtifact("specs/login.md")).toBe("spec");
     expect(classifySessionArtifact("requirements.md")).toBe("spec");
@@ -192,6 +179,18 @@ describe("session artifact classification", () => {
     expect(classifySessionArtifact("order-export-plan.md")).toBe("plan");
     expect(classifySessionArtifact("scout-report-w1.md")).toBe("report");
     expect(classifySessionArtifact("/tmp/benchmark.html")).toBe("doc");
+
+    expect(classifySessionArtifact("实施方案")).toBe("plan");
+    expect(classifySessionArtifact("实施计划")).toBe("plan");
+    expect(classifySessionArtifact("性能测试报告")).toBe("report");
+    expect(classifySessionArtifact("接口规范")).toBe("spec");
+    expect(classifySessionArtifact("需求说明")).toBe("spec");
+    expect(classifySessionArtifact("操作手册")).toBe("spec");
+    expect(classifySessionArtifact("开发指南")).toBe("spec");
+    expect(classifySessionArtifact("设计文档")).toBe("spec");
+    expect(classifySessionArtifact("技术文档")).toBe("spec");
+    expect(classifySessionArtifact("发布纪要")).toBe("doc");
+
     expect(artifactKindLabel("spec")).toBe("Spec");
     expect(artifactKindLabel("plan")).toBe("Plan");
     expect(artifactKindLabel("report")).toBe("Report");
@@ -199,306 +198,229 @@ describe("session artifact classification", () => {
   });
 });
 
-describe("latestSessionArtifacts", () => {
-  it("reports nothing before a new document write completes", () => {
-    expect(latestSessionArtifacts([], null, ROOT)).toEqual([]);
-    expect(latestSessionArtifacts([turn()], hot([]), ROOT)).toEqual([]);
-  });
-
-  it("orders created documents newest first and keeps the latest write per path", () => {
+describe("collectCardDocuments", () => {
+  it("extracts a card reply from a legacy assistant_message", () => {
+    const markdown = documentTitle("实施方案");
     const turns = [
       turn({
-        tool_calls: [
-          writeTool("tool-1", ["/tmp/notes/old.md"], { finished_at: 10 }),
-        ],
-      }),
-      turn({
-        turn_id: "turn-2",
-        ordinal: 2,
-        finished_at: 20,
-        tool_calls: [
-          writeTool("tool-2", ["/tmp/notes/new.md", "/tmp/notes/old.md"], {
-            finished_at: 30,
-          }),
-        ],
+        turn_id: "turn-card",
+        assistant_message: markdown,
+        finished_at: 40,
       }),
     ];
-    const rows = latestSessionArtifacts(turns, null, ROOT);
-    expect(rows.map((row) => [row.path, row.updatedAt, row.kind])).toEqual([
-      ["/tmp/notes/new.md", 30, "doc"],
-      ["/tmp/notes/old.md", 30, "doc"],
-    ]);
-    expect(rows.every((row) => row.derived === true)).toBe(true);
-    expect(rows.every((row) => row.source === "main_session")).toBe(true);
-  });
-
-  it("keeps the greatest timestamp when a path is created twice", () => {
-    const turns = [
-      turn({
-        tool_calls: [
-          writeTool("tool-1", ["/tmp/plan.md"], { finished_at: 40 }),
-          writeTool("tool-2", ["/tmp/plan.md"], { finished_at: 25 }),
-        ],
-      }),
-    ];
-    expect(latestSessionArtifacts(turns, null, ROOT)).toMatchObject([
-      { path: "/tmp/plan.md", updatedAt: 40, kind: "plan" },
+    expect(collectCardDocuments(turns)).toEqual([
+      {
+        turnId: "turn-card",
+        title: "实施方案",
+        markdown,
+        kind: "plan",
+        updatedAt: 40,
+      },
     ]);
   });
 
-  it("accepts common document formats and rejects source files and backups", () => {
+  it("uses the last non-empty assistant_text item when items are present", () => {
+    const earlier = documentTitle("旧方案");
+    const latest = documentTitle("技术文档");
     const turns = [
       turn({
-        tool_calls: [
-          writeTool(
-            "tool-1",
-            [
-              "/tmp/guide.mdx",
-              "/tmp/report.HTML",
-              "/tmp/plan.pdf",
-              "/tmp/budget.xlsx",
-              "/tmp/deck.pptx",
-              "/tmp/code.ts",
-              "/tmp/README.md.bak",
-            ],
-            { finished_at: 5 },
-          ),
-        ],
-      }),
-    ];
-    expect(
-      latestSessionArtifacts(turns, null, ROOT).map((row) => row.path),
-    ).toEqual([
-      "/tmp/budget.xlsx",
-      "/tmp/deck.pptx",
-      "/tmp/guide.mdx",
-      "/tmp/plan.pdf",
-      "/tmp/report.HTML",
-    ]);
-  });
-
-  it("lists only newly created files and ignores ordinary code edits", () => {
-    const turns = [
-      turn({
-        tool_calls: [
-          writeTool("tool-1", ["/tmp/edited.md"], { finished_at: 3 }, false),
-          writeTool(
-            "tool-2",
-            ["/tmp/overwritten.md"],
-            {
-              finished_at: 4,
-              output_preview: "Wrote file successfully: /tmp/overwritten.md",
-            },
-            null,
-          ),
-          writeTool(
-            "tool-3",
-            ["src/app.ts", "src/features/thread/ThreadWorkspace.tsx"],
-            { finished_at: 5 },
-            true,
-          ),
-          writeTool(
-            "tool-4",
-            ["/tmp/created-by-flag.md"],
-            { finished_at: 6 },
-            true,
-          ),
-        ],
-      }),
-    ];
-    expect(
-      latestSessionArtifacts(turns, null, ROOT).map((row) => row.path),
-    ).toEqual(["/tmp/created-by-flag.md"]);
-  });
-
-  it("recognizes provider creation output when metadata omits paths or is_new", () => {
-    const turns = [
-      turn({
-        tool_calls: [
+        assistant_message: earlier,
+        items: [
           {
-            tool_call_id: "opencode-write",
-            name: "write",
-            status: "completed",
-            output_preview: "Created file successfully: /tmp/方案 草稿.md",
-            blob_sha256: null,
-            category: "file_change",
-            finished_at: 8,
-            metadata: { files: [], todos: [] },
+            item_id: "i-1",
+            ordinal: 1,
+            kind: "assistant_text",
+            text: earlier,
+            created_at: 1,
+          },
+          { item_id: "i-2", ordinal: 2, kind: "tool_call", created_at: 2 },
+          {
+            item_id: "i-3",
+            ordinal: 3,
+            kind: "assistant_text",
+            text: "   ",
+            created_at: 3,
           },
           {
-            tool_call_id: "claude-write",
-            name: "Write",
-            status: "completed",
-            output_preview: "File created successfully at: /tmp/report.html",
-            blob_sha256: null,
-            category: "file_change",
-            finished_at: 7,
-            metadata: {
-              files: [{ path: "/tmp/report.html" }],
-              todos: [],
-            },
-          },
-          {
-            tool_call_id: "opencode-overwrite",
-            name: "write",
-            status: "completed",
-            output_preview: "Wrote file successfully: /tmp/existing.md",
-            blob_sha256: null,
-            category: "file_change",
-            finished_at: 9,
-            metadata: { files: [], todos: [] },
+            item_id: "i-4",
+            ordinal: 4,
+            kind: "assistant_text",
+            text: latest,
+            created_at: 4,
           },
         ],
-      }),
-    ];
-    expect(
-      latestSessionArtifacts(turns, null, ROOT).map((row) => [
-        row.path,
-        row.updatedAt,
-      ]),
-    ).toEqual([
-      ["/tmp/方案 草稿.md", 8],
-      ["/tmp/report.html", 7],
-    ]);
-  });
-
-  it("skips unfinished, failed, and non-write tools", () => {
-    const turns = [
-      turn({
         finished_at: 50,
-        tool_calls: [
-          writeTool("tool-1", ["/tmp/running.md"], { status: "running" }),
-          writeTool("tool-2", ["/tmp/failed.md"], { status: "failed" }),
-          writeTool("tool-3", ["/tmp/read.md"], { category: "file_read" }),
-          writeTool("tool-4", ["/tmp/command.md"], { category: "command" }),
-          writeTool("tool-5", ["/tmp/ok.md"], { finished_at: 7 }),
-        ],
       }),
     ];
-    expect(
-      latestSessionArtifacts(turns, null, ROOT).map((row) => row.path),
-    ).toEqual(["/tmp/ok.md"]);
+    expect(collectCardDocuments(turns)).toEqual([
+      {
+        turnId: "turn-1",
+        title: "技术文档",
+        markdown: latest,
+        kind: "spec",
+        updatedAt: 50,
+      },
+    ]);
   });
 
-  it("drops a rolled-back turn's created documents", () => {
+  it("skips non-document, summary, short and rolled-back replies", () => {
     const turns = [
       turn({
-        tool_calls: [writeTool("tool-1", ["/tmp/kept.md"], { finished_at: 3 })],
+        turn_id: "summary",
+        assistant_message: documentTitle("调研总结"),
       }),
       turn({
-        turn_id: "turn-2",
-        ordinal: 2,
+        turn_id: "short",
+        assistant_message: "# 实施方案\n\nshort",
+      }),
+      turn({
+        turn_id: "rolled-back",
         rolled_back_at: 9,
-        tool_calls: [
-          writeTool("tool-2", ["/tmp/dropped.md"], { finished_at: 8 }),
-        ],
+        assistant_message: documentTitle("实施方案"),
+      }),
+      turn({
+        turn_id: "plain",
+        assistant_message: "Three modules were refactored.",
       }),
     ];
-    expect(
-      latestSessionArtifacts(turns, null, ROOT).map((row) => row.path),
-    ).toEqual(["/tmp/kept.md"]);
+    expect(collectCardDocuments(turns)).toEqual([]);
   });
 
-  it("includes workspace Spec/Plan documents while still dropping workspace code", () => {
+  it("excludes an implementation turn's enhanced structured completion report", () => {
+    const report = `# 实施报告\n\nStatus: done\nSummary: ${filler(450)}`;
+    const implementation = turn({
+      turn_id: "impl",
+      status: "completed",
+      assistant_message: report,
+      tool_calls: [writeTool()],
+    });
+    expect(collectCardDocuments([implementation])).toEqual([]);
+
+    const childImplementation = turn({
+      turn_id: "impl-child",
+      status: "completed",
+      assistant_message: report,
+    });
+    const child = subagent({
+      parent_turn_id: "impl-child",
+      changed_files: [
+        { path: "/tmp/out.ts", additions: 1, deletions: 0, is_new: true },
+      ],
+    });
+    expect(collectCardDocuments([childImplementation], [child])).toEqual([]);
+
+    const conversation = turn({
+      turn_id: "chat",
+      status: "completed",
+      assistant_message: report,
+    });
+    expect(collectCardDocuments([conversation])).toMatchObject([
+      { turnId: "chat", title: "实施报告", kind: "report" },
+    ]);
+  });
+
+  it("keeps a card reply on an implementation turn without a structured report", () => {
+    const markdown = documentTitle("实施方案");
     const turns = [
       turn({
-        tool_calls: [
-          writeTool(
-            "tool-1",
-            [
-              "/Users/me/worktree/.ai-workflow/plans/feature/plan.md",
-              "/Users/me/worktree/docs/brief-spec.md",
-              "docs/local-report.md",
-              "../shared/report.md",
-              "/tmp/outside.md",
-              "/Users/me/worktree/src/export.ts",
-            ],
-            { finished_at: 6 },
-          ),
-        ],
+        status: "completed",
+        assistant_message: markdown,
+        tool_calls: [writeTool()],
       }),
     ];
+    expect(collectCardDocuments(turns)).toMatchObject([
+      { title: "实施方案", markdown, kind: "plan" },
+    ]);
+  });
+});
+
+describe("cardDocumentSessionArtifacts", () => {
+  it("keeps only persisted card documents, pinned first then newest then path", () => {
+    const rows = cardDocumentSessionArtifacts([
+      persisted({
+        artifact_id: "old-card",
+        created_at: 50,
+        updated_at: 50,
+      }),
+      persisted({
+        artifact_id: "workspace-row",
+        source: "workspace",
+        pinned: true,
+        updated_at: 900,
+      }),
+      persisted({
+        artifact_id: "main-row",
+        source: "main_session",
+        updated_at: 800,
+      }),
+      persisted({
+        artifact_id: "worker-row",
+        source: "agent_worker",
+        source_worker_id: "worker-1",
+        updated_at: 700,
+      }),
+      persisted({
+        artifact_id: "pinned",
+        pinned: true,
+        created_at: 10,
+        updated_at: 10,
+        path: "/var/braid/session-documents/thread-1/turn-pinned.md",
+      }),
+      persisted({
+        artifact_id: "newer",
+        updated_at: 300,
+        path: "/var/braid/session-documents/thread-1/turn-b.md",
+      }),
+      persisted({
+        artifact_id: "tie-b",
+        updated_at: 200,
+        path: "/var/braid/session-documents/thread-1/turn-z.md",
+      }),
+      persisted({
+        artifact_id: "tie-a",
+        updated_at: 200,
+        path: "/var/braid/session-documents/thread-1/turn-a.md",
+      }),
+    ]);
+    expect(rows.map((row) => [row.id, row.pinned, row.updatedAt])).toEqual([
+      ["pinned", true, 10],
+      ["newer", false, 300],
+      ["tie-a", false, 200],
+      ["tie-b", false, 200],
+      ["old-card", false, 50],
+    ]);
+    const pinned = rows[0];
+    expect(pinned).toMatchObject({
+      path: "/var/braid/session-documents/thread-1/turn-pinned.md",
+      title: "实施方案",
+      kind: "plan",
+      source: "card_document",
+      sourceWorkerId: null,
+      derived: false,
+      artifact: { artifact_id: "pinned" },
+    });
+  });
+
+  it("returns nothing when only legacy workspace, session or worker rows exist", () => {
     expect(
-      latestSessionArtifacts(turns, null, ROOT).map((row) => [
-        row.path,
-        row.kind,
+      cardDocumentSessionArtifacts([
+        persisted({ source: "workspace", pinned: true }),
+        persisted({ source: "main_session" }),
+        persisted({ source: "agent_worker" }),
       ]),
-    ).toEqual([
-      ["/Users/me/shared/report.md", "report"],
-      ["/Users/me/worktree/.ai-workflow/plans/feature/plan.md", "plan"],
-      ["/Users/me/worktree/docs/brief-spec.md", "spec"],
-      ["/Users/me/worktree/docs/local-report.md", "report"],
-      ["/tmp/outside.md", "doc"],
-    ]);
+    ).toEqual([]);
   });
+});
 
-  it("reports nothing when the session working directory is unknown", () => {
-    const turns = [
-      turn({
-        tool_calls: [writeTool("tool-1", ["/tmp/plan.md"], { finished_at: 1 })],
-      }),
-    ];
-    expect(latestSessionArtifacts(turns, null, null)).toEqual([]);
-  });
-
-  it("falls back to the owning turn's timestamps and includes live hot writes", () => {
-    const turns = [
-      turn({
-        finished_at: null,
-        started_at: 12,
-        created_at: 9,
-        tool_calls: [writeTool("tool-1", ["/tmp/fallback.md"])],
-      }),
-    ];
-    expect(
-      latestSessionArtifacts(
-        turns,
-        hot([
-          writeTool("tool-live", ["/tmp/live.md"], { finished_at: 20 }),
-          writeTool("tool-untimed", ["/tmp/untimed.md"]),
-        ]),
-        ROOT,
-      ).map((row) => [row.path, row.updatedAt]),
-    ).toEqual([
-      ["/tmp/live.md", 20],
-      ["/tmp/fallback.md", 12],
-      ["/tmp/untimed.md", 0],
-    ]);
-  });
-
-  it("includes documents newly created by native subagents and Agent Workers", () => {
-    const turns = [
-      turn({
-        tool_calls: [
-          writeTool("tool-1", ["/tmp/report/main.md"], { finished_at: 4 }),
-        ],
-      }),
-    ];
-    const agents = [
-      subagent({
-        changed_files: [
-          {
-            path: "/Users/me/shared/child.html",
-            additions: 3,
-            deletions: 0,
-            is_new: true,
-          },
-          {
-            path: "/tmp/src/child.ts",
-            additions: 1,
-            deletions: 0,
-            is_new: true,
-          },
-        ],
-      }),
-    ];
+describe("latestWorkerArtifacts", () => {
+  it("keeps only newly created document files for the worker Pin action", () => {
     const workers = [
       worker({
         worker_id: "worker-scout",
         short_id: "scout-1",
         changed_files: [
           {
-            path: "/Users/me/worktree/docs/scout-report-w1.md",
+            path: "docs/scout-report-w1.md",
             additions: 64,
             deletions: 0,
             is_new: true,
@@ -516,7 +438,7 @@ describe("latestSessionArtifacts", () => {
             is_new: false,
           },
           {
-            path: "/tmp/worker-code.ts",
+            path: "src/worker-code.ts",
             additions: 10,
             deletions: 0,
             is_new: true,
@@ -525,106 +447,17 @@ describe("latestSessionArtifacts", () => {
         finished_at: 30,
       }),
     ];
-    const rows = latestSessionArtifacts(turns, null, ROOT, agents, workers);
+    const rows = latestWorkerArtifacts(workers, ROOT);
     expect(
       rows.map((row) => [row.path, row.kind, row.source, row.sourceWorkerId]),
     ).toEqual([
       [
-        "/Users/me/worktree/docs/scout-report-w1.md",
+        `${ROOT}/docs/scout-report-w1.md`,
         "report",
         "agent_worker",
         "worker-scout",
       ],
       ["/tmp/analysis-notes.md", "doc", "agent_worker", "worker-scout"],
-      ["/Users/me/shared/child.html", "doc", "main_session", null],
-      ["/tmp/report/main.md", "report", "main_session", null],
     ]);
-  });
-});
-
-describe("mergeSessionArtifacts", () => {
-  it("merges persisted workspace Spec/Plan and worker reports, pinned first", () => {
-    const derived = latestSessionArtifacts(
-      [
-        turn({
-          tool_calls: [
-            writeTool(
-              "tool-1",
-              ["/Users/me/worktree/docs/scout-report-w1.md"],
-              { finished_at: 5 },
-            ),
-            writeTool("tool-2", ["/tmp/extra-notes.md"], { finished_at: 3 }),
-          ],
-        }),
-      ],
-      null,
-      ROOT,
-    );
-    const persistedRows = [
-      persisted({
-        artifact_id: "a-plan",
-        path: ".ai-workflow/plans/feature/plan.md",
-        title: "Feature plan",
-        kind: "plan",
-        source: "main_session",
-        pinned: true,
-        updated_at: 200,
-      }),
-      persisted({
-        artifact_id: "a-spec",
-        path: "docs/brief-spec.md",
-        title: "Brief spec",
-        kind: "spec",
-        source: "workspace",
-        pinned: false,
-        updated_at: 150,
-      }),
-      persisted({
-        artifact_id: "a-report",
-        path: "/Users/me/worktree/docs/scout-report-w1.md",
-        title: "Scout report",
-        kind: "report",
-        source: "agent_worker",
-        source_worker_id: "worker-scout",
-        pinned: false,
-        updated_at: 120,
-      }),
-    ];
-    const merged = mergeSessionArtifacts(derived, persistedRows);
-    expect(
-      merged.map((row) => [row.id, row.path, row.kind, row.pinned]),
-    ).toEqual([
-      ["a-plan", ".ai-workflow/plans/feature/plan.md", "plan", true],
-      ["a-spec", "docs/brief-spec.md", "spec", false],
-      [
-        "a-report",
-        "/Users/me/worktree/docs/scout-report-w1.md",
-        "report",
-        false,
-      ],
-      ["derived:/tmp/extra-notes.md", "/tmp/extra-notes.md", "doc", false],
-    ]);
-    const report = merged.find((row) => row.id === "a-report");
-    expect(report?.source).toBe("agent_worker");
-    expect(report?.sourceWorkerId).toBe("worker-scout");
-    expect(report?.artifact?.artifact_id).toBe("a-report");
-    expect(report?.title).toBe("Scout report");
-  });
-
-  it("returns persisted rows even when no derived documents exist", () => {
-    const merged = mergeSessionArtifacts(
-      [],
-      [
-        persisted({ artifact_id: "a1", pinned: true }),
-        persisted({
-          artifact_id: "a2",
-          path: "docs/notes.md",
-          kind: "doc",
-          pinned: false,
-          updated_at: 50,
-        }),
-      ],
-    );
-    expect(merged.map((row) => row.id)).toEqual(["a1", "a2"]);
   });
 });

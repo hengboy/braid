@@ -1,6 +1,7 @@
 import type {
   AgentTeamPlaybookRun,
   AgentTeamWorkerSummary,
+  SubagentSummary,
   Thread,
   ThreadArtifact,
   ToolCallProgress,
@@ -22,6 +23,12 @@ import {
 } from "./support/app-flow-harness";
 
 const ROOT = "/work/braid";
+const CARD_MARKDOWN = `# 实施方案\n\n${"x".repeat(450)}`;
+const UPDATED_CARD_MARKDOWN = `# 实施方案\n\n${"y".repeat(450)}`;
+const CARD_PATH =
+  "/Users/me/Library/Application Support/Braid/session-documents/thread-1/turn-card.md";
+const REPORT_PATH =
+  "/Users/me/Library/Application Support/Braid/session-documents/thread-1/turn-report.md";
 
 function workspace(): Workspace {
   return {
@@ -75,7 +82,10 @@ function writeTool(
   };
 }
 
-function turn(toolCalls: ToolCallProgress[]): Turn {
+function turn(
+  toolCalls: ToolCallProgress[],
+  overrides: Partial<Turn> = {},
+): Turn {
   return {
     turn_id: "turn-1",
     thread_id: "thread-1",
@@ -107,6 +117,69 @@ function turn(toolCalls: ToolCallProgress[]): Turn {
     items: [],
     rolled_back_at: null,
     rolled_back_by_checkpoint_id: null,
+    ...overrides,
+  };
+}
+
+function cardTurn(overrides: Partial<Turn> = {}): Turn {
+  return turn([], {
+    turn_id: "turn-card",
+    assistant_message: CARD_MARKDOWN,
+    finished_at: 20,
+    ...overrides,
+  });
+}
+
+/** A legacy write-only turn whose newly created documents must never list. */
+function legacyWriteTurn(): Turn {
+  return turn(
+    [
+      writeTool("plan-write", `${ROOT}/.ai-workflow/plans/feature/plan.md`, 5),
+      writeTool("external-doc", "/Users/me/Documents/export-benchmark.html", 4),
+      writeTool("code-edit", `${ROOT}/src/app.ts`, 6),
+    ],
+    { turn_id: "turn-legacy-write", finished_at: 10 },
+  );
+}
+
+function defaultTurns(): Turn[] {
+  return [cardTurn(), legacyWriteTurn()];
+}
+
+function subagent(overrides: Partial<SubagentSummary> = {}): SubagentSummary {
+  return {
+    subagent_id: "sa-doc",
+    thread_id: "thread-1",
+    parent_turn_id: "turn-legacy-write",
+    parent_tool_call_id: null,
+    provider: "opencode",
+    model: "claude-sonnet-4",
+    title: "Write docs",
+    status: "completed",
+    progress: null,
+    result_preview: null,
+    error_code: null,
+    started_at: 5,
+    finished_at: 9,
+    changed_files: [
+      {
+        path: `${ROOT}/docs/subagent-report-w1.md`,
+        additions: 64,
+        deletions: 0,
+        is_new: true,
+      },
+    ],
+    capabilities: {
+      native_child_events: true,
+      steer: false,
+      cancel: false,
+      child_approval: false,
+      session_fork: false,
+    },
+    item_count: 0,
+    last_sequence: 0,
+    isolated_browser_only: false,
+    ...overrides,
   };
 }
 
@@ -190,25 +263,68 @@ function worker(
   };
 }
 
-function persistedPlan(): ThreadArtifact {
+function persistedDocument(
+  overrides: Partial<ThreadArtifact> = {},
+): ThreadArtifact {
   return {
-    artifact_id: "artifact-plan",
+    artifact_id: "artifact-card-plan",
     thread_id: "thread-1",
-    path: ".ai-workflow/plans/feature/plan.md",
-    title: "Feature plan",
+    path: CARD_PATH,
+    title: "实施方案",
     kind: "plan",
-    source: "workspace",
+    source: "card_document",
     source_worker_id: null,
     pinned: false,
     created_at: 100,
     updated_at: 500,
+    ...overrides,
   };
+}
+
+function defaultArtifacts(): ThreadArtifact[] {
+  return [
+    persistedDocument(),
+    persistedDocument({
+      artifact_id: "artifact-card-report",
+      path: REPORT_PATH,
+      title: "性能测试报告",
+      kind: "report",
+      updated_at: 400,
+    }),
+    persistedDocument({
+      artifact_id: "artifact-legacy-workspace",
+      path: ".ai-workflow/plans/feature/plan.md",
+      title: "Feature plan",
+      kind: "plan",
+      source: "workspace",
+      pinned: true,
+      updated_at: 900,
+    }),
+    persistedDocument({
+      artifact_id: "artifact-legacy-session",
+      path: "/Users/me/Documents/legacy-session.md",
+      title: "Legacy session",
+      kind: "doc",
+      source: "main_session",
+      updated_at: 800,
+    }),
+    persistedDocument({
+      artifact_id: "artifact-legacy-worker",
+      path: `${ROOT}/docs/scout-report-w1.md`,
+      title: "scout-report-w1.md",
+      kind: "report",
+      source: "agent_worker",
+      source_worker_id: "worker-scout",
+      updated_at: 700,
+    }),
+  ];
 }
 
 function renderWorkspace(
   options: {
     pluginEnabled?: boolean;
     turns?: Turn[];
+    subagents?: SubagentSummary[];
     workers?: AgentTeamWorkerSummary[];
     artifacts?: ThreadArtifact[];
     playbookRuns?: AgentTeamPlaybookRun[];
@@ -218,17 +334,14 @@ function renderWorkspace(
 ) {
   const onCommand = options.onCommand ?? vi.fn(async () => ({ ok: true }));
   const onOpenFile = options.onOpenFile ?? vi.fn();
-  const turns = options.turns ?? [
-    turn([
-      writeTool("plan-write", `${ROOT}/.ai-workflow/plans/feature/plan.md`, 5),
-      writeTool("external-doc", "/Users/me/Documents/export-benchmark.html", 4),
-      writeTool("code-edit", `${ROOT}/src/app.ts`, 6),
-    ]),
-  ];
-  const view = render(
+  const turns = options.turns ?? defaultTurns();
+  const workers = options.workers ?? [worker()];
+  const subagents = options.subagents ?? [subagent()];
+  const artifacts = options.artifacts ?? defaultArtifacts();
+  const build = (nextTurns: Turn[]) => (
     <ThreadWorkspace
       thread={thread()}
-      turns={turns}
+      turns={nextTurns}
       queuedTurns={[]}
       approvals={[]}
       workspace={workspace()}
@@ -238,17 +351,24 @@ function renderWorkspace(
       reviewOpen={false}
       onToggleReview={() => undefined}
       onOpenFile={onOpenFile}
-      agentTeamWorkers={options.workers ?? [worker()]}
-      threadArtifacts={options.artifacts ?? [persistedPlan()]}
+      subagents={subagents}
+      agentTeamWorkers={workers}
+      threadArtifacts={artifacts}
       playbookRuns={options.playbookRuns ?? []}
       onOpenAgentTeamWorker={vi.fn()}
-    />,
+    />
   );
-  return { ...view, onCommand, onOpenFile };
+  const view = render(build(turns));
+  return {
+    ...view,
+    onCommand,
+    onOpenFile,
+    rerenderTurns: (nextTurns: Turn[]) => view.rerender(build(nextTurns)),
+  };
 }
 
 describe("ThreadWorkspace Artifacts integration", () => {
-  it("merges derived documents with persisted artifacts and keeps one badge/pin list", async () => {
+  it("renders only persisted card documents with badge, open and pin actions", async () => {
     const user = userEvent.setup();
     const onOpenFile = vi.fn();
     const onCommand = vi.fn(async () => ({ ok: true }));
@@ -264,25 +384,30 @@ describe("ThreadWorkspace Artifacts integration", () => {
     const rows = Array.from(
       section.querySelectorAll("[data-session-context-artifact]"),
     );
-    const paths = rows.map((row) =>
-      row.getAttribute("data-session-context-artifact"),
+    expect(
+      rows.map((row) => row.getAttribute("data-session-context-artifact")),
+    ).toEqual([CARD_PATH, REPORT_PATH]);
+
+    // Legacy file_change writes, subagent/worker files and old persisted rows
+    // never enter the document list.
+    expect(section.textContent).not.toContain(
+      ".ai-workflow/plans/feature/plan.md",
     );
-    expect(paths).toContain(".ai-workflow/plans/feature/plan.md");
-    expect(paths).toContain(`${ROOT}/docs/scout-report-w1.md`);
-    expect(paths).toContain("/Users/me/Documents/export-benchmark.html");
-    // Workspace code edits never pollute Artifacts.
+    expect(section.textContent).not.toContain("export-benchmark.html");
     expect(section.textContent).not.toContain("src/app.ts");
-    expect(section.textContent).not.toContain("src/export/code.ts");
+    expect(section.textContent).not.toContain("scout-report-w1.md");
+    expect(section.textContent).not.toContain("subagent-report-w1.md");
+    expect(section.textContent).not.toContain("legacy-session.md");
 
     const planRow = section.querySelector(
-      '[data-session-context-artifact=".ai-workflow/plans/feature/plan.md"]',
+      `[data-session-context-artifact="${CARD_PATH}"]`,
     ) as HTMLElement;
     expect(planRow).toHaveAttribute("data-artifact-kind", "plan");
     expect(
       within(planRow).getByTestId("session-context-artifact-kind"),
     ).toHaveTextContent("Plan");
     const reportRow = section.querySelector(
-      `[data-session-context-artifact="${ROOT}/docs/scout-report-w1.md"]`,
+      `[data-session-context-artifact="${REPORT_PATH}"]`,
     ) as HTMLElement;
     expect(reportRow).toHaveAttribute("data-artifact-kind", "report");
     expect(
@@ -290,41 +415,83 @@ describe("ThreadWorkspace Artifacts integration", () => {
     ).toHaveTextContent("Report");
 
     await user.click(reportRow);
-    expect(onOpenFile).toHaveBeenCalledWith(`${ROOT}/docs/scout-report-w1.md`);
+    expect(onOpenFile).toHaveBeenCalledWith(REPORT_PATH);
 
-    // Pinned persisted row calls thread_artifact_set_pinned.
+    // Pinned card rows persist through thread_artifact_set_pinned.
     const planPin = section.querySelector(
-      '[data-session-context-artifact-pin=".ai-workflow/plans/feature/plan.md"]',
+      `[data-session-context-artifact-pin="${CARD_PATH}"]`,
     ) as HTMLElement;
     await user.click(planPin);
     await waitFor(() =>
       expect(onCommand).toHaveBeenCalledWith({
         method: "thread_artifact_set_pinned",
         thread_id: "thread-1",
-        artifact_id: "artifact-plan",
+        artifact_id: "artifact-card-plan",
         pinned: true,
       }),
     );
+  });
 
-    // Derived worker report is persisted through thread_artifact_upsert on Pin.
-    const reportPin = section.querySelector(
-      `[data-session-context-artifact-pin="${ROOT}/docs/scout-report-w1.md"]`,
-    ) as HTMLElement;
-    await user.click(reportPin);
+  it("auto-saves card documents once and only resends changed content", async () => {
+    const onCommand = vi.fn(async () => ({ ok: true }));
+    const { rerenderTurns } = renderWorkspace({
+      onCommand,
+      turns: [cardTurn()],
+      artifacts: [],
+    });
+
     await waitFor(() =>
-      expect(onCommand).toHaveBeenCalledWith(
-        expect.objectContaining({
-          method: "thread_artifact_upsert",
-          thread_id: "thread-1",
-          path: `${ROOT}/docs/scout-report-w1.md`,
-          title: "scout-report-w1.md",
-          kind: "report",
-          source: "agent_worker",
-          source_worker_id: "worker-scout",
-          pinned: true,
-        }),
-      ),
+      expect(onCommand).toHaveBeenCalledWith({
+        method: "thread_artifact_save_document",
+        thread_id: "thread-1",
+        turn_id: "turn-card",
+        title: "实施方案",
+        kind: "plan",
+        markdown: CARD_MARKDOWN,
+      }),
     );
+    expect(onCommand).toHaveBeenCalledTimes(1);
+
+    // A refreshed snapshot with the same card content is not sent again.
+    rerenderTurns([cardTurn()]);
+    expect(onCommand).toHaveBeenCalledTimes(1);
+
+    // Changed card content is saved again.
+    rerenderTurns([cardTurn({ assistant_message: UPDATED_CARD_MARKDOWN })]);
+    expect(onCommand).toHaveBeenCalledTimes(2);
+    expect(onCommand).toHaveBeenLastCalledWith({
+      method: "thread_artifact_save_document",
+      thread_id: "thread-1",
+      turn_id: "turn-card",
+      title: "实施方案",
+      kind: "plan",
+      markdown: UPDATED_CARD_MARKDOWN,
+    });
+  });
+
+  it("retries a rejected card save", async () => {
+    const onCommand = vi.fn(async () => ({ ok: false }));
+    const { rerenderTurns } = renderWorkspace({
+      onCommand,
+      turns: [cardTurn()],
+      artifacts: [],
+    });
+
+    await waitFor(() => expect(onCommand).toHaveBeenCalledTimes(1));
+    await Promise.resolve();
+    rerenderTurns([cardTurn()]);
+    expect(onCommand).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not save legacy file_change, subagent or worker documents", async () => {
+    const onCommand = vi.fn(async () => ({ ok: true }));
+    renderWorkspace({
+      onCommand,
+      turns: [legacyWriteTurn()],
+      artifacts: [],
+    });
+    expect(screen.queryByTestId("session-context-artifacts")).toBeNull();
+    expect(onCommand).not.toHaveBeenCalled();
   });
 
   it("keeps generic Artifacts available as a core feature", async () => {
@@ -339,7 +506,7 @@ describe("ThreadWorkspace Artifacts integration", () => {
     expect(section).toBeVisible();
     await user.click(screen.getByTestId("session-context-artifacts-toggle"));
     const planPin = section.querySelector(
-      '[data-session-context-artifact-pin=".ai-workflow/plans/feature/plan.md"]',
+      `[data-session-context-artifact-pin="${CARD_PATH}"]`,
     ) as HTMLElement;
     expect(planPin).toBeEnabled();
     await user.click(planPin);
@@ -347,13 +514,87 @@ describe("ThreadWorkspace Artifacts integration", () => {
       expect(onCommand).toHaveBeenCalledWith(
         expect.objectContaining({
           method: "thread_artifact_set_pinned",
-          artifact_id: "artifact-plan",
+          artifact_id: "artifact-card-plan",
         }),
       ),
     );
     expect(
       screen.queryByTestId("session-context-agent-workers-readonly"),
     ).toBeNull();
+  });
+
+  it("pins a worker report through the worker-only derived helper", async () => {
+    const user = userEvent.setup();
+    const onCommand = vi.fn(async () => ({ ok: true }));
+    renderWorkspace({
+      onCommand,
+      turns: [],
+      artifacts: [],
+    });
+    const workerRow = await screen.findByTestId(
+      "agent-team-worker-worker-scout",
+    );
+    await user.click(within(workerRow).getByRole("button", { name: "Pin" }));
+    await waitFor(() =>
+      expect(onCommand).toHaveBeenCalledWith(
+        expect.objectContaining({
+          method: "thread_artifact_upsert",
+          thread_id: "thread-1",
+          path: `${ROOT}/docs/scout-report-w1.md`,
+          title: "scout-report-w1.md",
+          kind: "report",
+          source: "agent_worker",
+          source_worker_id: "worker-scout",
+          pinned: true,
+        }),
+      ),
+    );
+    // The worker report row still never enters the Artifacts list.
+    expect(screen.queryByTestId("session-context-artifacts")).toBeNull();
+  });
+
+  it("reflects a persisted pinned worker artifact and unpins it through thread_artifact_set_pinned", async () => {
+    const user = userEvent.setup();
+    const onCommand = vi.fn(async () => ({ ok: true }));
+    renderWorkspace({
+      onCommand,
+      turns: [],
+      artifacts: [
+        persistedDocument(),
+        persistedDocument({
+          artifact_id: "artifact-worker-report",
+          path: `${ROOT}/docs/scout-report-w1.md`,
+          title: "scout-report-w1.md",
+          kind: "report",
+          source: "agent_worker",
+          source_worker_id: "worker-scout",
+          pinned: true,
+          updated_at: 700,
+        }),
+      ],
+    });
+    const workerRow = await screen.findByTestId(
+      "agent-team-worker-worker-scout",
+    );
+    await user.click(within(workerRow).getByRole("button", { name: "Pinned" }));
+    await waitFor(() =>
+      expect(onCommand).toHaveBeenCalledWith({
+        method: "thread_artifact_set_pinned",
+        thread_id: "thread-1",
+        artifact_id: "artifact-worker-report",
+        pinned: false,
+      }),
+    );
+
+    // The persisted worker row still never enters the Artifacts document list.
+    await user.click(screen.getByTestId("session-context-artifacts-toggle"));
+    const section = screen.getByTestId("session-context-artifacts");
+    expect(
+      Array.from(
+        section.querySelectorAll("[data-session-context-artifact]"),
+      ).map((row) => row.getAttribute("data-session-context-artifact")),
+    ).toEqual([CARD_PATH]);
+    expect(section.textContent).not.toContain("scout-report-w1.md");
   });
 });
 
@@ -374,7 +615,7 @@ describe("App persisted Artifacts wiring", () => {
       path: "docs/feature-plan.md",
       title: "Feature plan",
       kind: "plan",
-      source: "main_session",
+      source: "card_document",
       source_worker_id: null,
       pinned: false,
       created_at: 100,
