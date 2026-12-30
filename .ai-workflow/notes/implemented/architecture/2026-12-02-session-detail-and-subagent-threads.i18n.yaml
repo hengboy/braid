@@ -1,6 +1,0 @@
-# Bilingual-pair consistency record (.ai-workflow/notes/README.md): the git blob hash of each
-# side as of the last confirmed-consistent state. Both languages carry equal authority;
-# after editing either side, bring the other along and re-record with:
-# ai-workflow notes pairing --project <project-root> --write .ai-workflow/notes/implemented/architecture/2026-12-02-session-detail-and-subagent-threads.md
-2026-12-02-session-detail-and-subagent-threads.md: 959638c1a6208aa24f3e772c6f55e6d5db0ebbad
-2026-12-02-session-detail-and-subagent-threads.zh.md: 6a4ce80451039d93e25804839386bade2fa0d9ff

@@ -1,6 +1,0 @@
-# Bilingual-pair consistency record (.ai-workflow/notes/README.md): the git blob hash of each
-# side as of the last confirmed-consistent state. Both languages carry equal authority;
-# after editing either side, bring the other along and re-record with:
-# ai-workflow notes pairing --project <project-root> --write .ai-workflow/notes/implemented/process/2026-11-26-deterministic-verification-layer.md
-2026-11-26-deterministic-verification-layer.md: b527901d239f02b908aa99a1a0258d7b8e3190eb
-2026-11-26-deterministic-verification-layer.zh.md: 85f497506e657145b7c7e98a678c78d7b1993422
