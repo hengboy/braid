@@ -1027,12 +1027,35 @@ async fn fs_file_previews_absolute_documents_and_refuses_unsafe_paths() {
     std::fs::write(&secret, "secret").expect("write host data file");
     let secret_query = format!("/api/fs/file?path={}", encode_path(&secret));
     let refused = http(
-        router,
+        router.clone(),
         with_bearer(request("GET", &secret_query), MEMORY_TOKEN),
     )
     .await;
     assert_eq!(refused.status(), StatusCode::FORBIDDEN);
     assert_eq!(body_json(refused).await["code"], json!("forbidden"));
+
+    let session_documents = r.state.data_dir.join("session-documents").join("thread-1");
+    std::fs::create_dir_all(&session_documents).expect("session documents dir");
+    let card = session_documents.join("turn-1.md");
+    std::fs::write(&card, "# card document").expect("write session document");
+    let card_query = format!("/api/fs/file?path={}", encode_path(&card));
+    let served = http(
+        router,
+        with_bearer(request("GET", &card_query), MEMORY_TOKEN),
+    )
+    .await;
+    assert_eq!(served.status(), StatusCode::OK);
+    assert_eq!(
+        served
+            .headers()
+            .get("content-type")
+            .and_then(|value| value.to_str().ok()),
+        Some("text/plain; charset=utf-8")
+    );
+    let body = to_bytes(served.into_body(), 1024 * 1024)
+        .await
+        .expect("read session document body");
+    assert_eq!(&body[..], b"# card document");
 }
 
 // AC-007: parent navigation walks from a listed directory up to the filesystem root.

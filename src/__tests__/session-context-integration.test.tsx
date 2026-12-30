@@ -1,5 +1,5 @@
 import { NO_PROJECT_ID } from "@braid/client-runtime";
-import type { ToolCallProgress } from "@braid/protocol-ts";
+import type { ThreadArtifact, ToolCallProgress } from "@braid/protocol-ts";
 import { screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -53,7 +53,25 @@ function makeToolCall(
   };
 }
 
-function setupThreadClient(defaultTurns = [persistedTurn()]) {
+function cardDocumentArtifact(): ThreadArtifact {
+  return {
+    artifact_id: "artifact-card-plan",
+    thread_id: "thread-1",
+    path: "/Users/me/Library/Application Support/Braid/session-documents/thread-1/turn-content.md",
+    title: "实施方案",
+    kind: "plan",
+    source: "card_document",
+    source_worker_id: null,
+    pinned: false,
+    created_at: 100,
+    updated_at: 100,
+  };
+}
+
+function setupThreadClient(
+  defaultTurns = [persistedTurn()],
+  threadArtifacts: ThreadArtifact[] = [],
+) {
   const client = createFakeClient();
   client.store.setHostDescriptor(client.hostId, hostDescriptor());
   client.http.listProjects.mockResolvedValue([project()]);
@@ -71,7 +89,11 @@ function setupThreadClient(defaultTurns = [persistedTurn()]) {
       },
     ],
   }));
-  seedThread(client, { title: "Auth refactor" }, { turns: defaultTurns });
+  seedThread(
+    client,
+    { title: "Auth refactor" },
+    { turns: defaultTurns, threadArtifacts },
+  );
   return client;
 }
 
@@ -263,7 +285,8 @@ describe("session context integration", () => {
         }),
       ],
     });
-    const client = setupThreadClient([turn]);
+    const threadArtifacts = [cardDocumentArtifact()];
+    const client = setupThreadClient([turn], threadArtifacts);
     const first = renderApp(client);
     await openThread("Auth refactor");
 
@@ -297,7 +320,7 @@ describe("session context integration", () => {
 
     // Simulate a refresh: a new store reads the persisted preferences back.
     first.unmount();
-    const reloaded = setupThreadClient([turn]);
+    const reloaded = setupThreadClient([turn], threadArtifacts);
     renderApp(reloaded);
     await openThread("Auth refactor");
     expect(screen.queryByTestId("session-context-changes")).toBeNull();

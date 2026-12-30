@@ -3,6 +3,7 @@ import type {
   AgentTeamWorkerSummary,
   BackgroundTaskSummary,
   Thread,
+  ThreadArtifact,
   ToolTodoItem,
   Turn,
 } from "@braid/protocol-ts";
@@ -73,24 +74,20 @@ function todoTurn(todos: ToolTodoItem[], overrides: Partial<Turn> = {}): Turn {
   });
 }
 
-/** A persisted turn whose completed write tool created one external document. */
-function writeTurn(path: string, finishedAt: number): Turn {
-  return persistedTurn({
-    turn_id: `turn-${path}`,
-    finished_at: finishedAt,
-    tool_calls: [
-      {
-        tool_call_id: `write-${path}`,
-        name: "write",
-        status: "completed",
-        output_preview: null,
-        blob_sha256: null,
-        category: "file_change",
-        finished_at: finishedAt,
-        metadata: { files: [{ path, is_new: true }], todos: [] },
-      },
-    ],
-  });
+/** One persisted card-document artifact row for the Artifacts section. */
+function cardArtifact(path: string, updatedAt: number): ThreadArtifact {
+  return {
+    artifact_id: `artifact-${path}`,
+    thread_id: "thread-1",
+    path,
+    title: path.slice(path.lastIndexOf("/") + 1),
+    kind: "doc",
+    source: "card_document",
+    source_worker_id: null,
+    pinned: false,
+    created_at: updatedAt,
+    updated_at: updatedAt,
+  };
 }
 
 function seedOpenThread(
@@ -100,12 +97,14 @@ function seedOpenThread(
     turns?: Turn[];
     subagents?: ReturnType<typeof subagentSummary>[];
     backgroundTasks?: BackgroundTaskSummary[];
+    threadArtifacts?: ThreadArtifact[];
   } = {},
 ): Thread {
   const seeded = seedThread(client, options.thread ?? {}, {
     turns: options.turns ?? [],
     subagents: options.subagents ?? [],
     backgroundTasks: options.backgroundTasks ?? [],
+    threadArtifacts: options.threadArtifacts ?? [],
   });
   client.http.listThreads.mockResolvedValue([seeded]);
   return seeded;
@@ -2439,16 +2438,15 @@ describe("artifacts", () => {
     ).toBeNull();
   });
 
-  it("lists newly created external documents collapsed, newest first once expanded", async () => {
+  it("lists persisted card documents collapsed, newest first once expanded", async () => {
     const user = userEvent.setup();
     const client = createFakeClient();
     client.store.setHostDescriptor(client.hostId, hostDescriptor());
     const now = Date.now();
     seedOpenThread(client, {
-      // The older write leads the turns, so only the write time can order them.
-      turns: [
-        writeTurn("/Users/me/Documents/a.md", now - 3 * 60_000),
-        writeTurn("/Users/me/Documents/b.md", now - 2 * 60_000),
+      threadArtifacts: [
+        cardArtifact("/Users/me/Documents/a.md", now - 3 * 60_000),
+        cardArtifact("/Users/me/Documents/b.md", now - 2 * 60_000),
       ],
     });
     renderApp(client);
@@ -2509,9 +2507,9 @@ describe("artifacts", () => {
     Object.assign(client.http, { getFsFile });
     const now = Date.now();
     seedOpenThread(client, {
-      turns: [
-        writeTurn("/Users/me/Documents/a.md", now - 3 * 60_000),
-        writeTurn("/Users/me/Documents/b.md", now - 2 * 60_000),
+      threadArtifacts: [
+        cardArtifact("/Users/me/Documents/a.md", now - 3 * 60_000),
+        cardArtifact("/Users/me/Documents/b.md", now - 2 * 60_000),
       ],
     });
     renderApp(client);
@@ -2560,9 +2558,9 @@ describe("artifacts", () => {
     });
     const now = Date.now();
     seedOpenThread(client, {
-      turns: [
-        writeTurn("/Users/me/Documents/a.md", now - 3 * 60_000),
-        writeTurn("/Users/me/Documents/b.md", now - 2 * 60_000),
+      threadArtifacts: [
+        cardArtifact("/Users/me/Documents/a.md", now - 2 * 60_000),
+        cardArtifact("/Users/me/Documents/b.md", now - 3 * 60_000),
       ],
     });
     renderApp(client);
