@@ -72,6 +72,7 @@ import type {
   SetThreadArtifactPinnedRequest,
   Thread,
   ThreadArtifact,
+  ThreadArtifactContentResponse,
   ThreadArtifactsResponse,
   ThreadSearchResponse,
   Turn,
@@ -303,13 +304,22 @@ export class HttpClient {
   }
 
   /**
-   * Reads the hidden "No Project" scratch space. A host that has not created it
-   * answers `404`, which this reports as `null` instead of an error; every other
-   * failure still rejects so an unavailable host is visible.
+   * Reads the hidden "No Project" scratch space. A host may answer with the
+   * bare project, a `{ project }` envelope with a `null` project, or a `404`
+   * when the scratch space has not been created; the latter two report `null`
+   * instead of an error. Every other failure still rejects so an unavailable
+   * host stays visible.
    */
   async getNoProject(): Promise<Project | null> {
     try {
-      return await this.send<Project>("GET", "/api/no-project");
+      const body = await this.send<unknown>("GET", "/api/no-project");
+      if (isRecord(body) && "project" in body) {
+        const project = body.project;
+        return project === null || project === undefined
+          ? null
+          : (project as Project);
+      }
+      return body as Project;
     } catch (error) {
       if (error instanceof HttpError && error.status === 404) {
         return null;
@@ -625,6 +635,21 @@ export class HttpClient {
       `/api/threads/${encodeURIComponent(threadId)}/artifacts/${encodeURIComponent(artifactId)}`,
       request,
     );
+  }
+
+  /**
+   * Reads one persisted thread artifact's Markdown body wrapped with its
+   * artifact record.
+   */
+  async readThreadArtifact(
+    threadId: string,
+    artifactId: string,
+  ): Promise<string> {
+    const response = await this.send<ThreadArtifactContentResponse>(
+      "GET",
+      `/api/threads/${encodeURIComponent(threadId)}/artifacts/${encodeURIComponent(artifactId)}`,
+    );
+    return response.content;
   }
 
   /** Deletes one persisted thread artifact. */

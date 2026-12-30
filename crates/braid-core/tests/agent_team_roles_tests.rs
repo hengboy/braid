@@ -12,27 +12,34 @@ use braid_core::runtime::agent_team_agents::{
     BUILTIN_AGENT_SCOUT, DEFAULT_CUSTOM_AGENT_PROMPT, DEFAULT_IMPLEMENTER_PROMPT,
     DEFAULT_ORCHESTRATOR_PROMPT, DEFAULT_REVIEWER_PROMPT, DEFAULT_SCOUT_PROMPT,
     compose_effective_prompt, compose_effective_prompt_at_depth, host_guardrail_block,
-    host_guardrail_block_at_depth, is_builtin_agent, preview_agent_prompt, public_agent_profile,
-    resolve_effective_agent, resolve_effective_agents, select_heterogeneous_provider,
-    validate_agent_id,
+    host_guardrail_block_at_depth, host_guardrail_block_with_nonce_at_depth, is_builtin_agent,
+    load_legacy_agent_profile, preview_agent_prompt, public_agent_profile, resolve_effective_agent,
+    resolve_effective_agents, select_heterogeneous_provider, validate_agent_id,
 };
 use braid_core::runtime::{Runtime, RuntimeConfig, RuntimeHandle};
 use braid_core::storage::{AgentTeamAgentProfileRecord, Storage, StorageConfig};
 use braid_protocol::agent_team::{
     AgentTeamAgentUpsertInput, AgentTeamIsolationMode, AgentTeamPermissionPolicy, AgentTeamPolicy,
-    AgentTeamTaskPacket,
+    AgentTeamTaskPacket, AgentTeamTriggerSource, AgentTeamWorkerDecision,
+    AgentTeamWorkerDecisionStatus, AgentTeamWorkerEvent, AgentTeamWorkerEventKind,
+    AgentTeamWorkerItemKind, AgentTeamWorkerStatus, AgentTeamWorkerSummary,
 };
-use braid_protocol::domain::{InteractionMode, PermissionMode, ServerEvent};
+use braid_protocol::domain::{
+    InteractionMode, PermissionMode, ServerEvent, ThreadTeamMode, WorkspaceKind,
+};
 use braid_protocol::error::ErrorCode;
 use braid_protocol::host::{
     ModelDescriptor, ProviderCapabilities, ProviderHealth, ProviderHealthStatus, ProviderSummary,
 };
 use braid_protocol::rpc::{
     AgentTeamAgentDeleteParams, AgentTeamAgentListParams, AgentTeamAgentListResult,
-    AgentTeamAgentPreviewPromptParams, AgentTeamAgentPreviewPromptResult,
-    AgentTeamAgentResetParams, AgentTeamAgentResetResult, AgentTeamAgentUpsertParams,
-    AgentTeamAgentUpsertResult, AgentTeamPolicyUpdateParams, Command, CommandEnvelope,
-    CommandStatus, EventEnvelope, ThreadCreateParams,
+    AgentTeamAgentPreviewPromptParams, AgentTeamAgentResetParams, AgentTeamAgentResetResult,
+    AgentTeamAgentUpsertParams, AgentTeamAgentUpsertResult, AgentTeamPolicyUpdateParams,
+    AgentTeamWorkerListEventsParams, AgentTeamWorkerListEventsResult,
+    AgentTeamWorkerReplyDecisionParams, AgentTeamWorkerReplyDecisionResult,
+    AgentTeamWorkerSpawnParams, AgentTeamWorkerSpawnTarget, Command, CommandEnvelope,
+    CommandStatus, EventEnvelope, ThreadCreateParams, ThreadPromoteToOrchestratorParams,
+    ThreadPromoteToOrchestratorResult, ThreadSetTeamModeParams, ThreadSetTeamModeResult,
 };
 use tempfile::TempDir;
 use tokio::sync::broadcast;
@@ -108,7 +115,11 @@ async fn spawn_test_runtime(
         .expect("runtime should spawn");
 
     let project_id = storage
-        .create_project("Agent Team Demo", "/tmp/braid-agent-team-demo", "main")
+        .create_project(
+            "Agent Team Demo",
+            dir.to_str().expect("tempdir path"),
+            "main",
+        )
         .await
         .expect("project should be created")
         .project_id;
@@ -318,6 +329,17 @@ fn global_sparse_overrides_and_smart_provider_defaults() {
     ];
 
     let agents = resolve_effective_agents(&records, &summaries);
+    assert_eq!(agents.len(), 4);
+    assert!(
+        agents
+            .iter()
+            .all(|agent| agent.builtin && is_builtin_agent(&agent.agent_id))
+    );
+    assert!(
+        agents
+            .iter()
+            .all(|agent| agent.agent_id != "sec_auditor" && agent.agent_id != "no_prompt")
+    );
     let reviewer = agents
         .iter()
         .find(|agent| agent.agent_id == BUILTIN_AGENT_REVIEWER)
@@ -334,32 +356,45 @@ fn global_sparse_overrides_and_smart_provider_defaults() {
     assert_eq!(reviewer.system_prompt, DEFAULT_REVIEWER_PROMPT);
     assert_eq!(reviewer.updated_at, 100);
 
-    let auditor = agents
-        .iter()
-        .find(|agent| agent.agent_id == "sec_auditor")
-        .expect("sec_auditor");
+    // Non-built-in agent identifiers never resolve through the effective agent path, even with a
+    // persisted record.
+    assert!(resolve_effective_agent("sec_auditor", &records, &summaries).is_none());
+    assert!(resolve_effective_agent("no_prompt", &records, &summaries).is_none());
+    assert!(load_legacy_agent_profile(BUILTIN_AGENT_REVIEWER, &records, &summaries).is_none());
+
+    // Legacy persisted custom rows remain loadable for historical viewing with their stored fields.
+    let auditor = load_legacy_agent_profile("sec_auditor", &records, &summaries)
+        .expect("legacy sec_auditor resolves");
     assert!(!auditor.builtin);
+    assert!(!auditor.can_delegate);
+    assert_eq!(auditor.max_child_depth, 0);
     assert_eq!(auditor.display_name, "Security Auditor");
     assert_eq!(auditor.provider, "claude_code");
     assert_eq!(auditor.model, "claude-sonnet-4-6");
+    assert!(auditor.prefer_heterogeneous);
     assert_eq!(auditor.system_prompt, "Inspect auth boundaries.");
     assert_eq!(
         auditor.permission_policy,
         AgentTeamPermissionPolicy::ReadOnly
     );
+    assert_eq!(auditor.updated_at, 250);
 
-    let no_prompt = agents
-        .iter()
-        .find(|agent| agent.agent_id == "no_prompt")
-        .expect("no_prompt");
+    let no_prompt = load_legacy_agent_profile("no_prompt", &records, &summaries)
+        .expect("legacy no_prompt resolves");
+    assert!(!no_prompt.builtin);
+    assert!(!no_prompt.can_delegate);
+    assert_eq!(no_prompt.max_child_depth, 0);
     assert_eq!(no_prompt.display_name, "no_prompt");
     assert_eq!(no_prompt.system_prompt, "");
+    assert!(!no_prompt.prefer_heterogeneous);
+
+    assert!(load_legacy_agent_profile("missing_agent", &records, &summaries).is_none());
 
     let single = resolve_effective_agent(BUILTIN_AGENT_REVIEWER, &records, &summaries)
         .expect("reviewer resolves");
     assert_eq!(single, *reviewer);
 
-    // Public projection strips built-in prompts but keeps custom prompts.
+    // Public projection strips built-in prompts but keeps legacy custom prompts.
     let public_reviewer = public_agent_profile(reviewer.clone());
     assert_eq!(public_reviewer.system_prompt, "");
     assert_eq!(public_reviewer.display_name, "Reviewer");
@@ -492,6 +527,37 @@ fn heterogeneous_provider_selection_prefers_the_configured_default_model() {
 }
 
 #[test]
+fn prompts_and_guardrails_define_open_items_and_implementer_communication_tools() {
+    for prompt in [
+        DEFAULT_SCOUT_PROMPT,
+        DEFAULT_IMPLEMENTER_PROMPT,
+        DEFAULT_REVIEWER_PROMPT,
+        DEFAULT_ORCHESTRATOR_PROMPT,
+    ] {
+        assert!(prompt.contains("**Open items**"), "prompt: {prompt}");
+        assert!(prompt.contains("Summary"), "prompt: {prompt}");
+        assert!(prompt.contains("none"), "prompt: {prompt}");
+    }
+    assert!(DEFAULT_IMPLEMENTER_PROMPT.contains("agent_team_report_progress(worker_nonce"));
+    assert!(DEFAULT_IMPLEMENTER_PROMPT.contains("agent_team_request_decision(worker_nonce"));
+
+    let guardrails = host_guardrail_block_with_nonce_at_depth(
+        BUILTIN_AGENT_IMPLEMENTER,
+        AgentTeamPermissionPolicy::IsolatedWrite,
+        AgentTeamIsolationMode::IsolatedWorktree,
+        false,
+        0,
+        0,
+        Some("nonce-123"),
+    );
+    assert!(guardrails.contains("Report fields"));
+    assert!(guardrails.contains("Open items"));
+    assert!(guardrails.contains("none"));
+    assert!(guardrails.contains("agent_team_report_progress"));
+    assert!(guardrails.contains("agent_team_request_decision"));
+}
+
+#[test]
 fn compose_effective_prompt_and_preview_preserve_immutable_guardrails() {
     let guardrails = host_guardrail_block(
         BUILTIN_AGENT_REVIEWER,
@@ -546,8 +612,8 @@ fn compose_effective_prompt_and_preview_preserve_immutable_guardrails() {
     assert!(preview.composed_prompt.contains("[Task Packet]"));
     assert!(preview.host_guardrails.contains("braid-agent-team"));
 
-    // Custom profiles with an empty prompt preview the default custom fallback prompt.
-    let custom = resolve_effective_agent(
+    // Legacy custom profiles with an empty prompt preview the default custom fallback prompt.
+    let custom = load_legacy_agent_profile(
         "custom_preview",
         &[AgentTeamAgentProfileRecord {
             agent_id: "custom_preview".to_owned(),
@@ -592,7 +658,7 @@ async fn runtime_agent_team_role_crud_reset_delete_and_preview_end_to_end() {
             )],
         ),
     ];
-    let (_storage, handle, project_id, thread_id) = spawn_test_runtime(dir.path(), summaries).await;
+    let (storage, handle, project_id, thread_id) = spawn_test_runtime(dir.path(), summaries).await;
 
     // 1. Initial list returns the 4 built-in agents without scope parameters and without prompts.
     let list_resp = handle
@@ -611,6 +677,53 @@ async fn runtime_agent_team_role_crud_reset_delete_and_preview_end_to_end() {
             .agents
             .iter()
             .all(|agent| agent.builtin && agent.system_prompt.is_empty())
+    );
+
+    // Seed a legacy custom row directly through the storage layer to verify RPC delete/reset
+    // rejections preserve it while list still returns only the 4 built-in agents.
+    let legacy = storage
+        .upsert_agent_team_agent_profile(
+            &AgentTeamAgentUpsertInput {
+                agent_id: "legacy_bot".to_owned(),
+                display_name: Some("Legacy Bot".to_owned()),
+                provider: Some("claude_code".to_owned()),
+                model: Some("claude-sonnet-4-6".to_owned()),
+                reasoning_effort: Some("high".to_owned()),
+                permission_policy: Some(AgentTeamPermissionPolicy::AutoWrite),
+                prefer_heterogeneous: Some(true),
+                system_prompt: Some("Legacy custom prompt.".to_owned()),
+            },
+            10,
+        )
+        .await
+        .expect("legacy custom row should persist");
+    assert_eq!(legacy.agent_id, "legacy_bot");
+
+    async fn has_legacy_row(storage: &Storage) -> bool {
+        storage
+            .list_agent_team_agent_profiles()
+            .await
+            .expect("profile records")
+            .iter()
+            .any(|record| record.agent_id == "legacy_bot")
+    }
+    assert!(has_legacy_row(&storage).await);
+
+    let list_with_legacy = handle
+        .submit(envelope(
+            "cmd-list-with-legacy",
+            Command::AgentTeamAgentList(AgentTeamAgentListParams {}),
+        ))
+        .await
+        .expect("list with legacy row");
+    let with_legacy: AgentTeamAgentListResult =
+        serde_json::from_value(list_with_legacy.data).expect("list dto");
+    assert_eq!(with_legacy.agents.len(), 4);
+    assert!(
+        with_legacy
+            .agents
+            .iter()
+            .all(|agent| agent.builtin && agent.agent_id != "legacy_bot")
     );
 
     // 2. Built-in prompt writes are rejected and never persisted.
@@ -655,18 +768,18 @@ async fn runtime_agent_team_role_crud_reset_delete_and_preview_end_to_end() {
         AgentTeamPermissionPolicy::ReadOnly
     );
 
-    // 3. Built-in model/routing overrides remain editable; display name, permission and prompt
-    // stay fixed and public responses never expose the built-in prompt.
+    // 3. Built-in provider/model/effort/heterogeneous overrides remain editable; display name,
+    // permission and prompt are read-only and rejected explicitly (never silently ignored).
+    // Public responses never expose the built-in prompt.
     let upsert_reviewer = handle
         .submit(envelope(
             "cmd-upsert-reviewer",
             Command::AgentTeamAgentUpsert(AgentTeamAgentUpsertParams {
                 input: AgentTeamAgentUpsertInput {
                     agent_id: BUILTIN_AGENT_REVIEWER.to_owned(),
-                    display_name: Some("Ignored Name".to_owned()),
                     provider: Some("claude_code".to_owned()),
                     model: Some("claude-sonnet-4-6".to_owned()),
-                    permission_policy: Some(AgentTeamPermissionPolicy::AutoWrite),
+                    reasoning_effort: Some("high".to_owned()),
                     prefer_heterogeneous: Some(false),
                     ..AgentTeamAgentUpsertInput::default()
                 },
@@ -679,6 +792,11 @@ async fn runtime_agent_team_role_crud_reset_delete_and_preview_end_to_end() {
         serde_json::from_value(upsert_reviewer.data).expect("upsert dto");
     assert_eq!(reviewer_role.agent.provider, "claude_code");
     assert_eq!(reviewer_role.agent.model, "claude-sonnet-4-6");
+    assert_eq!(
+        reviewer_role.agent.reasoning_effort.as_deref(),
+        Some("high")
+    );
+    assert!(!reviewer_role.agent.prefer_heterogeneous);
     assert_eq!(reviewer_role.agent.display_name, "Reviewer");
     assert_eq!(
         reviewer_role.agent.permission_policy,
@@ -686,75 +804,106 @@ async fn runtime_agent_team_role_crud_reset_delete_and_preview_end_to_end() {
     );
     assert_eq!(reviewer_role.agent.system_prompt, "");
 
-    // 4. Previewing a built-in agent prompt is rejected.
-    let preview_builtin = handle
+    // display_name is read-only: an upsert carrying it is rejected with InvalidRequest.
+    let reject_display_name = handle
         .submit(envelope(
-            "cmd-preview-reviewer",
-            Command::AgentTeamAgentPreviewPrompt(AgentTeamAgentPreviewPromptParams {
-                agent_id: BUILTIN_AGENT_REVIEWER.to_owned(),
-                system_prompt_override: None,
-                permission_policy_override: None,
+            "cmd-upsert-display-name",
+            Command::AgentTeamAgentUpsert(AgentTeamAgentUpsertParams {
+                input: AgentTeamAgentUpsertInput {
+                    agent_id: BUILTIN_AGENT_REVIEWER.to_owned(),
+                    display_name: Some("Renamed Reviewer".to_owned()),
+                    provider: Some("codex".to_owned()),
+                    ..AgentTeamAgentUpsertInput::default()
+                },
             }),
         ))
         .await
-        .expect("preview builtin response");
-    assert_eq!(preview_builtin.status, CommandStatus::Rejected);
+        .expect("display_name upsert response");
+    assert_eq!(reject_display_name.status, CommandStatus::Rejected);
     assert_eq!(
-        preview_builtin.error.as_ref().map(|error| error.code),
+        reject_display_name.error.as_ref().map(|error| error.code),
         Some(ErrorCode::InvalidRequest)
     );
+    assert!(
+        reject_display_name
+            .error
+            .as_ref()
+            .is_some_and(|error| error.message.contains("display_name"))
+    );
 
-    // 5. Reset built-in reviewer restores default routing and the built-in prompt resolution.
-    let reset_reviewer = handle
+    // permission_policy is read-only: both known and unknown values are rejected explicitly.
+    for (idx, policy) in [
+        AgentTeamPermissionPolicy::AutoWrite,
+        AgentTeamPermissionPolicy::Unknown,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let reject_policy = handle
+            .submit(envelope(
+                &format!("cmd-upsert-policy-{idx}"),
+                Command::AgentTeamAgentUpsert(AgentTeamAgentUpsertParams {
+                    input: AgentTeamAgentUpsertInput {
+                        agent_id: BUILTIN_AGENT_REVIEWER.to_owned(),
+                        permission_policy: Some(policy),
+                        ..AgentTeamAgentUpsertInput::default()
+                    },
+                }),
+            ))
+            .await
+            .expect("permission_policy upsert response");
+        assert_eq!(reject_policy.status, CommandStatus::Rejected);
+        assert_eq!(
+            reject_policy.error.as_ref().map(|error| error.code),
+            Some(ErrorCode::InvalidRequest)
+        );
+    }
+    let list_after_read_only_rejects = handle
         .submit(envelope(
-            "cmd-reset-reviewer",
-            Command::AgentTeamAgentReset(AgentTeamAgentResetParams {
-                agent_id: Some(BUILTIN_AGENT_REVIEWER.to_owned()),
-            }),
+            "cmd-list-after-read-only-rejects",
+            Command::AgentTeamAgentList(AgentTeamAgentListParams {}),
         ))
         .await
-        .expect("reviewer reset");
-    assert_eq!(reset_reviewer.status, CommandStatus::Accepted);
-    let after_reset: AgentTeamAgentResetResult =
-        serde_json::from_value(reset_reviewer.data).expect("reset dto");
-    let reviewer = after_reset
+        .expect("list after read-only rejects");
+    let after_read_only_rejects: AgentTeamAgentListResult =
+        serde_json::from_value(list_after_read_only_rejects.data).expect("list dto");
+    let reviewer_after_rejects = after_read_only_rejects
         .agents
         .iter()
         .find(|agent| agent.agent_id == BUILTIN_AGENT_REVIEWER)
         .expect("reviewer");
-    assert_eq!(reviewer.provider, "codex");
-    assert_eq!(reviewer.model, "gpt-5.4");
-    assert_eq!(reviewer.system_prompt, "");
-    let resolved =
-        resolve_effective_agent(BUILTIN_AGENT_REVIEWER, &[], &[]).expect("builtin resolution");
-    assert_eq!(resolved.system_prompt, DEFAULT_REVIEWER_PROMPT);
+    assert_eq!(reviewer_after_rejects.provider, "claude_code");
+    assert_eq!(reviewer_after_rejects.model, "claude-sonnet-4-6");
+    assert_eq!(reviewer_after_rejects.display_name, "Reviewer");
+    assert_eq!(
+        reviewer_after_rejects.permission_policy,
+        AgentTeamPermissionPolicy::ReadOnly
+    );
 
-    // 6. Reject deleting built-in agents with InvalidRequest.
-    for (idx, builtin) in [
-        BUILTIN_AGENT_SCOUT,
-        BUILTIN_AGENT_IMPLEMENTER,
-        BUILTIN_AGENT_REVIEWER,
-    ]
-    .iter()
-    .enumerate()
+    // 4. Prompt preview is rejected for built-in and custom agents alike.
+    for (idx, agent_id) in [BUILTIN_AGENT_REVIEWER.to_owned(), "legacy_bot".to_owned()]
+        .into_iter()
+        .enumerate()
     {
-        let del = handle
+        let preview_rejected = handle
             .submit(envelope(
-                &format!("cmd-delete-builtin-{idx}"),
-                Command::AgentTeamAgentDelete(AgentTeamAgentDeleteParams {
-                    agent_id: (*builtin).to_owned(),
+                &format!("cmd-preview-rejected-{idx}"),
+                Command::AgentTeamAgentPreviewPrompt(AgentTeamAgentPreviewPromptParams {
+                    agent_id,
+                    system_prompt_override: None,
+                    permission_policy_override: None,
                 }),
             ))
             .await
-            .expect("delete builtin response");
-        assert_eq!(del.status, CommandStatus::Rejected);
+            .expect("preview response");
+        assert_eq!(preview_rejected.status, CommandStatus::Rejected);
         assert_eq!(
-            del.error.as_ref().map(|e| e.code),
+            preview_rejected.error.as_ref().map(|error| error.code),
             Some(ErrorCode::InvalidRequest)
         );
     }
 
-    // 7. Custom agent stores its prompt and previews both stored and draft prompt overrides.
+    // 5. Creating or modifying a custom agent over RPC is rejected.
     let create_custom = handle
         .submit(envelope(
             "cmd-custom-global",
@@ -770,101 +919,107 @@ async fn runtime_agent_team_role_crud_reset_delete_and_preview_end_to_end() {
         ))
         .await
         .expect("create custom");
-    assert_eq!(create_custom.status, CommandStatus::Accepted);
-    let created: AgentTeamAgentUpsertResult =
-        serde_json::from_value(create_custom.data).expect("custom dto");
-    assert_eq!(created.agent.system_prompt, "Analyze latency bottlenecks.");
-    assert_eq!(created.agent.display_name, "Perf Analyst");
+    assert_eq!(create_custom.status, CommandStatus::Rejected);
+    assert_eq!(
+        create_custom.error.as_ref().map(|error| error.code),
+        Some(ErrorCode::InvalidRequest)
+    );
+    assert!(
+        storage
+            .list_agent_team_agent_profiles()
+            .await
+            .expect("profile records")
+            .iter()
+            .all(|record| record.agent_id != "perf_analyst")
+    );
 
-    let preview_custom = handle
+    // 6. Resetting a non-built-in agent id is rejected and preserves the legacy row.
+    let reset_legacy = handle
         .submit(envelope(
-            "cmd-preview-custom",
-            Command::AgentTeamAgentPreviewPrompt(AgentTeamAgentPreviewPromptParams {
-                agent_id: "perf_analyst".to_owned(),
-                system_prompt_override: Some("Draft prompt for preview.".to_owned()),
-                permission_policy_override: Some(AgentTeamPermissionPolicy::IsolatedWrite),
+            "cmd-reset-legacy",
+            Command::AgentTeamAgentReset(AgentTeamAgentResetParams {
+                agent_id: Some("legacy_bot".to_owned()),
             }),
         ))
         .await
-        .expect("preview custom");
-    assert_eq!(preview_custom.status, CommandStatus::Accepted);
-    let preview: AgentTeamAgentPreviewPromptResult =
-        serde_json::from_value(preview_custom.data).expect("preview dto");
-    assert_eq!(preview.agent_id, "perf_analyst");
-    assert_eq!(preview.effective_agent_prompt, "Draft prompt for preview.");
-    assert!(
-        preview
-            .composed_prompt
-            .contains("Draft prompt for preview.")
+        .expect("reset legacy response");
+    assert_eq!(reset_legacy.status, CommandStatus::Rejected);
+    assert_eq!(
+        reset_legacy.error.as_ref().map(|error| error.code),
+        Some(ErrorCode::InvalidRequest)
     );
-    assert!(preview.composed_prompt.contains("isolated_worktree"));
-    assert!(
-        preview
-            .composed_prompt
-            .starts_with("[Braid Host Guardrails]")
-    );
+    assert!(has_legacy_row(&storage).await);
 
-    // Empty custom prompt resolves to an empty string and previews the default fallback prompt.
-    let create_empty = handle
+    // 7. Reset built-in reviewer restores default routing and the built-in prompt resolution.
+    let reset_reviewer = handle
         .submit(envelope(
-            "cmd-custom-empty",
+            "cmd-reset-reviewer",
+            Command::AgentTeamAgentReset(AgentTeamAgentResetParams {
+                agent_id: Some(BUILTIN_AGENT_REVIEWER.to_owned()),
+            }),
+        ))
+        .await
+        .expect("reviewer reset");
+    assert_eq!(reset_reviewer.status, CommandStatus::Accepted);
+    let after_reset: AgentTeamAgentResetResult =
+        serde_json::from_value(reset_reviewer.data).expect("reset dto");
+    assert_eq!(after_reset.agents.len(), 4);
+    let reviewer = after_reset
+        .agents
+        .iter()
+        .find(|agent| agent.agent_id == BUILTIN_AGENT_REVIEWER)
+        .expect("reviewer");
+    assert_eq!(reviewer.provider, "codex");
+    assert_eq!(reviewer.model, "gpt-5.4");
+    assert_eq!(reviewer.system_prompt, "");
+    assert!(has_legacy_row(&storage).await);
+    let resolved =
+        resolve_effective_agent(BUILTIN_AGENT_REVIEWER, &[], &[]).expect("builtin resolution");
+    assert_eq!(resolved.system_prompt, DEFAULT_REVIEWER_PROMPT);
+
+    // 8. Deleting any built-in or custom agent is rejected and never removes rows.
+    for (idx, agent_id) in [
+        BUILTIN_AGENT_SCOUT,
+        BUILTIN_AGENT_IMPLEMENTER,
+        BUILTIN_AGENT_REVIEWER,
+        "legacy_bot",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let del = handle
+            .submit(envelope(
+                &format!("cmd-delete-rejected-{idx}"),
+                Command::AgentTeamAgentDelete(AgentTeamAgentDeleteParams {
+                    agent_id: agent_id.to_owned(),
+                }),
+            ))
+            .await
+            .expect("delete response");
+        assert_eq!(del.status, CommandStatus::Rejected);
+        assert_eq!(
+            del.error.as_ref().map(|e| e.code),
+            Some(ErrorCode::InvalidRequest)
+        );
+    }
+    assert!(has_legacy_row(&storage).await);
+
+    // 9. Reset with no agent_id clears only built-in overrides, keeping legacy custom rows.
+    let upsert_scout = handle
+        .submit(envelope(
+            "cmd-upsert-scout",
             Command::AgentTeamAgentUpsert(AgentTeamAgentUpsertParams {
                 input: AgentTeamAgentUpsertInput {
-                    agent_id: "empty_bot".to_owned(),
+                    agent_id: BUILTIN_AGENT_SCOUT.to_owned(),
+                    provider: Some("claude_code".to_owned()),
+                    model: Some("claude-sonnet-4-6".to_owned()),
                     ..AgentTeamAgentUpsertInput::default()
                 },
             }),
         ))
         .await
-        .expect("create empty custom");
-    assert_eq!(create_empty.status, CommandStatus::Accepted);
-    let preview_empty = handle
-        .submit(envelope(
-            "cmd-preview-empty",
-            Command::AgentTeamAgentPreviewPrompt(AgentTeamAgentPreviewPromptParams {
-                agent_id: "empty_bot".to_owned(),
-                system_prompt_override: None,
-                permission_policy_override: None,
-            }),
-        ))
-        .await
-        .expect("preview empty custom");
-    let preview: AgentTeamAgentPreviewPromptResult =
-        serde_json::from_value(preview_empty.data).expect("preview dto");
-    assert_eq!(preview.effective_agent_prompt, DEFAULT_CUSTOM_AGENT_PROMPT);
-
-    // Delete removes the whole global custom row.
-    let delete_custom = handle
-        .submit(envelope(
-            "cmd-delete-custom",
-            Command::AgentTeamAgentDelete(AgentTeamAgentDeleteParams {
-                agent_id: "perf_analyst".to_owned(),
-            }),
-        ))
-        .await
-        .expect("delete custom");
-    assert_eq!(delete_custom.status, CommandStatus::Accepted);
-    assert_eq!(delete_custom.data["deleted"], true);
-    assert_eq!(delete_custom.data["deleted_count"], 1);
-
-    let list_after_delete = handle
-        .submit(envelope(
-            "cmd-list-after-delete",
-            Command::AgentTeamAgentList(AgentTeamAgentListParams {}),
-        ))
-        .await
-        .expect("list after delete");
-    let final_roles: AgentTeamAgentListResult =
-        serde_json::from_value(list_after_delete.data).expect("list dto");
-    assert_eq!(final_roles.agents.len(), 5);
-    assert!(
-        final_roles
-            .agents
-            .iter()
-            .all(|agent| agent.agent_id != "perf_analyst")
-    );
-
-    // Reset with no agent_id clears all built-in overrides only, keeping custom agents.
+        .expect("scout upsert");
+    assert_eq!(upsert_scout.status, CommandStatus::Accepted);
     let reset_all = handle
         .submit(envelope(
             "cmd-reset-all",
@@ -875,14 +1030,84 @@ async fn runtime_agent_team_role_crud_reset_delete_and_preview_end_to_end() {
     assert_eq!(reset_all.status, CommandStatus::Accepted);
     let after_reset_all: AgentTeamAgentResetResult =
         serde_json::from_value(reset_all.data).expect("reset dto");
+    assert_eq!(after_reset_all.agents.len(), 4);
     assert!(
         after_reset_all
             .agents
             .iter()
-            .any(|agent| agent.agent_id == "empty_bot")
+            .all(|agent| agent.builtin && agent.agent_id != "legacy_bot")
+    );
+    let scout = after_reset_all
+        .agents
+        .iter()
+        .find(|agent| agent.agent_id == BUILTIN_AGENT_SCOUT)
+        .expect("scout");
+    assert_eq!(scout.provider, "codex");
+    assert_eq!(scout.model, "gpt-5.4");
+    let records = storage
+        .list_agent_team_agent_profiles()
+        .await
+        .expect("profile records");
+    assert!(records.iter().any(|record| record.agent_id == "legacy_bot"));
+    assert!(
+        records
+            .iter()
+            .all(|record| !is_builtin_agent(&record.agent_id))
     );
 
     let _ = (project_id, thread_id);
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn spawning_non_builtin_worker_is_rejected_and_creates_no_worker() {
+    let dir = TempDir::new().expect("tempdir");
+    let summaries = vec![provider_summary(
+        "codex",
+        ProviderHealthStatus::Ready,
+        vec![model_desc("gpt-5.4", &["medium", "high"], Some("medium"))],
+    )];
+    let (storage, handle, _project_id, thread_id) = spawn_test_runtime(dir.path(), summaries).await;
+
+    let response = handle
+        .submit(envelope(
+            "cmd-spawn-custom-agent",
+            Command::AgentTeamWorkerSpawn(AgentTeamWorkerSpawnParams {
+                thread_id: thread_id.clone(),
+                parent_turn_id: None,
+                trigger_source: AgentTeamTriggerSource::UserMention,
+                permission_mode: None,
+                targets: vec![AgentTeamWorkerSpawnTarget {
+                    agent_id: Some("custom_bot".to_owned()),
+                    provider: Some("codex".to_owned()),
+                    model: Some("gpt-5.4".to_owned()),
+                    reasoning_effort: None,
+                    permission_policy: None,
+                    isolation_mode: None,
+                    title: None,
+                    auto_feedback: None,
+                    direction: Some("inspect".to_owned()),
+                    stage_id: None,
+                    task_packet: AgentTeamTaskPacket {
+                        goal: "do custom work".to_owned(),
+                        ..AgentTeamTaskPacket::default()
+                    },
+                }],
+            }),
+        ))
+        .await
+        .expect("spawn response");
+    assert_eq!(response.status, CommandStatus::Rejected);
+    assert_eq!(
+        response.error.as_ref().map(|error| error.code),
+        Some(ErrorCode::ValidationFailed)
+    );
+    let workers = storage
+        .list_agent_team_workers(&thread_id)
+        .await
+        .expect("workers list");
+    assert!(workers.is_empty());
+
     handle.shutdown().await;
 }
 
@@ -1062,8 +1287,10 @@ fn custom_roles_cannot_escalate_delegation_fields() {
             max_child_depth: None,
         },
     ];
-    let custom =
-        resolve_effective_agent("custom_bot", &records, &[]).expect("custom agent resolves");
+    // Non-built-in ids never resolve as effective agents, even with a persisted record.
+    assert!(resolve_effective_agent("custom_bot", &records, &[]).is_none());
+    let custom = load_legacy_agent_profile("custom_bot", &records, &[])
+        .expect("legacy custom agent resolves");
     assert!(!custom.builtin);
     assert!(!custom.can_delegate);
     assert_eq!(custom.max_child_depth, 0);
@@ -1072,6 +1299,11 @@ fn custom_roles_cannot_escalate_delegation_fields() {
         AgentTeamPermissionPolicy::AutoWrite
     );
     assert_eq!(custom.display_name, "Custom Bot");
+    assert_eq!(custom.provider, "codex");
+    assert_eq!(custom.model, "gpt-5.4");
+    assert_eq!(custom.system_prompt, "Do custom work.");
+    assert!(!custom.prefer_heterogeneous);
+    assert!(load_legacy_agent_profile(BUILTIN_AGENT_ORCHESTRATOR, &records, &[]).is_none());
 
     // An override row for the built-in orchestrator keeps host-controlled prompt, name, permission
     // and delegation limits.
@@ -1192,4 +1424,553 @@ fn orchestrator_guardrail_is_coordinator_only_above_max_child_depth() {
             "{label} must forbid presenting worker claims as verified facts"
         );
     }
+}
+
+#[tokio::test]
+async fn runtime_thread_team_mode_worker_decision_and_event_routes() {
+    let dir = TempDir::new().expect("tempdir");
+    let summaries = vec![provider_summary(
+        "codex",
+        ProviderHealthStatus::Ready,
+        vec![model_desc("gpt-5.4", &["medium", "high"], Some("medium"))],
+    )];
+    let (storage, handle, project_id, thread_id) = spawn_test_runtime(dir.path(), summaries).await;
+
+    let set_orchestrator = handle
+        .submit(envelope(
+            "cmd-set-orchestrator",
+            Command::ThreadSetTeamMode(ThreadSetTeamModeParams {
+                thread_id: thread_id.clone(),
+                mode: ThreadTeamMode::Orchestrator,
+            }),
+        ))
+        .await
+        .expect("set team mode should succeed");
+    assert_eq!(set_orchestrator.status, CommandStatus::Accepted);
+    let set_result: ThreadSetTeamModeResult =
+        serde_json::from_value(set_orchestrator.data).expect("team mode result");
+    assert_eq!(set_result.thread.team_mode, ThreadTeamMode::Orchestrator);
+    assert_eq!(
+        storage
+            .get_thread(&thread_id)
+            .await
+            .expect("thread read")
+            .expect("thread exists")
+            .team_mode,
+        ThreadTeamMode::Orchestrator
+    );
+
+    let set_standard = handle
+        .submit(envelope(
+            "cmd-set-standard",
+            Command::ThreadSetTeamMode(ThreadSetTeamModeParams {
+                thread_id: thread_id.clone(),
+                mode: ThreadTeamMode::Standard,
+            }),
+        ))
+        .await
+        .expect("set standard mode should succeed");
+    assert_eq!(set_standard.status, CommandStatus::Accepted);
+
+    let promoted = handle
+        .submit(envelope(
+            "cmd-promote",
+            Command::ThreadPromoteToOrchestrator(ThreadPromoteToOrchestratorParams {
+                thread_id: thread_id.clone(),
+                provider: Some("codex".to_owned()),
+                model: Some("gpt-5.4".to_owned()),
+                reasoning_effort: Some("high".to_owned()),
+                message: None,
+                start_workflow: None,
+            }),
+        ))
+        .await
+        .expect("promote should succeed");
+    assert_eq!(promoted.status, CommandStatus::Accepted);
+    let promoted_result: ThreadPromoteToOrchestratorResult =
+        serde_json::from_value(promoted.data).expect("promote result");
+    assert_eq!(
+        promoted_result.thread.team_mode,
+        ThreadTeamMode::Orchestrator
+    );
+    assert_eq!(promoted_result.thread.provider, "codex");
+    assert_eq!(promoted_result.thread.model, "gpt-5.4");
+    assert_eq!(
+        promoted_result.thread.reasoning_effort.as_deref(),
+        Some("high")
+    );
+    assert_eq!(promoted_result.thread.provider_session_id, None);
+    assert!(promoted_result.playbook_run.is_none());
+
+    let workspace_id = storage
+        .list_workspaces(&project_id)
+        .await
+        .expect("workspaces")
+        .into_iter()
+        .find(|workspace| matches!(workspace.kind, WorkspaceKind::Main))
+        .expect("main workspace")
+        .workspace_id;
+    let worker = AgentTeamWorkerSummary {
+        worker_id: "worker-decision".to_owned(),
+        short_id: "decision".to_owned(),
+        parent_thread_id: thread_id.clone(),
+        trigger_source: AgentTeamTriggerSource::LeadMcp,
+        agent_id: Some(BUILTIN_AGENT_IMPLEMENTER.to_owned()),
+        title: "Decision worker".to_owned(),
+        provider: "codex".to_owned(),
+        model: "gpt-5.4".to_owned(),
+        permission_policy: AgentTeamPermissionPolicy::ReadOnly,
+        isolation_mode: AgentTeamIsolationMode::SharedRead,
+        workspace_id,
+        status: AgentTeamWorkerStatus::WaitingDecision,
+        task_packet: AgentTeamTaskPacket::default(),
+        latest_progress: Some("waiting on API choice".to_owned()),
+        latest_progress_percent: Some(35),
+        progress_updated_at: Some(950),
+        created_at: 1_000,
+        ..AgentTeamWorkerSummary::default()
+    };
+    storage
+        .insert_agent_team_worker(&worker)
+        .await
+        .expect("worker insert");
+    storage
+        .insert_agent_team_worker_decision(&AgentTeamWorkerDecision {
+            decision_id: "decision-1".to_owned(),
+            worker_id: worker.worker_id.clone(),
+            parent_thread_id: thread_id.clone(),
+            turn_ordinal: 1,
+            question: "Choose an API shape".to_owned(),
+            options: vec!["A".to_owned(), "B".to_owned()],
+            recommended_option: Some("A".to_owned()),
+            impact: Some("affects the public API".to_owned()),
+            status: AgentTeamWorkerDecisionStatus::Pending,
+            created_at: 1_100,
+            ..AgentTeamWorkerDecision::default()
+        })
+        .await
+        .expect("decision insert");
+
+    let listed = handle
+        .submit(envelope(
+            "cmd-list-events",
+            Command::AgentTeamWorkerListEvents(AgentTeamWorkerListEventsParams {
+                thread_id: thread_id.clone(),
+                worker_id: Some(worker.worker_id.clone()),
+                after_created_at: None,
+                limit: None,
+            }),
+        ))
+        .await
+        .expect("list events should succeed");
+    assert_eq!(listed.status, CommandStatus::Accepted);
+    let listed_result: AgentTeamWorkerListEventsResult =
+        serde_json::from_value(listed.data).expect("list events result");
+    assert!(listed_result.events.is_empty());
+    assert_eq!(listed_result.decisions.len(), 1);
+    assert_eq!(
+        listed_result.decisions[0].status,
+        AgentTeamWorkerDecisionStatus::Pending
+    );
+
+    let replied = handle
+        .submit(envelope(
+            "cmd-reply-decision",
+            Command::AgentTeamWorkerReplyDecision(AgentTeamWorkerReplyDecisionParams {
+                thread_id: thread_id.clone(),
+                worker_id: worker.worker_id.clone(),
+                decision_id: Some("decision-1".to_owned()),
+                text: "Use option A".to_owned(),
+            }),
+        ))
+        .await
+        .expect("reply decision should succeed");
+    assert_eq!(replied.status, CommandStatus::Accepted);
+    let reply_result: AgentTeamWorkerReplyDecisionResult =
+        serde_json::from_value(replied.data).expect("reply decision result");
+    assert!(reply_result.worker.pending_decision.is_none());
+    assert_eq!(reply_result.worker.status, AgentTeamWorkerStatus::Preparing);
+    // Resuming the worker starts a new turn, so stale progress fields are cleared.
+    assert_eq!(reply_result.worker.latest_progress, None);
+    assert_eq!(reply_result.worker.latest_progress_percent, None);
+    assert_eq!(reply_result.worker.progress_updated_at, None);
+    let resolved = reply_result.decision.expect("resolved decision");
+    assert_eq!(
+        resolved.status,
+        AgentTeamWorkerDecisionStatus::AnsweredByUser
+    );
+    assert_eq!(resolved.answer_text.as_deref(), Some("Use option A"));
+    assert_eq!(resolved.answered_by.as_deref(), Some("user"));
+    assert!(resolved.resolved_at.is_some());
+
+    let listed_after = handle
+        .submit(envelope(
+            "cmd-list-events-after",
+            Command::AgentTeamWorkerListEvents(AgentTeamWorkerListEventsParams {
+                thread_id,
+                worker_id: Some(worker.worker_id),
+                after_created_at: None,
+                limit: None,
+            }),
+        ))
+        .await
+        .expect("list events after reply should succeed");
+    let listed_after_result: AgentTeamWorkerListEventsResult =
+        serde_json::from_value(listed_after.data).expect("list events after result");
+    assert_eq!(listed_after_result.events.len(), 1);
+    assert_eq!(
+        listed_after_result.events[0].kind,
+        AgentTeamWorkerEventKind::DecisionAnswered
+    );
+    assert_eq!(listed_after_result.events[0].summary, "Use option A");
+    assert_eq!(
+        listed_after_result.decisions[0].status,
+        AgentTeamWorkerDecisionStatus::AnsweredByUser
+    );
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn leader_decision_reply_while_running_steers_worker_and_dedups_events() {
+    let dir = TempDir::new().expect("tempdir");
+    let summaries = vec![provider_summary(
+        "codex",
+        ProviderHealthStatus::Ready,
+        vec![model_desc("gpt-5.4", &["medium", "high"], Some("medium"))],
+    )];
+    let (storage, handle, project_id, thread_id) = spawn_test_runtime(dir.path(), summaries).await;
+    let workspace_id = storage
+        .list_workspaces(&project_id)
+        .await
+        .expect("workspaces")
+        .into_iter()
+        .find(|workspace| matches!(workspace.kind, WorkspaceKind::Main))
+        .expect("main workspace")
+        .workspace_id;
+    let worker = AgentTeamWorkerSummary {
+        worker_id: "worker-running-decision".to_owned(),
+        short_id: "running-decision".to_owned(),
+        parent_thread_id: thread_id.clone(),
+        trigger_source: AgentTeamTriggerSource::LeadMcp,
+        agent_id: Some(BUILTIN_AGENT_IMPLEMENTER.to_owned()),
+        title: "Running decision worker".to_owned(),
+        provider: "codex".to_owned(),
+        model: "gpt-5.4".to_owned(),
+        permission_policy: AgentTeamPermissionPolicy::ReadOnly,
+        isolation_mode: AgentTeamIsolationMode::SharedRead,
+        workspace_id,
+        status: AgentTeamWorkerStatus::Running,
+        task_packet: AgentTeamTaskPacket::default(),
+        created_at: 1_000,
+        ..AgentTeamWorkerSummary::default()
+    };
+    storage
+        .insert_agent_team_worker(&worker)
+        .await
+        .expect("worker insert");
+    storage
+        .insert_agent_team_worker_decision(&AgentTeamWorkerDecision {
+            decision_id: "decision-running".to_owned(),
+            worker_id: worker.worker_id.clone(),
+            parent_thread_id: thread_id.clone(),
+            turn_ordinal: 1,
+            question: "Which migration order?".to_owned(),
+            options: vec!["A".to_owned(), "B".to_owned()],
+            recommended_option: Some("A".to_owned()),
+            impact: None,
+            status: AgentTeamWorkerDecisionStatus::Pending,
+            created_at: 1_100,
+            ..AgentTeamWorkerDecision::default()
+        })
+        .await
+        .expect("decision insert");
+
+    let mut events_rx = handle.events();
+    let reply = handle
+        .reply_agent_team_worker(
+            thread_id.clone(),
+            worker.worker_id.clone(),
+            "Apply option B now".to_owned(),
+            Some("decision-running".to_owned()),
+            None,
+            true,
+        )
+        .await
+        .expect("leader reply should succeed");
+    assert_eq!(reply["action"], serde_json::json!("decision"));
+    assert_eq!(
+        reply["decision"]["status"],
+        serde_json::json!("answered_by_leader")
+    );
+    assert_eq!(
+        reply["decision"]["answered_by"],
+        serde_json::json!("leader")
+    );
+    assert_eq!(
+        reply["decision"]["answer_text"],
+        serde_json::json!("Apply option B now")
+    );
+    assert_eq!(reply["worker"]["status"], serde_json::json!("running"));
+
+    // The active worker keeps running and receives the reply as a steer item.
+    let stored_worker = storage
+        .get_agent_team_worker(&worker.worker_id)
+        .await
+        .expect("worker lookup")
+        .expect("worker row");
+    assert_eq!(stored_worker.status, AgentTeamWorkerStatus::Running);
+    let (items, _) = storage
+        .list_agent_team_worker_items(&worker.worker_id, 0, 50)
+        .await
+        .expect("worker items");
+    let steer = items
+        .iter()
+        .find(|item| item.kind == AgentTeamWorkerItemKind::UserSteer)
+        .expect("reply while running must append a UserSteer item");
+    assert_eq!(steer.text, "Apply option B now");
+    let stored_decision = storage
+        .get_agent_team_worker_decision("decision-running")
+        .await
+        .expect("decision lookup")
+        .expect("decision row");
+    assert_eq!(
+        stored_decision.status,
+        AgentTeamWorkerDecisionStatus::AnsweredByLeader
+    );
+    assert_eq!(stored_decision.answered_by.as_deref(), Some("leader"));
+    assert_eq!(
+        stored_decision.answer_text.as_deref(),
+        Some("Apply option B now")
+    );
+
+    // Leader decision replies emit exactly one DecisionAnswered event and no extra LeaderReply.
+    let worker_events = storage
+        .list_agent_team_worker_events(&worker.worker_id)
+        .await
+        .expect("worker events");
+    let decision_answered: Vec<_> = worker_events
+        .iter()
+        .filter(|event| event.kind == AgentTeamWorkerEventKind::DecisionAnswered)
+        .collect();
+    assert_eq!(
+        decision_answered.len(),
+        1,
+        "leader decision reply must emit exactly one DecisionAnswered event: {worker_events:?}"
+    );
+    let payload = decision_answered[0]
+        .payload
+        .as_ref()
+        .expect("decision answered payload");
+    assert_eq!(payload["answered_by"], serde_json::json!("leader"));
+    assert_eq!(
+        payload["decision_id"],
+        serde_json::json!("decision-running")
+    );
+    assert!(
+        worker_events
+            .iter()
+            .all(|event| event.kind != AgentTeamWorkerEventKind::LeaderReply),
+        "leader decision reply must not emit a duplicate LeaderReply event: {worker_events:?}"
+    );
+
+    // The response events include both the appended steer item and the worker update.
+    let item_event = recv_matching_event(&mut events_rx, |envelope| {
+        matches!(
+            &envelope.event,
+            ServerEvent::AgentTeamWorkerItemAppended { item }
+                if item.worker_id == worker.worker_id
+                    && item.kind == AgentTeamWorkerItemKind::UserSteer
+                    && item.text == "Apply option B now"
+        )
+    })
+    .await;
+    assert!(matches!(
+        item_event.event,
+        ServerEvent::AgentTeamWorkerItemAppended { .. }
+    ));
+    let updated_event = recv_matching_event(&mut events_rx, |envelope| {
+        matches!(
+            &envelope.event,
+            ServerEvent::AgentTeamWorkerUpdated { worker: updated }
+                if updated.worker_id == worker.worker_id
+        )
+    })
+    .await;
+    assert!(matches!(
+        updated_event.event,
+        ServerEvent::AgentTeamWorkerUpdated { .. }
+    ));
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn runtime_worker_list_events_keeps_newest_entries_in_ascending_order() {
+    let dir = TempDir::new().expect("tempdir");
+    let summaries = vec![provider_summary(
+        "codex",
+        ProviderHealthStatus::Ready,
+        vec![model_desc("gpt-5.4", &["medium", "high"], Some("medium"))],
+    )];
+    let (storage, handle, project_id, thread_id) = spawn_test_runtime(dir.path(), summaries).await;
+    let workspace_id = storage
+        .list_workspaces(&project_id)
+        .await
+        .expect("workspaces")
+        .into_iter()
+        .find(|workspace| matches!(workspace.kind, WorkspaceKind::Main))
+        .expect("main workspace")
+        .workspace_id;
+    let worker = AgentTeamWorkerSummary {
+        worker_id: "worker-events".to_owned(),
+        short_id: "events".to_owned(),
+        parent_thread_id: thread_id.clone(),
+        trigger_source: AgentTeamTriggerSource::LeadMcp,
+        agent_id: Some(BUILTIN_AGENT_SCOUT.to_owned()),
+        title: "Events worker".to_owned(),
+        provider: "codex".to_owned(),
+        model: "gpt-5.4".to_owned(),
+        permission_policy: AgentTeamPermissionPolicy::ReadOnly,
+        isolation_mode: AgentTeamIsolationMode::SharedRead,
+        workspace_id,
+        status: AgentTeamWorkerStatus::Running,
+        task_packet: AgentTeamTaskPacket::default(),
+        created_at: 1_000,
+        ..AgentTeamWorkerSummary::default()
+    };
+    storage
+        .insert_agent_team_worker(&worker)
+        .await
+        .expect("worker insert");
+    for index in 1..=5_i64 {
+        storage
+            .insert_agent_team_worker_event(&AgentTeamWorkerEvent {
+                event_id: format!("event-{index}"),
+                worker_id: worker.worker_id.clone(),
+                parent_thread_id: thread_id.clone(),
+                kind: AgentTeamWorkerEventKind::Progress,
+                summary: format!("event {index}"),
+                percent: None,
+                payload: None,
+                created_at: index * 100,
+            })
+            .await
+            .expect("event insert");
+        storage
+            .insert_agent_team_worker_decision(&AgentTeamWorkerDecision {
+                decision_id: format!("decision-{index}"),
+                worker_id: worker.worker_id.clone(),
+                parent_thread_id: thread_id.clone(),
+                turn_ordinal: 1,
+                question: format!("question {index}"),
+                created_at: index * 100,
+                ..AgentTeamWorkerDecision::default()
+            })
+            .await
+            .expect("decision insert");
+    }
+
+    // Worker-scoped limit keeps the newest entries in ascending chronological order.
+    let limited_response = handle
+        .submit(envelope(
+            "cmd-list-limited",
+            Command::AgentTeamWorkerListEvents(AgentTeamWorkerListEventsParams {
+                thread_id: thread_id.clone(),
+                worker_id: Some(worker.worker_id.clone()),
+                after_created_at: None,
+                limit: Some(2),
+            }),
+        ))
+        .await
+        .expect("list events command");
+    assert_eq!(limited_response.status, CommandStatus::Accepted);
+    let limited: AgentTeamWorkerListEventsResult =
+        serde_json::from_value(limited_response.data).expect("list events result");
+    assert_eq!(
+        limited
+            .events
+            .iter()
+            .map(|event| event.event_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["event-4", "event-5"]
+    );
+    assert_eq!(
+        limited
+            .decisions
+            .iter()
+            .map(|decision| decision.decision_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["decision-4", "decision-5"]
+    );
+    assert!(limited.events[0].created_at < limited.events[1].created_at);
+    assert!(limited.decisions[0].created_at < limited.decisions[1].created_at);
+
+    // after_created_at filters before the newest-limit selection is applied.
+    let filtered_response = handle
+        .submit(envelope(
+            "cmd-list-filtered",
+            Command::AgentTeamWorkerListEvents(AgentTeamWorkerListEventsParams {
+                thread_id: thread_id.clone(),
+                worker_id: Some(worker.worker_id.clone()),
+                after_created_at: Some(250),
+                limit: Some(1),
+            }),
+        ))
+        .await
+        .expect("list events command");
+    assert_eq!(filtered_response.status, CommandStatus::Accepted);
+    let filtered: AgentTeamWorkerListEventsResult =
+        serde_json::from_value(filtered_response.data).expect("list events result");
+    assert_eq!(
+        filtered
+            .events
+            .iter()
+            .map(|event| event.event_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["event-5"]
+    );
+    assert_eq!(
+        filtered
+            .decisions
+            .iter()
+            .map(|decision| decision.decision_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["decision-5"]
+    );
+
+    // Thread-wide listing follows the same newest-limit semantics.
+    let thread_wide_response = handle
+        .submit(envelope(
+            "cmd-list-thread",
+            Command::AgentTeamWorkerListEvents(AgentTeamWorkerListEventsParams {
+                thread_id: thread_id.clone(),
+                worker_id: None,
+                after_created_at: None,
+                limit: Some(3),
+            }),
+        ))
+        .await
+        .expect("list events command");
+    assert_eq!(thread_wide_response.status, CommandStatus::Accepted);
+    let thread_wide: AgentTeamWorkerListEventsResult =
+        serde_json::from_value(thread_wide_response.data).expect("list events result");
+    assert_eq!(
+        thread_wide
+            .events
+            .iter()
+            .map(|event| event.event_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["event-3", "event-4", "event-5"]
+    );
+    assert_eq!(
+        thread_wide
+            .decisions
+            .iter()
+            .map(|decision| decision.decision_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["decision-3", "decision-4", "decision-5"]
+    );
+
+    handle.shutdown().await;
 }

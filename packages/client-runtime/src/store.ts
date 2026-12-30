@@ -3,9 +3,12 @@ import type {
   Activity,
   AgentTeamPlaybookRun,
   AgentTeamPolicy,
+  AgentTeamWorkerDecision,
+  AgentTeamWorkerEvent,
   AgentTeamWorkerHistoryResult,
   AgentTeamWorkerHotSnapshot,
   AgentTeamWorkerItem,
+  AgentTeamWorkerListEventsResult,
   AgentTeamWorkerSummary,
   AgentTeamWorkerTurn,
   AgentTeamWorkerTurnDelta,
@@ -390,6 +393,10 @@ export type HostState = {
   workerTurns: Record<string, AgentTeamWorkerTurn[]>;
   /** Latest merged hot snapshot of each streaming Agent Worker, keyed by worker id. */
   workerHotSnapshots: Record<string, AgentTeamWorkerHotSnapshot>;
+  /** Progress and decision events of each Agent Worker, keyed by worker id. */
+  agentTeamWorkerEvents?: Record<string, AgentTeamWorkerEvent[]>;
+  /** Escalation decisions of each Agent Worker, keyed by worker id. */
+  agentTeamWorkerDecisions?: Record<string, AgentTeamWorkerDecision[]>;
   /** Latest global Agent Team policy reported by the host, when known. */
   agentTeamPolicy: AgentTeamPolicy | null;
   /** Effective Agent Team policy of a thread, when configured. */
@@ -578,6 +585,11 @@ export type BraidStoreApi = StoreApi<BraidState> & {
   applyAgentTeamWorkerTurns(
     hostId: HostId,
     result: AgentTeamWorkerTurnsResult,
+  ): void;
+  /** Merges one Agent Worker event/decision read into its per-worker slices. */
+  applyAgentTeamWorkerEvents(
+    hostId: HostId,
+    result: AgentTeamWorkerListEventsResult,
   ): void;
   /** Replaces one thread's persisted artifact list with a fetched snapshot. */
   setThreadArtifacts(
@@ -1597,6 +1609,8 @@ function emptyHostState(): HostState {
     workerItems: {},
     workerTurns: {},
     workerHotSnapshots: {},
+    agentTeamWorkerEvents: {},
+    agentTeamWorkerDecisions: {},
     agentTeamPolicy: null,
     agentTeamPolicyByThread: {},
     playbookRuns: {},
@@ -1671,6 +1685,67 @@ function withoutHotSnapshot(host: HostState, threadId: string): HostState {
 }
 
 /**
+ * Collects every Agent Worker id whose cached slices belong to one thread,
+ * including workers only known through their event or decision records.
+ */
+function workerEventSliceKeys(host: HostState, threadId: string): Set<string> {
+  const key = normalizeThreadKey(threadId);
+  const ids = new Set<string>();
+  for (const worker of host.agentTeamWorkers?.[key] ?? []) {
+    ids.add(worker.worker_id);
+  }
+  for (const [workerId, events] of Object.entries(
+    host.agentTeamWorkerEvents ?? {},
+  )) {
+    if (
+      events.some((entry) => normalizeThreadKey(entry.parent_thread_id) === key)
+    ) {
+      ids.add(workerId);
+    }
+  }
+  for (const [workerId, decisions] of Object.entries(
+    host.agentTeamWorkerDecisions ?? {},
+  )) {
+    if (
+      decisions.some(
+        (entry) => normalizeThreadKey(entry.parent_thread_id) === key,
+      )
+    ) {
+      ids.add(workerId);
+    }
+  }
+  return ids;
+}
+
+/** Drops the event/decision slices of the supplied Agent Worker ids. */
+function omitWorkerEventSlices(
+  host: HostState,
+  workerIds: ReadonlySet<string>,
+): Pick<HostState, "agentTeamWorkerEvents" | "agentTeamWorkerDecisions"> {
+  const prune = <T>(
+    record: Record<string, T[]> | undefined,
+  ): Record<string, T[]> | undefined => {
+    if (!record) {
+      return record;
+    }
+    let changed = false;
+    const next: Record<string, T[]> = {};
+    for (const [workerId, entries] of Object.entries(record)) {
+      if (workerIds.has(workerId)) {
+        changed = true;
+        continue;
+      }
+      next[workerId] = entries;
+    }
+    return changed ? next : record;
+  };
+  return {
+    agentTeamWorkerEvents: prune(host.agentTeamWorkerEvents),
+    agentTeamWorkerDecisions: prune(host.agentTeamWorkerDecisions),
+  };
+}
+
+/**
  * Upserts one thread row. A live event carries its envelope's committed seq:
  * when present, it wins unless the known row is already past that seq, so an
  * older fixture timestamp cannot reject a fresh event while a stale replay or
@@ -1738,11 +1813,13 @@ function withoutThread(host: HostState, threadId: string): HostState {
   const workerItems = { ...host.workerItems };
   const workerTurns = { ...host.workerTurns };
   const workerHotSnapshots = { ...host.workerHotSnapshots };
-  for (const worker of host.agentTeamWorkers?.[threadId] ?? []) {
-    delete workerItems[worker.worker_id];
-    delete workerTurns[worker.worker_id];
-    delete workerHotSnapshots[worker.worker_id];
+  const workerIds = workerEventSliceKeys(host, threadId);
+  for (const workerId of workerIds) {
+    delete workerItems[workerId];
+    delete workerTurns[workerId];
+    delete workerHotSnapshots[workerId];
   }
+  const eventSlices = omitWorkerEventSlices(host, workerIds);
   return {
     ...host,
     threads: host.threads.filter((thread) => thread.thread_id !== threadId),
@@ -1764,6 +1841,8 @@ function withoutThread(host: HostState, threadId: string): HostState {
     workerItems,
     workerTurns,
     workerHotSnapshots,
+    agentTeamWorkerEvents: eventSlices.agentTeamWorkerEvents,
+    agentTeamWorkerDecisions: eventSlices.agentTeamWorkerDecisions,
     agentTeamPolicyByThread: omit(host.agentTeamPolicyByThread ?? {}),
     playbookRuns: omit(host.playbookRuns ?? {}),
     threadArtifacts: omit(host.threadArtifacts ?? {}),
@@ -1792,6 +1871,7 @@ function withoutThreadCache(host: HostState, threadId: string): HostState {
     delete next[threadId];
     return next;
   };
+  const workerIds = workerEventSliceKeys(host, threadId);
   const hasKey =
     threadId in host.turnsByThread ||
     threadId in host.queuedTurns ||
@@ -1809,7 +1889,8 @@ function withoutThreadCache(host: HostState, threadId: string): HostState {
     threadId in (host.agentTeamPolicyByThread ?? {}) ||
     threadId in (host.playbookRuns ?? {}) ||
     threadId in (host.threadArtifacts ?? {}) ||
-    threadId in (host.hasOlderTurnsByThread ?? {});
+    threadId in (host.hasOlderTurnsByThread ?? {}) ||
+    workerIds.size > 0;
   if (!hasKey) {
     return host;
   }
@@ -1824,11 +1905,12 @@ function withoutThreadCache(host: HostState, threadId: string): HostState {
   const workerItems = { ...host.workerItems };
   const workerTurns = { ...host.workerTurns };
   const workerHotSnapshots = { ...host.workerHotSnapshots };
-  for (const worker of host.agentTeamWorkers?.[threadId] ?? []) {
-    delete workerItems[worker.worker_id];
-    delete workerTurns[worker.worker_id];
-    delete workerHotSnapshots[worker.worker_id];
+  for (const workerId of workerIds) {
+    delete workerItems[workerId];
+    delete workerTurns[workerId];
+    delete workerHotSnapshots[workerId];
   }
+  const eventSlices = omitWorkerEventSlices(host, workerIds);
   const optimisticCancels = host.optimisticCancels
     ? { ...host.optimisticCancels }
     : undefined;
@@ -1851,6 +1933,8 @@ function withoutThreadCache(host: HostState, threadId: string): HostState {
     workerItems,
     workerTurns,
     workerHotSnapshots,
+    agentTeamWorkerEvents: eventSlices.agentTeamWorkerEvents,
+    agentTeamWorkerDecisions: eventSlices.agentTeamWorkerDecisions,
     agentTeamPolicyByThread: omit(host.agentTeamPolicyByThread ?? {}),
     playbookRuns: omit(host.playbookRuns ?? {}),
     threadArtifacts: omit(host.threadArtifacts ?? {}),
@@ -2234,6 +2318,40 @@ function compareAgentTeamWorkers(
   );
 }
 
+/**
+ * Keeps the optional orchestration projections of an older worker row when a
+ * live update omits them; an explicit `null` from the host still clears them.
+ */
+function mergeAgentTeamWorkerProjection(
+  existing: AgentTeamWorkerSummary | undefined,
+  incoming: AgentTeamWorkerSummary,
+): AgentTeamWorkerSummary {
+  if (!existing) {
+    return incoming;
+  }
+  return {
+    ...incoming,
+    direction:
+      incoming.direction !== undefined
+        ? incoming.direction
+        : existing.direction,
+    stage_id:
+      incoming.stage_id !== undefined ? incoming.stage_id : existing.stage_id,
+    latest_progress:
+      incoming.latest_progress !== undefined
+        ? incoming.latest_progress
+        : existing.latest_progress,
+    progress_updated_at:
+      incoming.progress_updated_at !== undefined
+        ? incoming.progress_updated_at
+        : existing.progress_updated_at,
+    pending_decision:
+      incoming.pending_decision !== undefined
+        ? incoming.pending_decision
+        : existing.pending_decision,
+  };
+}
+
 /** Upserts one Agent Worker projection into its parent thread slice. */
 function withAgentTeamWorker(
   host: HostState,
@@ -2241,9 +2359,12 @@ function withAgentTeamWorker(
 ): HostState {
   const key = normalizeThreadKey(worker.parent_thread_id);
   const existing = host.agentTeamWorkers?.[key] ?? [];
-  const next = upsertById(existing, worker, (item) => item.worker_id).sort(
-    compareAgentTeamWorkers,
-  );
+  const previous = existing.find((item) => item.worker_id === worker.worker_id);
+  const next = upsertById(
+    existing,
+    mergeAgentTeamWorkerProjection(previous, worker),
+    (item) => item.worker_id,
+  ).sort(compareAgentTeamWorkers);
   return {
     ...host,
     agentTeamWorkers: {
@@ -2270,13 +2391,16 @@ function withAgentTeamWorkerSnapshot(
   const workerItems = { ...(host.workerItems ?? {}) };
   const workerTurns = { ...(host.workerTurns ?? {}) };
   const workerHotSnapshots = { ...(host.workerHotSnapshots ?? {}) };
+  const dropped = new Set<string>();
   for (const worker of previous) {
     if (!keep.has(worker.worker_id)) {
       delete workerItems[worker.worker_id];
       delete workerTurns[worker.worker_id];
       delete workerHotSnapshots[worker.worker_id];
+      dropped.add(worker.worker_id);
     }
   }
+  const eventSlices = omitWorkerEventSlices(host, dropped);
   return {
     ...host,
     agentTeamWorkers: {
@@ -2286,6 +2410,8 @@ function withAgentTeamWorkerSnapshot(
     workerItems,
     workerTurns,
     workerHotSnapshots,
+    agentTeamWorkerEvents: eventSlices.agentTeamWorkerEvents,
+    agentTeamWorkerDecisions: eventSlices.agentTeamWorkerDecisions,
   };
 }
 
@@ -2306,6 +2432,52 @@ function mergeWorkerItems(
   return [...bySequence.values()].sort(
     (left, right) => left.sequence - right.sequence,
   );
+}
+
+/** Orders Agent Worker events by host time with stable id ties. */
+function compareWorkerEvents(
+  left: AgentTeamWorkerEvent,
+  right: AgentTeamWorkerEvent,
+): number {
+  return (
+    left.created_at - right.created_at ||
+    left.event_id.localeCompare(right.event_id)
+  );
+}
+
+/** Merges worker events deduplicated by `event_id` and ordered by time. */
+function mergeWorkerEvents(
+  existing: readonly AgentTeamWorkerEvent[],
+  incoming: readonly AgentTeamWorkerEvent[],
+): AgentTeamWorkerEvent[] {
+  let merged = existing.slice();
+  for (const event of incoming) {
+    merged = upsertById(merged, event, (item) => item.event_id);
+  }
+  return merged.sort(compareWorkerEvents);
+}
+
+/** Orders Agent Worker decisions by creation time with stable id ties. */
+function compareWorkerDecisions(
+  left: AgentTeamWorkerDecision,
+  right: AgentTeamWorkerDecision,
+): number {
+  return (
+    left.created_at - right.created_at ||
+    left.decision_id.localeCompare(right.decision_id)
+  );
+}
+
+/** Merges worker decisions deduplicated by `decision_id` and ordered by time. */
+function mergeWorkerDecisions(
+  existing: readonly AgentTeamWorkerDecision[],
+  incoming: readonly AgentTeamWorkerDecision[],
+): AgentTeamWorkerDecision[] {
+  let merged = existing.slice();
+  for (const decision of incoming) {
+    merged = upsertById(merged, decision, (item) => item.decision_id);
+  }
+  return merged.sort(compareWorkerDecisions);
 }
 
 function withWorkerItem(host: HostState, item: AgentTeamWorkerItem): HostState {
@@ -5135,6 +5307,50 @@ export function createBraidStore(): BraidStoreApi {
             [workerId]: sortWorkerTurns(result.turns),
           },
           workerHotSnapshots,
+        };
+      });
+    },
+    applyAgentTeamWorkerEvents(hostId, result) {
+      updateHost(hostId, (host) => {
+        const events = result.events ?? [];
+        const decisions = result.decisions ?? [];
+        if (events.length === 0 && decisions.length === 0) {
+          return null;
+        }
+        const agentTeamWorkerEvents = {
+          ...(host.agentTeamWorkerEvents ?? {}),
+        };
+        const eventsByWorker = new Map<string, AgentTeamWorkerEvent[]>();
+        for (const event of events) {
+          const list = eventsByWorker.get(event.worker_id) ?? [];
+          list.push(event);
+          eventsByWorker.set(event.worker_id, list);
+        }
+        for (const [workerId, incoming] of eventsByWorker) {
+          agentTeamWorkerEvents[workerId] = mergeWorkerEvents(
+            agentTeamWorkerEvents[workerId] ?? [],
+            incoming,
+          );
+        }
+        const agentTeamWorkerDecisions = {
+          ...(host.agentTeamWorkerDecisions ?? {}),
+        };
+        const decisionsByWorker = new Map<string, AgentTeamWorkerDecision[]>();
+        for (const decision of decisions) {
+          const list = decisionsByWorker.get(decision.worker_id) ?? [];
+          list.push(decision);
+          decisionsByWorker.set(decision.worker_id, list);
+        }
+        for (const [workerId, incoming] of decisionsByWorker) {
+          agentTeamWorkerDecisions[workerId] = mergeWorkerDecisions(
+            agentTeamWorkerDecisions[workerId] ?? [],
+            incoming,
+          );
+        }
+        return {
+          ...host,
+          agentTeamWorkerEvents,
+          agentTeamWorkerDecisions,
         };
       });
     },

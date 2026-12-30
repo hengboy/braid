@@ -131,9 +131,10 @@ export function permissionModeDisabledReason(
 
 /**
  * Maps the composer permission mode and target agent to the Agent Team worker
- * permission policy. Every Agent follows the Main Session mode; implementer
- * under Supervised keeps its default isolated worktree write, and reviewer
- * still mounts an unmerged worktree read-only through its isolation mode.
+ * permission policy. Every Agent follows the Main Session mode; implementer and
+ * orchestrator under Supervised keep their isolated worktree write (so
+ * orchestration children are not clamped read-only), and reviewer still mounts
+ * an unmerged worktree read-only through its isolation mode.
  */
 export function agentTeamPermissionPolicyForMode(
   mode: PermissionMode,
@@ -148,7 +149,10 @@ export function agentTeamPermissionPolicyForMode(
     case "auto_accept_edits":
       return "isolated_write";
     case "supervised":
-      return normalizedAgent === "implementer" ? "isolated_write" : "read_only";
+      return normalizedAgent === "implementer" ||
+        normalizedAgent === "orchestrator"
+        ? "isolated_write"
+        : "read_only";
     default:
       return "read_only";
   }

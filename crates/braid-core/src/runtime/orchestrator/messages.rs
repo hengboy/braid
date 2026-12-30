@@ -1,5 +1,65 @@
 use super::*;
 
+use crate::runtime::agent_team_playbooks::{is_active_playbook_run, is_orchestrator_delivery};
+use braid_protocol::rpc::{AgentTeamPlaybookRunStartParams, AgentTeamPlaybookRunStartResult};
+
+/// Goal of the automatically started `orchestrator-delivery` workflow for one submitted message.
+///
+/// The caller passes the operator's original message text before any handoff brief is prepended;
+/// a blank message falls back to the thread title and finally a generic delivery goal.
+fn orchestrator_submit_goal(message_text: &str, title: &str) -> String {
+    let message = message_text.trim();
+    if !message.is_empty() {
+        return message.to_owned();
+    }
+    let title = title.trim();
+    if !title.is_empty() && title != super::NEW_THREAD_TITLE {
+        return title.to_owned();
+    }
+    "Continue the existing conversation and deliver the requested change.".to_owned()
+}
+
+/// System bootstrap block for the first Orchestrator main-session turn when this submission
+/// auto-started the `orchestrator-delivery` workflow and already dispatched the Stage 1 scout.
+///
+/// The leader waits for that host-dispatched scout instead of racing it with competing work, and
+/// never bypasses the `plan_confirm` human gate. A payload that cannot be decoded yields `None` so
+/// a malformed start result never blocks the submitted message.
+fn orchestrator_delivery_bootstrap_block(start_data: &serde_json::Value) -> Option<String> {
+    let result: AgentTeamPlaybookRunStartResult =
+        serde_json::from_value(start_data.clone()).ok()?;
+    let run = result.run;
+    let research = run.stages.iter().find(|stage| stage.stage_id == "research");
+    let worker_id = research.and_then(|stage| {
+        stage
+            .worker_id
+            .clone()
+            .or_else(|| stage.worker_ids.first().cloned())
+    });
+    let scout_line = match worker_id {
+        Some(worker_id) => format!(
+            "Stage 1 `research` has already auto-dispatched scout worker `{worker_id}` \
+             (stage `research`, direction `research`)."
+        ),
+        None => "Stage 1 `research` has already auto-dispatched the research scout \
+                 (stage `research`, direction `research`)."
+            .to_owned(),
+    };
+    Some(format!(
+        "[Braid Host Workflow Bootstrap] The host has already started the `orchestrator-delivery` \
+         workflow for this thread (playbook_run_id: `{}`). {scout_line} Do not start competing \
+         work: wait for the scout worker to finish (for example with `agent_team_wait` or by \
+         waiting for its automatic report) before calling `agent_team_workflow_submit_plan` with \
+         a plan grounded in the scout's research evidence. Never skip research or directly edit \
+         code yourself, and stop at the `plan_confirm` human confirmation gate before any \
+         implementation begins. After calling `agent_team_workflow_submit_plan`, do not call \
+         the ordinary `question` or `ask_user` tool or ask another plan approval confirmation \
+         question; the host renders the plan confirmation card, so reply with only a brief \
+         summary asking the user to review and approve on that card.",
+        run.playbook_run_id,
+    ))
+}
+
 /// Resolve the model a submitted turn runs on.
 ///
 /// An explicit submission model always wins, and any real thread model is kept. A thread still
@@ -966,7 +1026,7 @@ impl Actor {
     pub(super) async fn plan_message_submit(
         &self,
         transaction: &mut Transaction<'_, Sqlite>,
-        params: MessageSubmitParams,
+        mut params: MessageSubmitParams,
         now: i64,
         handoff: Option<HandoffPlan>,
         prepared_restart: Option<PreparedTerminalOutputs>,
@@ -1053,6 +1113,39 @@ impl Actor {
                 .events
                 .push(("activity", ServerEvent::Activity { activity }));
         }
+        // Any accepted send on an orchestrator-mode thread without an active delivery workflow
+        // starts `orchestrator-delivery`, using the operator's original message as its goal before
+        // any handoff brief is prepended. Running the start before the turn is persisted lets a
+        // rejected workflow start abort without a half-submitted turn.
+        let mut pending_playbook_start = None;
+        let mut orchestrator_bootstrap = None;
+        if thread.team_mode == ThreadTeamMode::Orchestrator {
+            let runs = list_playbook_runs_in_tx(transaction, &thread.thread_id).await?;
+            let has_active_run = runs.iter().any(|run| {
+                is_orchestrator_delivery(&run.playbook_id) && is_active_playbook_run(run.status)
+            });
+            if !has_active_run {
+                let goal = orchestrator_submit_goal(&params.message.text, &thread.title);
+                let start = self
+                    .plan_agent_team_playbook_run_start(
+                        transaction,
+                        AgentTeamPlaybookRunStartParams {
+                            thread_id: thread.thread_id.clone(),
+                            playbook_id: "orchestrator-delivery".to_owned(),
+                            parent_turn_id: None,
+                            goal: Some(goal),
+                            permission_mode: None,
+                        },
+                        now,
+                    )
+                    .await?;
+                if start.status != CommandStatus::Accepted {
+                    return Ok(super::threads::merge_prior_outcome(outcome, start));
+                }
+                orchestrator_bootstrap = orchestrator_delivery_bootstrap_block(&start.data);
+                pending_playbook_start = Some(start);
+            }
+        }
         let mut thread_after = thread.clone();
         // Each override touches only its own column, so a client that changes one axis never
         // silently rewrites the other one from a stale view.
@@ -1082,10 +1175,51 @@ impl Actor {
             || thread_after.interaction_mode != thread.interaction_mode;
         thread_after.updated_at = now;
 
-        let provider = params
+        let orchestrator_mode = thread.team_mode == ThreadTeamMode::Orchestrator;
+        let submitted_provider = params
             .provider
-            .clone()
-            .unwrap_or_else(|| thread.provider.clone());
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
+        let submitted_model = params
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
+        let submitted_effort = params
+            .reasoning_effort
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
+        // In Orchestrator mode a submission that omits a routing axis uses the built-in
+        // orchestrator profile instead of inheriting the thread's previous standard routing.
+        let orchestrator_routing = if orchestrator_mode
+            && (submitted_provider.is_none()
+                || submitted_model.is_none()
+                || submitted_effort.is_none())
+        {
+            self.resolve_orchestrator_routing_in_tx(transaction).await?
+        } else {
+            None
+        };
+        let provider = if orchestrator_mode {
+            submitted_provider
+                .clone()
+                .or_else(|| {
+                    orchestrator_routing
+                        .as_ref()
+                        .map(|(provider, _, _)| provider.clone())
+                })
+                .unwrap_or_else(|| thread.provider.clone())
+        } else {
+            params
+                .provider
+                .clone()
+                .unwrap_or_else(|| thread.provider.clone())
+        };
         let mut replaced_session = None;
         if provider != thread.provider
             && let Some(session_id) = thread.provider_session_id.clone()
@@ -1151,13 +1285,51 @@ impl Actor {
                 thread_after.title = derived;
             }
         }
-        let model = resolve_submit_model(params.model.clone(), &thread.model, &provider, || {
-            self.providers.summaries()
-        });
-        let effort = params
-            .reasoning_effort
-            .clone()
-            .or_else(|| thread.reasoning_effort.clone());
+        // A thread promoted to Orchestrator carries a one-shot handoff brief for the first
+        // main-session turn. It is prepended after title derivation and every dispatch branch
+        // below reads the same `params.message` text, so immediate, steer, queued and restart
+        // dispatches all deliver it exactly once.
+        if let Some(brief) =
+            take_orchestrator_handoff_brief_in_tx(transaction, &params.thread_id).await?
+        {
+            params.message.text = format!("{brief}\n\n{}", params.message.text);
+        }
+        // A submission that auto-started `orchestrator-delivery` carries a one-shot bootstrap
+        // telling the leader to wait for the host-dispatched Stage 1 scout instead of racing it.
+        // The block is prepended after every branch reads the same `params.message` text, so
+        // immediate, steer, queued and restart dispatches all deliver it exactly once.
+        if let Some(bootstrap) = orchestrator_bootstrap {
+            params.message.text = format!("{bootstrap}\n\n{}", params.message.text);
+        }
+        let model = if orchestrator_mode {
+            match submitted_model.as_deref() {
+                Some(model) => model.to_owned(),
+                None => match orchestrator_routing.as_ref() {
+                    Some((_, model, _)) => model.clone(),
+                    None => resolve_submit_model(None, &thread.model, &provider, || {
+                        self.providers.summaries()
+                    }),
+                },
+            }
+        } else {
+            resolve_submit_model(params.model.clone(), &thread.model, &provider, || {
+                self.providers.summaries()
+            })
+        };
+        let effort = if orchestrator_mode {
+            match submitted_effort.as_deref() {
+                Some(effort) => Some(effort.to_owned()),
+                None => match orchestrator_routing.as_ref() {
+                    Some((_, _, effort)) => effort.clone(),
+                    None => thread.reasoning_effort.clone(),
+                },
+            }
+        } else {
+            params
+                .reasoning_effort
+                .clone()
+                .or_else(|| thread.reasoning_effort.clone())
+        };
         let context_usage_invalidated = provider != thread.provider || model != thread.model;
         if context_usage_invalidated {
             sqlx::query(
@@ -1250,11 +1422,16 @@ impl Actor {
                 {
                     Ok(resolved) => resolved,
                     Err(CoreError::InvalidInput(message)) => {
-                        return Ok(Outcome::rejected_with(
-                            thread.thread_id,
+                        let rejected = Outcome::rejected_with(
+                            thread.thread_id.clone(),
                             ErrorCode::ValidationFailed,
                             message,
-                        ));
+                        );
+                        let mut merged = super::threads::merge_prior_outcome(outcome, rejected);
+                        if let Some(start) = pending_playbook_start {
+                            super::threads::merge_outcome_parts(&mut merged, start);
+                        }
+                        return Ok(merged);
                     }
                     Err(error) => return Err(error),
                 };
@@ -1489,6 +1666,9 @@ impl Actor {
                     "turn_id": turn.turn_id,
                 });
             }
+        }
+        if let Some(start) = pending_playbook_start {
+            super::threads::merge_outcome_parts(&mut outcome, start);
         }
         if modes_changed {
             outcome.events.push((

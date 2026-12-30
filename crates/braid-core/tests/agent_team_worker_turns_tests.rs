@@ -18,8 +18,8 @@ use braid_core::runtime::{Runtime, RuntimeConfig, RuntimeHandle, RuntimePorts};
 use braid_core::storage::{Storage, StorageConfig};
 use braid_core::testing::{MockProvider, MockRegistry, MockTurnScript};
 use braid_protocol::agent_team::{
-    AgentTeamIsolationMode, AgentTeamPermissionPolicy, AgentTeamVerdict, AgentTeamWorkerStatus,
-    ThreadArtifactKind, ThreadArtifactSource,
+    AgentTeamIsolationMode, AgentTeamPermissionPolicy, AgentTeamVerdict, AgentTeamWorkerEventKind,
+    AgentTeamWorkerStatus, ThreadArtifactKind, ThreadArtifactSource,
 };
 use braid_protocol::domain::{
     ApprovalKind, ApprovalOutcome, InteractionMode, PermissionMode, ServerEvent, ToolCallMetadata,
@@ -28,11 +28,11 @@ use braid_protocol::domain::{
 use braid_protocol::error::ErrorCode;
 use braid_protocol::host::ProviderCapabilities;
 use braid_protocol::rpc::{
-    AgentTeamPolicyUpdateParams, AgentTeamWorkerFollowupParams, AgentTeamWorkerSpawnParams,
-    AgentTeamWorkerSpawnResult, AgentTeamWorkerSpawnTarget, AgentTeamWorkerTurnsParams,
-    AgentTeamWorkerTurnsResult, Command, CommandEnvelope, CommandStatus, MessageSubmitParams,
-    ThreadArtifactListParams, ThreadArtifactListResult, ThreadArtifactUpsertParams,
-    ThreadArtifactUpsertResult, ThreadCreateParams,
+    AgentTeamPolicyUpdateParams, AgentTeamWorkerCancelParams, AgentTeamWorkerFollowupParams,
+    AgentTeamWorkerSpawnParams, AgentTeamWorkerSpawnResult, AgentTeamWorkerSpawnTarget,
+    AgentTeamWorkerTurnsParams, AgentTeamWorkerTurnsResult, Command, CommandEnvelope,
+    CommandStatus, MessageSubmitParams, ThreadArtifactListParams, ThreadArtifactListResult,
+    ThreadArtifactUpsertParams, ThreadArtifactUpsertResult, ThreadCreateParams,
 };
 use serde_json::json;
 use tempfile::TempDir;
@@ -338,6 +338,8 @@ fn target(
         isolation_mode: None,
         title: None,
         auto_feedback: None,
+        direction: None,
+        stage_id: None,
         task_packet: braid_protocol::agent_team::AgentTeamTaskPacket {
             goal: goal.to_owned(),
             ..Default::default()
@@ -1826,6 +1828,177 @@ async fn long_result_summary_over_4000_chars_is_stored_intact() {
     assert_eq!(stored, body.trim());
     assert_eq!(finished.reported_verdict, Some(AgentTeamVerdict::Done));
     assert_eq!(finished.verdict, Some(AgentTeamVerdict::Done));
+    rig.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn progress_percent_persists_and_clears_when_a_followup_starts_a_new_turn() {
+    let alpha = provider("alpha");
+    alpha.queue_turn(MockTurnScript {
+        gate_start: true,
+        ..Default::default()
+    });
+    let rig = Rig::new(vec![alpha.clone()]).await;
+    let response = rig
+        .submit(
+            "spawn-progress",
+            Command::AgentTeamWorkerSpawn(spawn_params(
+                &rig.thread_id,
+                vec![target(
+                    Some("scout"),
+                    Some("alpha"),
+                    "track progress",
+                    Some(AgentTeamPermissionPolicy::ReadOnly),
+                )],
+            )),
+        )
+        .await;
+    assert_eq!(response.status, CommandStatus::Accepted);
+    let worker = spawn_workers(&response).workers.remove(0);
+    assert!(
+        wait_until(|| {
+            let storage = rig.storage.clone();
+            let worker_id = worker.worker_id.clone();
+            async move {
+                storage
+                    .get_agent_team_worker(&worker_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|worker| {
+                        matches!(
+                            worker.status,
+                            AgentTeamWorkerStatus::Preparing | AgentTeamWorkerStatus::Running
+                        )
+                    })
+            }
+        })
+        .await,
+        "worker should be active"
+    );
+
+    let (reported, event) = rig
+        .handle
+        .report_agent_team_worker_progress(&worker.worker_id, "halfway", Some(40))
+        .await
+        .expect("progress report should succeed");
+    assert_eq!(reported.latest_progress.as_deref(), Some("halfway"));
+    assert_eq!(reported.latest_progress_percent, Some(40));
+    assert!(reported.progress_updated_at.is_some());
+    assert_eq!(event.kind, AgentTeamWorkerEventKind::Progress);
+    assert_eq!(event.percent, Some(40));
+    let stored = rig
+        .storage
+        .get_agent_team_worker(&worker.worker_id)
+        .await
+        .expect("worker lookup")
+        .expect("worker row");
+    assert_eq!(stored.latest_progress.as_deref(), Some("halfway"));
+    assert_eq!(stored.latest_progress_percent, Some(40));
+    assert_eq!(stored.progress_updated_at, reported.progress_updated_at);
+
+    // A progress line without a percent keeps the previously reported percent.
+    let (without_percent, _) = rig
+        .handle
+        .report_agent_team_worker_progress(&worker.worker_id, "still halfway", None)
+        .await
+        .expect("progress report without percent should succeed");
+    assert_eq!(
+        without_percent.latest_progress.as_deref(),
+        Some("still halfway")
+    );
+    assert_eq!(without_percent.latest_progress_percent, Some(40));
+
+    // Release the first turn so the worker reaches a terminal state.
+    alpha.release_start();
+    let finished = wait_worker(&rig, &worker.worker_id).await;
+    assert_eq!(finished.status, AgentTeamWorkerStatus::Completed);
+
+    // A follow-up starts a new turn and must clear all stale progress fields.
+    alpha.queue_turn(MockTurnScript {
+        hold_until_cancel: true,
+        ..Default::default()
+    });
+    let followup = rig
+        .submit(
+            "followup-progress",
+            Command::AgentTeamWorkerFollowup(AgentTeamWorkerFollowupParams {
+                thread_id: rig.thread_id.clone(),
+                worker_id: worker.worker_id.clone(),
+                text: "second".to_owned(),
+            }),
+        )
+        .await;
+    assert_eq!(followup.status, CommandStatus::Accepted, "{followup:?}");
+    let followup_worker: braid_protocol::agent_team::AgentTeamWorkerSummary =
+        serde_json::from_value(followup.data.clone()).expect("followup worker summary");
+    assert_eq!(followup_worker.latest_progress, None);
+    assert_eq!(followup_worker.latest_progress_percent, None);
+    assert_eq!(followup_worker.progress_updated_at, None);
+    let followup_running = wait_until(|| {
+        let storage = rig.storage.clone();
+        let worker_id = worker.worker_id.clone();
+        async move {
+            storage
+                .get_agent_team_worker(&worker_id)
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|worker| worker.status == AgentTeamWorkerStatus::Running)
+        }
+    })
+    .await;
+    if !followup_running {
+        let diag = rig
+            .storage
+            .get_agent_team_worker(&worker.worker_id)
+            .await
+            .expect("diag lookup")
+            .expect("diag worker");
+        panic!("follow-up turn should be running: {diag:?}");
+    }
+    let stored_new_turn = rig
+        .storage
+        .get_agent_team_worker(&worker.worker_id)
+        .await
+        .expect("worker lookup")
+        .expect("worker row");
+    assert_eq!(stored_new_turn.latest_progress, None);
+    assert_eq!(stored_new_turn.latest_progress_percent, None);
+    assert_eq!(stored_new_turn.progress_updated_at, None);
+
+    let (reported_again, event_again) = rig
+        .handle
+        .report_agent_team_worker_progress(&worker.worker_id, "second turn", Some(85))
+        .await
+        .expect("second progress report should succeed");
+    assert_eq!(
+        reported_again.latest_progress.as_deref(),
+        Some("second turn")
+    );
+    assert_eq!(reported_again.latest_progress_percent, Some(85));
+    assert_eq!(event_again.kind, AgentTeamWorkerEventKind::Progress);
+    assert_eq!(event_again.percent, Some(85));
+    let stored_again = rig
+        .storage
+        .get_agent_team_worker(&worker.worker_id)
+        .await
+        .expect("worker lookup")
+        .expect("worker row");
+    assert_eq!(stored_again.latest_progress.as_deref(), Some("second turn"));
+    assert_eq!(stored_again.latest_progress_percent, Some(85));
+    assert!(stored_again.progress_updated_at.is_some());
+
+    let cancelled = rig
+        .submit(
+            "cancel-progress-again",
+            Command::AgentTeamWorkerCancel(AgentTeamWorkerCancelParams {
+                thread_id: rig.thread_id.clone(),
+                worker_id: worker.worker_id.clone(),
+            }),
+        )
+        .await;
+    assert_eq!(cancelled.status, CommandStatus::Accepted);
     rig.handle.shutdown().await;
 }
 

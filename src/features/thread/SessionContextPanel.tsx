@@ -10,6 +10,7 @@ import type {
   ContextUsage,
   PluginSummary,
   SubagentSummary,
+  ThreadTeamMode,
   ToolTodoItem,
   Turn,
   Workspace,
@@ -61,20 +62,20 @@ import {
   getPluginSectionIcon,
   getPluginSettingsCategoryEntries,
 } from "../plugins";
+import { WorkerStatusMark } from "./AgentTeamBatchCard";
 import {
   agentWorkerActive,
-  agentWorkerAgentLabel,
-  agentWorkerStatusMeta,
   agentWorkerTitle,
-  finiteCost,
   formatCompactTokens,
   formatUsd,
   summarizeSessionCost,
-  usageTokens,
-  workerDurationLabel,
-  workerTotalUsage,
+  workerCompactStatus,
+  workerDisplayHandle,
+  workerProgressPercent,
+  workerStageBucket,
+  workerStageBucketTitle,
+  workerWaitingDecision,
 } from "./AgentTeamWorkerRow";
-import { workerShortId } from "./agent-team-runs";
 import {
   formatContextTokens,
   formatContextWindowTokens,
@@ -163,6 +164,8 @@ export type SessionContextPanelProps = {
   turns?: readonly Turn[];
   /** Effective Agent Team policy supplying the concurrency slot cap. */
   agentTeamPolicy?: AgentTeamPolicy | null;
+  /** Collaboration mode of the selected thread, shown beside the host row. */
+  threadMode?: ThreadTeamMode | null;
   /** Opens or focuses one Agent Worker conversation in the workbench. */
   onOpenAgentTeamWorker?: (workerId: string, title?: string) => void;
   /** Legacy alias for `onOpenAgentTeamWorker`. */
@@ -525,6 +528,7 @@ export function SessionContextPanel({
   agentTeamWorkers = [],
   turns = [],
   agentTeamPolicy = null,
+  threadMode = null,
   onOpenAgentTeamWorker,
   onOpenAgentTeamRun,
   plugins = [],
@@ -573,6 +577,30 @@ export function SessionContextPanel({
   const workerRows = agentTeamWorkers ?? [];
   const agentTeamActiveCount = workerRows.filter(agentWorkerActive).length;
   const agentTeamMaxConcurrency = agentTeamPolicy?.max_concurrency ?? 4;
+  const workerReviewLimit = agentTeamPolicy?.review_rounds_limit ?? 2;
+  const workerGroups = useMemo(() => {
+    const groups = new Map<string, AgentTeamWorkerSummary[]>();
+    for (const worker of workerRows) {
+      const bucket = workerStageBucket(worker);
+      const existing = groups.get(bucket);
+      if (existing) {
+        existing.push(worker);
+      } else {
+        groups.set(bucket, [worker]);
+      }
+    }
+    return [...groups.entries()].map(([bucket, workers]) => {
+      const allDone =
+        workers.length > 0 &&
+        workers.every((worker) => worker.status === "completed");
+      return {
+        bucket,
+        title: workerStageBucketTitle(bucket, t),
+        workers,
+        allDone,
+      };
+    });
+  }, [workerRows, t]);
   const showsAgentWorkersSection = true;
   const costSummary = useMemo(
     () => summarizeSessionCost(turns, workerRows),
@@ -957,6 +985,14 @@ export function SessionContextPanel({
         >
           {hostName}
         </span>
+        {threadMode === "orchestrator" || threadMode === "standard" ? (
+          <span
+            data-session-context-thread-mode={threadMode}
+            className="shrink-0 text-[11px] text-muted-foreground"
+          >
+            {threadMode === "orchestrator" ? t("Orchestrator") : t("Standard")}
+          </span>
+        ) : null}
         <span
           role="img"
           aria-label={statusLabel}
@@ -1505,63 +1541,88 @@ export function SessionContextPanel({
             </ul>
           ) : null}
           {workerRows.length > 0 ? (
-            <ul aria-label={t("Agent Workers")} className="flex flex-col">
-              {workerRows.map((worker) => {
-                const status = agentWorkerStatusMeta(worker.status);
-                const active = agentWorkerActive(worker);
-                const title = agentWorkerTitle(worker);
-                const usage = workerTotalUsage(worker);
-                const cost = finiteCost(usage);
-                return (
-                  <li key={worker.worker_id}>
-                    <button
-                      type="button"
-                      data-session-context-agent-worker={worker.worker_id}
-                      data-session-context-agent-worker-status={worker.status}
-                      title={title}
-                      onClick={() => openWorker?.(worker.worker_id, title)}
-                      className="flex w-full cursor-pointer items-center gap-1.5 rounded-sm px-2.5 py-1.5 text-left transition-colors hover:bg-surface-muted focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
+            <div className="flex flex-col pb-1">
+              {workerGroups.map((group) => (
+                <div
+                  key={group.bucket}
+                  data-session-context-agent-group={group.bucket}
+                  className="flex flex-col"
+                >
+                  <div className="flex items-center justify-between gap-2 px-2.5 pt-1.5 pb-0.5 text-[10px] font-semibold text-muted-foreground">
+                    <span className="min-w-0 truncate">{group.title}</span>
+                    <span
+                      className={cn(
+                        "shrink-0 tabular-nums",
+                        group.allDone && "text-success",
+                      )}
                     >
-                      <StatusIcon
-                        kind={status.kind}
-                        size="sm"
-                        label={t(status.label)}
-                        data-running-marker={active ? "" : undefined}
-                      />
-                      <AgentLogo
-                        providerId={worker.provider}
-                        className="size-3.5 shrink-0 text-foreground/75"
-                      />
-                      <span className="flex min-w-0 flex-1 flex-col">
-                        <span className="flex min-w-0 items-center gap-1">
-                          <span className="min-w-0 truncate text-xs font-medium text-foreground">
-                            {agentWorkerAgentLabel(worker)}
-                          </span>
-                          <Badge
-                            tone={status.tone}
-                            className="shrink-0 px-1 py-0 text-[9.5px] leading-[13px]"
+                      {group.allDone
+                        ? `${group.workers.length} ✓`
+                        : group.workers.length}
+                    </span>
+                  </div>
+                  <ul className="flex flex-col">
+                    {group.workers.map((worker) => {
+                      const waiting = workerWaitingDecision(worker);
+                      const title = agentWorkerTitle(worker);
+                      const statusText = workerCompactStatus(
+                        worker,
+                        t,
+                        workerReviewLimit,
+                      );
+                      return (
+                        <li key={worker.worker_id}>
+                          <button
+                            type="button"
+                            data-session-context-agent-worker={worker.worker_id}
+                            data-session-context-agent-worker-status={
+                              worker.status
+                            }
+                            data-session-context-agent-worker-progress={
+                              workerProgressPercent(worker) ?? undefined
+                            }
+                            title={title}
+                            onClick={() =>
+                              openWorker?.(worker.worker_id, title)
+                            }
+                            className={cn(
+                              "flex w-full cursor-pointer items-center gap-1.5 border-l-2 py-1.5 pr-2.5 pl-2.5 text-left transition-colors hover:bg-surface-muted focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-focus",
+                              waiting
+                                ? "border-l-warning bg-warning-surface/25"
+                                : "border-l-transparent",
+                            )}
                           >
-                            {t(status.label)}
-                          </Badge>
-                        </span>
-                        <span className="min-w-0 truncate font-mono text-[0.65rem] text-muted-foreground tabular-nums">
-                          {`#W${workerShortId(worker)} · ${workerDurationLabel(
-                            worker,
-                            t,
-                          )} · ${
-                            cost === null
-                              ? usage
-                                ? t("Partial cost")
-                                : "—"
-                              : formatUsd(cost)
-                          }`}
-                        </span>
-                      </span>
-                    </button>
-                  </li>
-                );
-              })}
-            </ul>
+                            <WorkerStatusMark worker={worker} />
+                            <AgentLogo
+                              providerId={worker.provider}
+                              className="size-3.5 shrink-0 text-foreground/75"
+                            />
+                            <span
+                              className={cn(
+                                "min-w-0 flex-1 truncate font-mono text-[11.5px]",
+                                waiting ? "text-warning" : "text-foreground",
+                              )}
+                            >
+                              {workerDisplayHandle(worker)}
+                            </span>
+                            <span
+                              className={cn(
+                                "shrink-0 text-[10.5px] tabular-nums",
+                                waiting
+                                  ? "font-medium text-warning"
+                                  : "text-muted-foreground",
+                              )}
+                            >
+                              {statusText}
+                            </span>
+                          </button>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                </div>
+              ))}
+            </div>
           ) : (
             <p className="px-2.5 pb-2 text-[11px] text-muted-foreground">
               {t("No Agent Workers yet.")}

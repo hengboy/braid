@@ -158,6 +158,8 @@ export const zhThreadComposer: Record<string, string> = {
   Supervised: "受监督",
   "Switch host: {host}": "切换主机：{host}",
   "Thinking effort": "思考强度",
+  "Only the provider default thinking effort is supported.":
+    "仅支持模型默认思考强度",
   "This agent does not offer {mode}.": "此 Provider 不提供 {mode}。",
   "This agent has no models yet.": "此 Provider 还没有可用模型。",
   "This agent does not support {requested}. Using {active} instead.":
@@ -293,6 +295,19 @@ export const zhThreadComposer: Record<string, string> = {
   Plan: "Plan",
   Report: "Report",
   Doc: "Doc",
+  "Agent Team (Orchestrator)": "Agent Team（Orchestrator）",
+  "Current mode": "当前模式",
+  "In use": "使用中",
+  "Enable mode": "启用模式",
+  "Changes save automatically to the global Agent Team configuration":
+    "修改自动保存至全局 Agent Team 配置",
+  "Collaboration policy": "协作策略",
+  "Full-auto team orchestration · click any role to tune its model":
+    "全自动研发团队编排 · 点击任意角色可即时调整模型",
+  "Leader · plan & delegate": "Leader · 统筹与决策",
+  "Research · read-only": "调研 · 只读并行",
+  "Build · isolated worktree": "研发 · 隔离 Worktree",
+  "Review · heterogeneous": "评审 · 异构优先",
   "The Agent Team worker could not be started.": "无法启动 Agent Worker。",
   "The Agent Team playbook could not be started.":
     "无法启动 Playbook 协作流程。",

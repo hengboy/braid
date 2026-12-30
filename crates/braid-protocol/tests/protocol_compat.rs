@@ -3904,12 +3904,17 @@ fn agent_team_worker_turn_hot_snapshot_and_delta_round_trip() {
     assert_eq!(delta.segment_id.as_deref(), Some("seg-2"));
 
     let event = ServerEvent::AgentTeamWorkerTurnDelta {
-        delta: delta.clone(),
+        delta: Box::new(delta.clone()),
     };
     let value = serde_json::to_value(&event).unwrap();
     assert_eq!(value["type"], json!("agent_team_worker_turn_delta"));
     let back: ServerEvent = serde_json::from_value(value).unwrap();
-    assert_eq!(back, ServerEvent::AgentTeamWorkerTurnDelta { delta });
+    assert_eq!(
+        back,
+        ServerEvent::AgentTeamWorkerTurnDelta {
+            delta: Box::new(delta)
+        }
+    );
 
     let hot_event = ServerEvent::AgentTeamWorkerHotSnapshot { snapshot };
     let value = serde_json::to_value(&hot_event).unwrap();
@@ -4088,4 +4093,78 @@ fn legacy_role_commands_are_unknown_in_protocol_v5() {
     }))
     .unwrap();
     assert!(matches!(spawn, Command::AgentTeamWorkerSpawn(_)));
+}
+
+#[test]
+fn orchestrator_commands_decode_as_known_variants_and_serialize_snake_case() {
+    let promote: Command = serde_json::from_value(json!({
+        "method": "thread_promote_to_orchestrator",
+        "thread_id": "thread-1",
+        "start_workflow": true
+    }))
+    .expect("promote command must decode");
+    assert!(matches!(promote, Command::ThreadPromoteToOrchestrator(_)));
+    let value = serde_json::to_value(&promote).unwrap();
+    assert_eq!(value["method"], json!("thread_promote_to_orchestrator"));
+    assert_eq!(value["thread_id"], json!("thread-1"));
+    assert_eq!(value["start_workflow"], json!(true));
+
+    let set_mode: Command = serde_json::from_value(json!({
+        "method": "thread_set_team_mode",
+        "thread_id": "thread-1",
+        "mode": "orchestrator"
+    }))
+    .expect("set-mode command must decode");
+    assert!(matches!(set_mode, Command::ThreadSetTeamMode(_)));
+    let value = serde_json::to_value(&set_mode).unwrap();
+    assert_eq!(value["method"], json!("thread_set_team_mode"));
+    assert_eq!(value["mode"], json!("orchestrator"));
+
+    let reply: Command = serde_json::from_value(json!({
+        "method": "agent_team_worker_reply_decision",
+        "thread_id": "thread-1",
+        "worker_id": "worker-1",
+        "decision_id": "decision-1",
+        "text": "Use PostgreSQL"
+    }))
+    .expect("reply-decision command must decode");
+    assert!(matches!(reply, Command::AgentTeamWorkerReplyDecision(_)));
+    let value = serde_json::to_value(&reply).unwrap();
+    assert_eq!(value["method"], json!("agent_team_worker_reply_decision"));
+    assert_eq!(value["decision_id"], json!("decision-1"));
+
+    let list: Command = serde_json::from_value(json!({
+        "method": "agent_team_worker_list_events",
+        "thread_id": "thread-1",
+        "limit": 20
+    }))
+    .expect("list-events command must decode");
+    assert!(matches!(list, Command::AgentTeamWorkerListEvents(_)));
+    let value = serde_json::to_value(&list).unwrap();
+    assert_eq!(value["method"], json!("agent_team_worker_list_events"));
+    assert_eq!(value["limit"], json!(20));
+}
+
+#[test]
+fn orchestrator_command_malformed_payloads_are_rejected_not_unknown() {
+    for payload in [
+        json!({ "method": "thread_promote_to_orchestrator", "thread_id": 7 }),
+        json!({ "method": "thread_set_team_mode", "mode": 3 }),
+        json!({
+            "method": "agent_team_worker_reply_decision",
+            "thread_id": "thread-1",
+            "text": true
+        }),
+        json!({
+            "method": "agent_team_worker_list_events",
+            "thread_id": "thread-1",
+            "limit": "twenty"
+        }),
+    ] {
+        let decoded: Result<Command, _> = serde_json::from_value(payload.clone());
+        assert!(
+            decoded.is_err(),
+            "{payload} must be rejected, not decoded as Unknown"
+        );
+    }
 }

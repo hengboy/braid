@@ -1,7 +1,10 @@
 import type { BrowserClient } from "@braid/client-runtime";
 import type {
   AgentTeamPolicy,
+  AgentTeamWorkerDecision,
+  AgentTeamWorkerEvent,
   AgentTeamWorkerHotSnapshot,
+  AgentTeamWorkerReplyDecisionParams,
   AgentTeamWorkerStatus,
   AgentTeamWorkerSummary,
   AgentTeamWorkerTurn,
@@ -67,6 +70,8 @@ import { WorkbenchTabMenu } from "./WorkbenchTabMenu";
 
 export type AgentTeamWorkerTabMeta = {
   title?: string;
+  /** Readable `@agent/direction` handle shown on the worker tab pill. */
+  handle?: string;
   provider?: string;
   status?: AgentTeamWorkerStatus;
   hasPendingApproval?: boolean;
@@ -162,6 +167,10 @@ export type WorkbenchPanelProps = {
   agentTeamWorkerTurns?: Record<string, AgentTeamWorkerTurn[]>;
   /** Live merged hot snapshots keyed by worker id. */
   agentTeamWorkerHotSnapshots?: Record<string, AgentTeamWorkerHotSnapshot>;
+  /** Progress and decision events keyed by worker id. */
+  agentTeamWorkerEvents?: Record<string, AgentTeamWorkerEvent[]>;
+  /** Escalation decisions keyed by worker id. */
+  agentTeamWorkerDecisions?: Record<string, AgentTeamWorkerDecision[]>;
   /** Thread approvals, including worker child approvals. */
   agentTeamApprovals?: Approval[];
   /** Agent Team policy of the thread whose worker is open. */
@@ -186,6 +195,15 @@ export type WorkbenchPanelProps = {
     threadId: string,
     workerId: string,
   ) => Promise<unknown>;
+  /** Reads one Agent Worker's progress and decision events. */
+  onLoadAgentTeamWorkerEvents?: (
+    threadId: string,
+    workerId?: string,
+  ) => Promise<unknown>;
+  /** Answers one Agent Worker's pending escalation decision and resumes it. */
+  onReplyAgentTeamWorkerDecision?: (
+    params: AgentTeamWorkerReplyDecisionParams,
+  ) => Promise<unknown> | unknown;
   /** Opens one Agent Worker worktree diff tab. */
   onOpenAgentTeamDiff?: (
     threadId: string,
@@ -401,6 +419,8 @@ export function WorkbenchPanel({
   agentTeamWorkers = [],
   agentTeamWorkerTurns = {},
   agentTeamWorkerHotSnapshots = {},
+  agentTeamWorkerEvents = {},
+  agentTeamWorkerDecisions = {},
   agentTeamApprovals = [],
   agentTeamPolicy = null,
   pluginPanelClient = null,
@@ -408,6 +428,8 @@ export function WorkbenchPanel({
   onPluginNavigation,
   onLoadAgentTeamWorkerTurns,
   onLoadAgentTeamHistory,
+  onLoadAgentTeamWorkerEvents,
+  onReplyAgentTeamWorkerDecision,
   onOpenAgentTeamDiff,
   onOpenToolCall,
   resolveBackgroundTask,
@@ -737,7 +759,8 @@ export function WorkbenchPanel({
                     : (tab.kind === "subagent" &&
                         subagentMeta?.title?.trim()) ||
                       (tab.kind === "agent_team_worker" &&
-                        agentTeamMeta?.title?.trim()) ||
+                        (agentTeamMeta?.handle?.trim() ||
+                          agentTeamMeta?.title?.trim())) ||
                       (tab.kind === "background_task" &&
                         backgroundTask?.title.trim()) ||
                       tab.title;
@@ -754,6 +777,9 @@ export function WorkbenchPanel({
               (agentTeamMeta?.status === "running" ||
                 agentTeamMeta?.status === "preparing" ||
                 agentTeamMeta?.status === "queued");
+            const agentTeamWaitingDecision =
+              tab.kind === "agent_team_worker" &&
+              agentTeamMeta?.status === "waiting_decision";
             return (
               <div
                 key={tab.id}
@@ -823,6 +849,12 @@ export function WorkbenchPanel({
                       size="xs"
                       title={t("Running")}
                       data-running-marker=""
+                    />
+                  ) : agentTeamWaitingDecision ? (
+                    <StatusIcon
+                      kind="waiting"
+                      size="xs"
+                      title={t("Waiting decision")}
                     />
                   ) : agentTeamRunning ? (
                     <StatusIcon
@@ -969,9 +1001,18 @@ export function WorkbenchPanel({
             )}
             turns={agentTeamWorkerTurns[activeTab.workerId] ?? []}
             hot={agentTeamWorkerHotSnapshots[activeTab.workerId] ?? null}
+            events={agentTeamWorkerEvents[activeTab.workerId]}
+            decisions={agentTeamWorkerDecisions[activeTab.workerId]}
             approvals={agentTeamApprovals}
             onCommand={onCommand ?? (() => undefined)}
             onLoadTurns={onLoadAgentTeamWorkerTurns ?? onLoadAgentTeamHistory}
+            onLoadEvents={
+              onLoadAgentTeamWorkerEvents
+                ? (workerThreadId, workerId) =>
+                    onLoadAgentTeamWorkerEvents(workerThreadId, workerId)
+                : undefined
+            }
+            onReplyDecision={onReplyAgentTeamWorkerDecision}
             onOpenWorkerDiff={
               onOpenAgentTeamDiff
                 ? (threadId, workerId, title) =>

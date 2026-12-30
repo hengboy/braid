@@ -298,6 +298,10 @@ const RESULT_DTO_METHODS: &[&str] = &[
     "agent_team_playbook_run_start",
     "agent_team_playbook_run_advance",
     "agent_team_playbook_run_cancel",
+    "thread_promote_to_orchestrator",
+    "thread_set_team_mode",
+    "agent_team_worker_reply_decision",
+    "agent_team_worker_list_events",
 ];
 
 /// One JSON-RPC frame pushing a server event to a subscribed client.

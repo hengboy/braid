@@ -8,11 +8,11 @@
     "max_ignored": 0
   },
   "vitest_root": {
-    "min_total": 1921,
+    "min_total": 1977,
     "max_pending": 0
   },
   "vitest_client_runtime": {
-    "min_total": 247,
+    "min_total": 300,
     "max_pending": 0
   },
   "check_unit_test_files": [

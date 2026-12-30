@@ -52,10 +52,33 @@ wire_enum! {
         Preparing => "preparing",
         Running => "running",
         WaitingApproval => "waiting_approval",
+        WaitingDecision => "waiting_decision",
         Completed => "completed",
         Failed => "failed",
         Cancelled => "cancelled",
         Interrupted => "interrupted",
+    }
+}
+
+wire_enum! {
+    /// Resolution state of one worker escalation decision requested from the leader or user.
+    #[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
+    AgentTeamWorkerDecisionStatus {
+        Pending => "pending",
+        AnsweredByLeader => "answered_by_leader",
+        AnsweredByUser => "answered_by_user",
+        Cancelled => "cancelled",
+    }
+}
+
+wire_enum! {
+    /// Kind of progress or decision event emitted by an Agent Worker.
+    #[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
+    AgentTeamWorkerEventKind {
+        Progress => "progress",
+        DecisionRequested => "decision_requested",
+        DecisionAnswered => "decision_answered",
+        LeaderReply => "leader_reply",
     }
 }
 
@@ -285,6 +308,9 @@ pub const DEFAULT_AGENT_TEAM_MAX_CONCURRENCY: u32 = 4;
 /// Default maximum cross-review rounds permitted for one agent-team thread.
 pub const DEFAULT_AGENT_TEAM_REVIEW_ROUNDS_LIMIT: u32 = 2;
 
+/// Default automatic-merge policy for clean isolated worktrees.
+pub const DEFAULT_AGENT_TEAM_AUTO_MERGE_IF_CLEAN: bool = true;
+
 /// Global agent-team scheduling and review policy.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, TS)]
 #[serde(default)]
@@ -309,7 +335,7 @@ impl Default for AgentTeamPolicy {
     fn default() -> Self {
         Self {
             max_concurrency: DEFAULT_AGENT_TEAM_MAX_CONCURRENCY,
-            auto_merge_if_clean: false,
+            auto_merge_if_clean: DEFAULT_AGENT_TEAM_AUTO_MERGE_IF_CLEAN,
             review_rounds_limit: DEFAULT_AGENT_TEAM_REVIEW_ROUNDS_LIMIT,
             auto_feedback_to_lead: true,
         }
@@ -462,6 +488,82 @@ pub struct AgentTeamWorkerSummary {
     #[serde(default)]
     #[ts(optional = nullable)]
     pub playbook_run_id: Option<String>,
+    /// Orchestrator direction this worker executes, when assigned by the leader.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub direction: Option<String>,
+    /// Playbook stage that dispatched this worker, when it belongs to one.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub stage_id: Option<String>,
+    /// Latest human-readable progress line reported by this worker.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub latest_progress: Option<String>,
+    /// Latest progress percentage (0-100) reported by this worker.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub latest_progress_percent: Option<u8>,
+    /// Host time (epoch ms) of the latest progress report.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub progress_updated_at: Option<i64>,
+    /// Pending escalation decision this worker is waiting on, when it is blocked on one.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub pending_decision: Option<AgentTeamWorkerDecision>,
+}
+
+/// One escalation decision requested by an Agent Worker and resolved by the leader or user.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
+pub struct AgentTeamWorkerDecision {
+    pub decision_id: String,
+    pub worker_id: String,
+    pub parent_thread_id: String,
+    pub turn_ordinal: i64,
+    pub question: String,
+    #[serde(default)]
+    pub options: Vec<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub recommended_option: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub impact: Option<String>,
+    #[serde(default)]
+    pub status: AgentTeamWorkerDecisionStatus,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub answer_text: Option<String>,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub answered_by: Option<String>,
+    pub created_at: i64,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub resolved_at: Option<i64>,
+}
+
+/// One progress, decision or leader-reply event recorded for an Agent Worker.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
+pub struct AgentTeamWorkerEvent {
+    pub event_id: String,
+    pub worker_id: String,
+    pub parent_thread_id: String,
+    #[serde(default)]
+    pub kind: AgentTeamWorkerEventKind,
+    pub summary: String,
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub percent: Option<u32>,
+    #[serde(default)]
+    #[ts(optional = nullable, type = "Record<string, unknown> | null")]
+    pub payload: Option<serde_json::Value>,
+    pub created_at: i64,
 }
 
 /// One ordered legacy trace item recorded for an Agent Worker.
@@ -636,6 +738,19 @@ pub struct AgentTeamPlaybookDefinition {
     pub stages: Vec<AgentTeamPlaybookStageDefinition>,
 }
 
+/// One business direction planned for the implementation stage.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
+pub struct AgentTeamPlanDirection {
+    pub direction: String,
+    pub goal: String,
+    #[serde(default)]
+    pub write_scope: Vec<String>,
+    #[serde(default)]
+    pub verify_commands: Vec<String>,
+}
+
 /// Persisted state of one stage inside an Agent Team playbook run.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
 #[serde(default)]
@@ -646,6 +761,30 @@ pub struct AgentTeamPlaybookStageState {
     #[serde(default)]
     #[ts(optional = nullable)]
     pub worker_id: Option<String>,
+    /// Every worker dispatched for this stage, in dispatch order.
+    #[serde(default)]
+    #[ts(as = "Option<Vec<String>>")]
+    #[ts(optional)]
+    pub worker_ids: Vec<String>,
+    /// Persisted artifact id of the confirmed plan for this stage, when one exists.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub plan_artifact_id: Option<String>,
+    /// Structured implementation directions submitted with the plan.
+    #[serde(default)]
+    #[ts(as = "Option<Vec<AgentTeamPlanDirection>>")]
+    #[ts(optional)]
+    pub plan_directions: Vec<AgentTeamPlanDirection>,
+    /// Static write_scope overlap diagnostics computed for the submitted directions.
+    #[serde(default)]
+    #[ts(as = "Option<Vec<String>>")]
+    #[ts(optional)]
+    pub plan_scope_conflicts: Vec<String>,
+    /// Number of rework dispatches this stage already consumed.
+    #[serde(default)]
+    #[ts(as = "Option<u32>")]
+    #[ts(optional)]
+    pub rework_count: u32,
     #[serde(default)]
     #[ts(optional = nullable)]
     pub started_at: Option<i64>,

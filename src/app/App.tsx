@@ -37,11 +37,18 @@ import type {
   AgentSessionsHistoryScanResult,
   AgentTeamAgentPreviewPromptResult,
   AgentTeamAgentProfile,
+  AgentTeamAgentUpsertInput,
   AgentTeamPlaybookDefinition,
   AgentTeamPlaybookRun,
   AgentTeamPolicy,
   AgentTeamPolicyUpdateParams,
+  AgentTeamWorkerDecision,
+  AgentTeamWorkerEvent,
   AgentTeamWorkerHotSnapshot,
+  AgentTeamWorkerListEventsParams,
+  AgentTeamWorkerListEventsResult,
+  AgentTeamWorkerReplyDecisionParams,
+  AgentTeamWorkerReplyDecisionResult,
   AgentTeamWorkerSummary,
   AgentTeamWorkerTurn,
   AgentTeamWorkerTurnsParams,
@@ -445,6 +452,8 @@ export type AppHttp = {
   listThreadArtifacts?: HttpClient["listThreadArtifacts"];
   upsertThreadArtifact?: HttpClient["upsertThreadArtifact"];
   setThreadArtifactPinned?: HttpClient["setThreadArtifactPinned"];
+  /** Reads one persisted thread artifact's content for inline preview. */
+  readThreadArtifact?: HttpClient["readThreadArtifact"];
   deleteThreadArtifact?: HttpClient["deleteThreadArtifact"];
   /** Plugin marketplace and plugin-panel HTTP surface. */
   listPlugins?: HttpClient["listPlugins"];
@@ -481,6 +490,14 @@ export type BraidClient = {
   agentTeamWorkerTurns?: (
     params: AgentTeamWorkerTurnsParams,
   ) => Promise<AgentTeamWorkerTurnsResult>;
+  /** Reads one thread's Agent Worker progress and decision events. */
+  agentTeamWorkerListEvents?: (
+    params: AgentTeamWorkerListEventsParams,
+  ) => Promise<AgentTeamWorkerListEventsResult>;
+  /** Answers one pending Worker escalation decision and resumes it. */
+  agentTeamWorkerReplyDecision?: (
+    params: AgentTeamWorkerReplyDecisionParams,
+  ) => Promise<AgentTeamWorkerReplyDecisionResult>;
   /** Updates the global agent-team scheduling and review policy. */
   agentTeamPolicyUpdate?: (
     params: AgentTeamPolicyUpdateParams,
@@ -931,6 +948,8 @@ const EMPTY_AGENT_TEAM_POLICY_BY_THREAD: Record<string, AgentTeamPolicy> = {};
 const EMPTY_WORKER_TURNS: Record<string, AgentTeamWorkerTurn[]> = {};
 const EMPTY_WORKER_HOT_SNAPSHOTS: Record<string, AgentTeamWorkerHotSnapshot> =
   {};
+const EMPTY_WORKER_EVENTS: Record<string, AgentTeamWorkerEvent[]> = {};
+const EMPTY_WORKER_DECISIONS: Record<string, AgentTeamWorkerDecision[]> = {};
 const EMPTY_THREAD_ARTIFACTS_BY_THREAD: Record<string, ThreadArtifact[]> = {};
 const EMPTY_PLAYBOOK_RUNS_BY_THREAD: Record<string, AgentTeamPlaybookRun[]> =
   {};
@@ -1581,6 +1600,16 @@ function AppContent({
     store,
     (state) =>
       state.hosts[hostId]?.workerHotSnapshots ?? EMPTY_WORKER_HOT_SNAPSHOTS,
+  );
+  const agentTeamWorkerEventsByWorker = useBraidSlice(
+    store,
+    (state) =>
+      state.hosts[hostId]?.agentTeamWorkerEvents ?? EMPTY_WORKER_EVENTS,
+  );
+  const agentTeamWorkerDecisionsByWorker = useBraidSlice(
+    store,
+    (state) =>
+      state.hosts[hostId]?.agentTeamWorkerDecisions ?? EMPTY_WORKER_DECISIONS,
   );
   const threadArtifactsByThread = useBraidSlice(
     store,
@@ -4022,6 +4051,79 @@ function AppContent({
     [client],
   );
 
+  const loadAgentTeamWorkerEvents = useCallback(
+    async (threadId: string, workerId?: string): Promise<unknown> => {
+      const params: AgentTeamWorkerListEventsParams = {
+        thread_id: threadId,
+        worker_id: workerId ?? null,
+        after_created_at: null,
+        limit: null,
+      };
+      const result = client.agentTeamWorkerListEvents
+        ? await client.agentTeamWorkerListEvents(params)
+        : await client.submit({
+            method: "agent_team_worker_list_events",
+            ...params,
+            command_id: nextCommandId(),
+          });
+      const applyEvents = (
+        client.store as unknown as {
+          applyAgentTeamWorkerEvents?: (
+            hostId: string,
+            payload: AgentTeamWorkerListEventsResult,
+          ) => void;
+        }
+      ).applyAgentTeamWorkerEvents;
+      if (
+        typeof applyEvents === "function" &&
+        result &&
+        typeof result === "object" &&
+        Array.isArray((result as { events?: unknown }).events)
+      ) {
+        applyEvents.call(
+          client.store,
+          client.hostId,
+          result as AgentTeamWorkerListEventsResult,
+        );
+      }
+      return result;
+    },
+    [client],
+  );
+
+  const replyAgentTeamWorkerDecision = useCallback(
+    async (params: AgentTeamWorkerReplyDecisionParams): Promise<unknown> => {
+      if (client.agentTeamWorkerReplyDecision) {
+        return await client.agentTeamWorkerReplyDecision(params);
+      }
+      return await runCommand({
+        method: "agent_team_worker_reply_decision",
+        thread_id: params.thread_id,
+        worker_id: params.worker_id,
+        decision_id: params.decision_id ?? null,
+        text: params.text,
+      });
+    },
+    [client, runCommand],
+  );
+
+  const upsertAgentTeamAgent = useCallback(
+    async (input: AgentTeamAgentUpsertInput): Promise<unknown> => {
+      if (agentTeamSettingsClient) {
+        return await agentTeamSettingsClient.upsertAgent(input);
+      }
+      const result = await runCommand({
+        method: "agent_team_agent_upsert",
+        input,
+      });
+      void queryClient.invalidateQueries({
+        queryKey: agentTeamKeys.all(client.hostId),
+      });
+      return result;
+    },
+    [agentTeamSettingsClient, client.hostId, queryClient, runCommand],
+  );
+
   const {
     createProject,
     openNewProject,
@@ -4709,6 +4811,9 @@ function AppContent({
     },
     [],
   );
+  const openAgentTeamSettings = useCallback(() => {
+    openSettingsCategory("agent-team");
+  }, [openSettingsCategory]);
 
   const dispatchPluginNavigation = useCallback(
     (
@@ -5767,6 +5872,7 @@ function AppContent({
         agentTeamWorkerTurns={workerTurnsByWorker}
         agentTeamWorkerHotSnapshots={workerHotSnapshotsByWorker}
         threadArtifacts={threadArtifacts}
+        onReadThreadArtifact={client.http.readThreadArtifact}
         playbookRuns={playbookRuns}
         agentTeamAgents={agentTeamAgents}
         agentTeamPlaybooks={agentTeamPlaybooks}
@@ -5782,6 +5888,10 @@ function AppContent({
         }
         agentTeamPolicy={agentTeamPolicy}
         onLoadAgentTeamWorkerTurns={loadAgentTeamWorkerTurns}
+        onLoadAgentTeamWorkerEvents={loadAgentTeamWorkerEvents}
+        onReplyWorkerDecision={replyAgentTeamWorkerDecision}
+        onUpsertAgentTeamAgent={upsertAgentTeamAgent}
+        onOpenAgentTeamSettings={openAgentTeamSettings}
         onOpenAgentTeamWorker={openAgentTeamWorker}
         onOpenAgentTeamDiff={(threadId, workerId, title) =>
           openAgentTeamWorkerDiff(workerId, title, threadId)
@@ -5960,8 +6070,16 @@ function AppContent({
       if (!worker && !hasPendingApproval) {
         return undefined;
       }
+      const agentId = worker?.agent_id?.trim();
+      const direction = worker?.direction?.trim();
+      const handle = agentId
+        ? direction
+          ? `@${agentId}/${direction}`
+          : `@${agentId}`
+        : undefined;
       return {
         title: worker?.title,
+        handle,
         provider: worker?.provider,
         status: worker?.status,
         hasPendingApproval,
@@ -6038,12 +6156,16 @@ function AppContent({
         agentTeamWorkers={agentTeamWorkers}
         agentTeamWorkerTurns={workerTurnsByWorker}
         agentTeamWorkerHotSnapshots={workerHotSnapshotsByWorker}
+        agentTeamWorkerEvents={agentTeamWorkerEventsByWorker}
+        agentTeamWorkerDecisions={agentTeamWorkerDecisionsByWorker}
         agentTeamApprovals={approvals}
         agentTeamPolicy={agentTeamPolicy}
         pluginPanelClient={pluginPanelClient}
         pluginRevision={pluginsState.revision}
         onPluginNavigation={handlePluginNavigation}
         onLoadAgentTeamWorkerTurns={loadAgentTeamWorkerTurns}
+        onLoadAgentTeamWorkerEvents={loadAgentTeamWorkerEvents}
+        onReplyAgentTeamWorkerDecision={replyAgentTeamWorkerDecision}
         onOpenAgentTeamDiff={(threadId, workerId, title) =>
           openAgentTeamWorkerDiff(workerId, title, threadId)
         }

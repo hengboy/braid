@@ -13,6 +13,7 @@ import type {
 } from "@braid/protocol-ts";
 import type { StatusIconKind } from "@/components/agentic/status-icon";
 import type { BadgeTone } from "@/components/ui/badge";
+import type { Translate } from "@/lib/i18n";
 import {
   agentTeamIsolationModeForPolicy,
   agentTeamPermissionPolicyForMode,
@@ -42,6 +43,11 @@ const AGENT_TEAM_STATUS: Record<
     tone: "warning",
     kind: "waiting",
   },
+  waiting_decision: {
+    label: "Waiting decision",
+    tone: "warning",
+    kind: "waiting",
+  },
   completed: { label: "Completed", tone: "success", kind: "done" },
   failed: { label: "Failed", tone: "danger", kind: "failed" },
   cancelled: { label: "Stopped", tone: "warning", kind: "interrupted" },
@@ -66,12 +72,29 @@ const ACTIVE_AGENT_TEAM_STATUSES: ReadonlySet<AgentTeamWorkerStatus> = new Set([
   "waiting_approval",
 ]);
 
+/** Workers still occupying the board, including ones parked on a decision. */
+const IN_FLIGHT_AGENT_TEAM_STATUSES: ReadonlySet<AgentTeamWorkerStatus> =
+  new Set([
+    "queued",
+    "preparing",
+    "running",
+    "waiting_approval",
+    "waiting_decision",
+  ]);
+
 const TERMINAL_AGENT_TEAM_STATUSES: ReadonlySet<AgentTeamWorkerStatus> =
   new Set(["completed", "failed", "cancelled", "interrupted"]);
 
 /** Whether a worker still accepts steering instead of a new follow-up turn. */
 export function agentTeamWorkerActive(worker: AgentTeamWorkerSummary): boolean {
   return ACTIVE_AGENT_TEAM_STATUSES.has(worker.status);
+}
+
+/** Whether a worker is non-terminal and still belongs to the active board. */
+export function agentTeamWorkerInFlight(
+  worker: Pick<AgentTeamWorkerSummary, "status">,
+): boolean {
+  return IN_FLIGHT_AGENT_TEAM_STATUSES.has(worker.status);
 }
 
 export function agentTeamWorkerTerminal(
@@ -172,22 +195,126 @@ export function agentTeamWorkerDisplayName(
   return `@${agent} #${workerShortId(worker)}`;
 }
 
-/** Resolves a `@worker:<short_id>` token to the worker's full worker id. */
+/**
+ * Business direction label of one worker: its assigned direction, falling back
+ * to the agent id and finally the short id so the value is never empty.
+ */
+export function agentTeamWorkerDirection(
+  worker: Pick<
+    AgentTeamWorkerSummary,
+    "direction" | "agent_id" | "short_id" | "worker_id"
+  >,
+): string {
+  const direction = worker.direction?.trim() ?? "";
+  if (direction) {
+    return direction;
+  }
+  const agent = worker.agent_id?.trim() ?? "";
+  if (agent) {
+    return agent;
+  }
+  return workerShortId(worker);
+}
+
+/**
+ * Readable addressing handle of one worker: `agent/direction` when a direction
+ * exists, otherwise the bare agent id. A leading `@` is never included.
+ */
+export function agentTeamWorkerHandle(
+  worker: Pick<
+    AgentTeamWorkerSummary,
+    "direction" | "agent_id" | "short_id" | "worker_id"
+  >,
+): string {
+  const direction = worker.direction?.trim() ?? "";
+  const agent = (worker.agent_id?.trim() ?? "").replace(/^@+/, "");
+  if (direction) {
+    return `${agent || "worker"}/${direction}`;
+  }
+  return agent || workerShortId(worker);
+}
+
+/** Readable `@agent/direction` display handle of one worker. */
+export function agentTeamWorkerDisplayHandle(
+  worker: Pick<
+    AgentTeamWorkerSummary,
+    "direction" | "agent_id" | "short_id" | "worker_id"
+  >,
+): string {
+  return `@${agentTeamWorkerHandle(worker)}`;
+}
+
+/** Whether a worker is parked waiting on a user or leader decision. */
+export function agentTeamWorkerIsWaitingDecision(
+  worker: Pick<AgentTeamWorkerSummary, "status">,
+): boolean {
+  return worker.status === "waiting_decision";
+}
+
+/**
+ * Compact status text for one worker row: waiting-decision label, latest
+ * reported percentage, review round progress, or the lifecycle status label.
+ */
+export function agentTeamWorkerShortStatus(
+  worker: Pick<
+    AgentTeamWorkerSummary,
+    "status" | "latest_progress" | "review_round"
+  >,
+  reviewLimit?: number | null,
+  t?: Translate,
+): string {
+  if (worker.status === "waiting_decision") {
+    return t ? t("Waiting decision") : "Waiting decision";
+  }
+  const progress = worker.latest_progress?.trim() ?? "";
+  if (progress) {
+    const match = /(\d{1,3})\s*%/.exec(progress);
+    if (match) {
+      const percent = Math.min(100, Math.max(0, Number(match[1])));
+      return `${percent}%`;
+    }
+  }
+  const round = worker.review_round ?? 0;
+  if (round > 0 && typeof reviewLimit === "number" && reviewLimit > 0) {
+    return `R${round}/${reviewLimit}`;
+  }
+  const meta = agentTeamStatusMeta(worker.status);
+  return t ? t(meta.label) : meta.label;
+}
+
+/**
+ * Finds the worker a bare handle, short id, worker id or `@`-prefixed
+ * readable handle refers to, preferring an in-flight worker on collisions.
+ */
+export function findAgentTeamWorker(
+  reference: string,
+  workers: readonly AgentTeamWorkerSummary[] | undefined,
+): AgentTeamWorkerSummary | undefined {
+  const trimmed = reference.trim().replace(/^@+/, "");
+  if (!trimmed) {
+    return undefined;
+  }
+  const matches = (workers ?? []).filter(
+    (worker) =>
+      worker.worker_id === trimmed ||
+      worker.short_id === trimmed ||
+      workerShortId(worker) === trimmed ||
+      agentTeamWorkerHandle(worker) === trimmed,
+  );
+  return matches.find(agentTeamWorkerInFlight) ?? matches[0];
+}
+
+/** Resolves an existing worker handle or short id to the full worker id. */
 export function workerIdForShortId(
   shortId: string,
   workers: readonly AgentTeamWorkerSummary[] | undefined,
 ): string {
   const trimmed = shortId.trim();
-  const found = (workers ?? []).find(
-    (worker) =>
-      worker.short_id === trimmed ||
-      worker.worker_id === trimmed ||
-      workerShortId(worker) === trimmed,
-  );
+  const found = findAgentTeamWorker(trimmed, workers);
   return found?.worker_id ?? trimmed;
 }
 
-/** Normalizes an existing worker_id or short_id to a full worker id. */
+/** Normalizes an existing worker_id, short_id or handle to a full worker id. */
 export function normalizeWorkerReference(
   value: string,
   workers: readonly AgentTeamWorkerSummary[] | undefined,
@@ -196,15 +323,8 @@ export function normalizeWorkerReference(
   if (!trimmed) {
     return "";
   }
-  const byId = (workers ?? []).find((worker) => worker.worker_id === trimmed);
-  if (byId) {
-    return byId.worker_id;
-  }
-  const byShort = (workers ?? []).find(
-    (worker) =>
-      worker.short_id === trimmed || workerShortId(worker) === trimmed,
-  );
-  return byShort ? byShort.worker_id : trimmed;
+  const found = findAgentTeamWorker(trimmed, workers);
+  return found ? found.worker_id : trimmed;
 }
 
 /** One recognized Agent Team mention in a draft message. */
@@ -212,7 +332,7 @@ export type AgentTeamMentionKind = "agent" | "playbook" | "worker";
 
 export type AgentTeamMention = {
   kind: AgentTeamMentionKind;
-  /** Agent id, playbook id or worker short id. */
+  /** Agent id, playbook id, worker short id or `agent/direction` handle. */
   id: string;
   /** Exact token as typed, including the leading `@`. */
   token: string;
@@ -222,11 +342,15 @@ export type AgentTeamMention = {
   index: number;
   /** Plain-text end offset after the token. */
   end: number;
+  /** Business direction suffix of an `@agent/direction` token, when typed. */
+  direction?: string | null;
 };
 
 export type AgentTeamMentionParseOptions = {
   agentIds?: readonly string[] | ReadonlySet<string>;
   playbookIds?: readonly string[] | ReadonlySet<string>;
+  /** Existing workers, used to classify `@agent/direction` as a worker. */
+  workers?: readonly AgentTeamWorkerSummary[];
 };
 
 const MENTION_TOKEN_CHARACTER = /[\w./:-]/;
@@ -245,7 +369,8 @@ function asMentionSet(
 /**
  * Deterministically classifies every Agent Team mention in a draft.
  *
- * Worker tokens are recognized by their `@worker:` prefix; bare agent and
+ * Worker tokens are recognized by their `@worker:` prefix or a readable
+ * `@agent/direction` suffix matching an existing worker; bare agent and
  * playbook tokens only match ids the caller supplied, keeping files and
  * arbitrary `@` references out of the Agent Team namespace. Legacy role-kind
  * syntax is never recognized.
@@ -256,6 +381,7 @@ export function parseAgentTeamMentions(
 ): AgentTeamMention[] {
   const agentIds = asMentionSet(options.agentIds);
   const playbookIds = asMentionSet(options.playbookIds);
+  const workers = options.workers ?? [];
   const mentions: AgentTeamMention[] = [];
 
   const pushMention = (
@@ -263,6 +389,7 @@ export function parseAgentTeamMentions(
     id: string,
     start: number,
     end: number,
+    direction?: string | null,
   ) => {
     const lineStartIndex = text.lastIndexOf("\n", Math.max(0, start - 1)) + 1;
     const linePrefix = text.slice(lineStartIndex, start);
@@ -274,8 +401,22 @@ export function parseAgentTeamMentions(
       lineStart,
       index: start,
       end,
+      ...(direction ? { direction } : {}),
     });
   };
+
+  const matchingWorker = (agentId: string, direction: string) =>
+    workers
+      .filter(
+        (worker) =>
+          (worker.agent_id?.trim() ?? "") === agentId &&
+          (worker.direction?.trim() ?? "") === direction,
+      )
+      .sort(
+        (left, right) =>
+          Number(agentTeamWorkerInFlight(right)) -
+          Number(agentTeamWorkerInFlight(left)),
+      )[0];
 
   let index = 0;
   while (index < text.length) {
@@ -311,17 +452,47 @@ export function parseAgentTeamMentions(
       end += 1;
     }
     const id = text.slice(at + 1, end);
-    const after = text.charAt(end);
+    let direction: string | null = null;
+    let tokenEnd = end;
+    if (agentIds.has(id) && text.charAt(end) === "/") {
+      let directionEnd = end + 1;
+      while (
+        directionEnd < text.length &&
+        ID_CHARACTER.test(text.charAt(directionEnd))
+      ) {
+        directionEnd += 1;
+      }
+      if (directionEnd > end + 1) {
+        direction = text.slice(end + 1, directionEnd);
+        tokenEnd = directionEnd;
+      }
+    }
+    const after = text.charAt(tokenEnd);
     if (
       id.length > 0 &&
       (after === "" || !MENTION_TOKEN_CHARACTER.test(after))
     ) {
       if (agentIds.has(id)) {
-        pushMention("agent", id, at, end);
-        index = end;
+        if (direction) {
+          const worker = matchingWorker(id, direction);
+          if (worker) {
+            pushMention(
+              "worker",
+              `${id}/${direction}`,
+              at,
+              tokenEnd,
+              direction,
+            );
+          } else {
+            pushMention("agent", id, at, tokenEnd, direction);
+          }
+        } else {
+          pushMention("agent", id, at, end);
+        }
+        index = tokenEnd;
         continue;
       }
-      if (playbookIds.has(id)) {
+      if (tokenEnd === end && playbookIds.has(id)) {
         pushMention("playbook", id, at, end);
         index = end;
         continue;
@@ -560,9 +731,11 @@ function dedupeStrings(values: readonly string[]): string[] {
 /** Target of one line-start quick dispatch. */
 export type AgentTeamDispatchTarget = {
   kind: "agent" | "playbook" | "worker";
-  /** Agent id, playbook id, or worker short id. */
+  /** Agent id, playbook id, worker short id or `agent/direction` handle. */
   id: string;
   token: string;
+  /** Business direction suffix parsed from an `@agent/direction` mention. */
+  direction?: string | null;
 };
 
 /** Structured quick-dispatch plan carried by a composer draft. */
@@ -629,12 +802,7 @@ export function buildAgentTeamDispatch(
     if (!shortId) {
       return null;
     }
-    const worker = (input.workers ?? []).find(
-      (candidate) =>
-        candidate.short_id === shortId ||
-        candidate.worker_id === shortId ||
-        workerShortId(candidate) === shortId,
-    );
+    const worker = findAgentTeamWorker(shortId, input.workers);
     return {
       kind: "worker",
       shortId,
@@ -647,6 +815,7 @@ export function buildAgentTeamDispatch(
   if (!agentId) {
     return null;
   }
+  const direction = target.direction?.trim() ?? "";
   const permissionPolicy = agentTeamPermissionPolicyForMode(
     input.permissionMode,
     agentId,
@@ -680,6 +849,7 @@ export function buildAgentTeamDispatch(
   const reasoningEffort = taskPacketOptions.reasoningEffort?.trim() ?? "";
   const targetSpec: AgentTeamWorkerSpawnTarget = {
     agent_id: agentId,
+    ...(direction ? { direction } : {}),
     ...(provider ? { provider } : {}),
     ...(model ? { model } : {}),
     ...(reasoningEffort ? { reasoning_effort: reasoningEffort } : {}),
@@ -781,6 +951,7 @@ export function resolveAgentTeamDispatch(
   const mentions = parseAgentTeamMentions(input.text, {
     agentIds,
     playbookIds,
+    workers: input.workers,
   });
   const lineStart = mentions.some((mention) => mention.lineStart);
   if (!lineStart) {
@@ -832,7 +1003,12 @@ export function resolveAgentTeamDispatch(
   if (targetMentions.length === 1 && targetMentions[0].kind !== "agent") {
     const mention = targetMentions[0];
     const plan = buildAgentTeamDispatch({
-      target: { kind: mention.kind, id: mention.id, token: mention.token },
+      target: {
+        kind: mention.kind,
+        id: mention.id,
+        token: mention.token,
+        direction: mention.direction ?? null,
+      },
       typedMessage: input.text,
       goal: goals[0],
       permissionMode: input.permissionMode,
@@ -858,7 +1034,12 @@ export function resolveAgentTeamDispatch(
   for (let index = 0; index < targetMentions.length; index += 1) {
     const mention = targetMentions[index];
     const plan = buildAgentTeamDispatch({
-      target: { kind: "agent", id: mention.id, token: mention.token },
+      target: {
+        kind: "agent",
+        id: mention.id,
+        token: mention.token,
+        direction: mention.direction ?? null,
+      },
       typedMessage: input.text,
       goal: goals[index],
       permissionMode: input.permissionMode,

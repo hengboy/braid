@@ -12,17 +12,25 @@ pub const BUILTIN_PLAYBOOK_FEATURE_FLOW: &str = "feature-flow";
 pub const BUILTIN_PLAYBOOK_REVIEW_GATE: &str = "review-gate";
 /// Built-in parallel implementation playbook identifier.
 pub const BUILTIN_PLAYBOOK_PARALLEL_IMPLEMENT: &str = "parallel-implement";
+/// Built-in end-to-end orchestrated delivery workflow playbook identifier.
+pub const BUILTIN_PLAYBOOK_ORCHESTRATOR_DELIVERY: &str = "orchestrator-delivery";
 
 /// Ordered list of all built-in Agent Team playbook identifiers.
-pub const BUILTIN_PLAYBOOK_IDS: [&str; 3] = [
+pub const BUILTIN_PLAYBOOK_IDS: [&str; 4] = [
     BUILTIN_PLAYBOOK_FEATURE_FLOW,
     BUILTIN_PLAYBOOK_REVIEW_GATE,
     BUILTIN_PLAYBOOK_PARALLEL_IMPLEMENT,
+    BUILTIN_PLAYBOOK_ORCHESTRATOR_DELIVERY,
 ];
 
 /// Return whether `playbook_id` identifies one of the built-in playbooks.
 pub fn is_builtin_playbook(playbook_id: &str) -> bool {
     BUILTIN_PLAYBOOK_IDS.contains(&playbook_id)
+}
+
+/// Return whether `playbook_id` identifies the orchestrator-delivery workflow.
+pub fn is_orchestrator_delivery(playbook_id: &str) -> bool {
+    playbook_id == BUILTIN_PLAYBOOK_ORCHESTRATOR_DELIVERY
 }
 
 fn stage(
@@ -159,6 +167,55 @@ pub fn builtin_playbook_definitions() -> Vec<AgentTeamPlaybookDefinition> {
                 ),
             ],
         },
+        AgentTeamPlaybookDefinition {
+            playbook_id: BUILTIN_PLAYBOOK_ORCHESTRATOR_DELIVERY.to_owned(),
+            display_name: "Orchestrator Delivery".to_owned(),
+            description: "Research, confirm plan, implement in isolated worktrees, independent review with automatic rework, then automatic merge and delivery."
+                .to_owned(),
+            builtin: true,
+            stages: vec![
+                stage(
+                    "research",
+                    "Research",
+                    "Worker Trace stage: dispatch parallel 1..N read-only scout directions over the plan, entry points, call chains and tests; return verified evidence anchors, risks and gaps without editing.",
+                    AgentTeamPlaybookGateKind::Automatic,
+                    Some("scout"),
+                    Some("done"),
+                ),
+                stage(
+                    "plan_confirm",
+                    "Plan & Confirm",
+                    "Leader produces a structured Plan Artifact via agent_team_workflow_submit_plan binding plan_artifact_id and waits at the HumanConfirm gate.",
+                    AgentTeamPlaybookGateKind::HumanConfirm,
+                    None,
+                    None,
+                ),
+                stage(
+                    "implement",
+                    "Implement",
+                    "Worker Feature/Delegate stage: dispatch parallel 1..N implementer directions, each in an isolated worktree with a frozen write_scope, host verify_commands and a structured done verdict. Implementers call `agent_team_report_progress(worker_nonce, summary, percent?)` to report milestones and `agent_team_request_decision(worker_nonce, question, ...)` for business ambiguity or conflicting requirements instead of guessing.",
+                    AgentTeamPlaybookGateKind::Automatic,
+                    Some("implementer"),
+                    Some("done"),
+                ),
+                stage(
+                    "review",
+                    "Review",
+                    "Worker Review stage: dispatch parallel 1..N heterogeneous reviewers mounting implementer worktrees read-only, gate strictly on host-verified verdicts and automatically send changes_requested rework to the original implementer.",
+                    AgentTeamPlaybookGateKind::Automatic,
+                    Some("reviewer"),
+                    Some("approved"),
+                ),
+                stage(
+                    "deliver",
+                    "Deliver",
+                    "Automatic sequential merge_worktree of completed isolated worktrees, conflict auto-rework, global verification and a final delivery report.",
+                    AgentTeamPlaybookGateKind::Automatic,
+                    None,
+                    None,
+                ),
+            ],
+        },
     ]
 }
 
@@ -184,6 +241,11 @@ pub fn initial_playbook_run(
             stage_id: stage.stage_id.clone(),
             status: AgentTeamPlaybookStageStatus::Pending,
             worker_id: None,
+            worker_ids: Vec::new(),
+            plan_artifact_id: None,
+            plan_directions: Vec::new(),
+            plan_scope_conflicts: Vec::new(),
+            rework_count: 0,
             started_at: None,
             completed_at: None,
         })

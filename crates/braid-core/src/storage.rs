@@ -15,9 +15,9 @@ use braid_protocol::domain::{
     BackgroundTaskWakePolicy, CheckpointKind, ContextUsage, DirectedWakeSource, InteractionMode,
     MergeConflict, PermissionMode, Project, QuickActionCommand, ReviewNote, ReviewNoteSide,
     ReviewNoteStatus, ServerEvent, SubagentCapabilities, SubagentItem, SubagentItemKind,
-    SubagentRun, SubagentStatus, SubagentSummary, Thread, ThreadStatus, ToolCallProgress, Turn,
-    TurnItem, TurnOrigin, TurnStatus, TurnUsage, TurnWaitKind, TurnWaitSummary, UserMessage,
-    Workspace, WorkspaceKind, WorkspaceStatus,
+    SubagentRun, SubagentStatus, SubagentSummary, Thread, ThreadStatus, ThreadTeamMode,
+    ToolCallProgress, Turn, TurnItem, TurnOrigin, TurnStatus, TurnUsage, TurnWaitKind,
+    TurnWaitSummary, UserMessage, Workspace, WorkspaceKind, WorkspaceStatus,
 };
 use braid_protocol::http::{
     ArchivedSessionCleanupRules, AttachmentInfo, ThreadMatchKind, ThreadSearchResponse,
@@ -74,7 +74,8 @@ pub(crate) const WORKSPACE_COLUMNS: &str = "workspace_id, project_id, kind, stat
 pub(crate) const THREAD_COLUMNS: &str = "thread_id, project_id, workspace_id, title, status, \
      provider, provider_session_id, model, reasoning_effort, permission_mode, interaction_mode, \
      queue_held, last_event_seq, updated_at, archived_at, pinned_at, completed_at, \
-     forked_from_thread_id, context_usage_json, \
+     forked_from_thread_id, context_usage_json, team_mode, \
+     promoted_to_orchestrator_after_turn_id, promoted_discussion_rounds, \
      (SELECT COUNT(*) FROM proj_turns qt WHERE qt.thread_id = proj_threads.thread_id \
      AND qt.status = 'queued' AND qt.origin != 'background_wake') AS queued_count";
 
@@ -1910,6 +1911,40 @@ impl Storage {
             .fetch_all_read(sqlx::query(AssertSqlSafe(sql)).bind(thread_id))
             .await?;
         rows.first().map(thread_from_row).transpose()
+    }
+
+    /// Read the pending orchestrator handoff brief stored on a thread, when any.
+    ///
+    /// The brief is written when a thread is promoted or switched into orchestrator mode and
+    /// consumed once by the first main-session turn; it is deliberately not part of the wire
+    /// `Thread` projection.
+    pub async fn get_thread_orchestrator_handoff_brief(
+        &self,
+        thread_id: &str,
+    ) -> Result<Option<String>, CoreError> {
+        let row =
+            sqlx::query("SELECT orchestrator_handoff_brief FROM proj_threads WHERE thread_id = ?")
+                .bind(thread_id)
+                .fetch_optional(&self.read_pool)
+                .await?;
+        match row {
+            Some(row) => Ok(row.try_get::<Option<String>, _>(0)?),
+            None => Ok(None),
+        }
+    }
+
+    /// Replace (or clear) the pending orchestrator handoff brief stored on a thread.
+    pub async fn set_thread_orchestrator_handoff_brief(
+        &self,
+        thread_id: &str,
+        brief: Option<&str>,
+    ) -> Result<(), CoreError> {
+        sqlx::query("UPDATE proj_threads SET orchestrator_handoff_brief = ? WHERE thread_id = ?")
+            .bind(brief)
+            .bind(thread_id)
+            .execute(&self.write_pool)
+            .await?;
+        Ok(())
     }
 
     /// Look up one turn by identifier.
@@ -4353,6 +4388,19 @@ pub(crate) fn thread_from_row(row: &SqliteRow) -> Result<Thread, CoreError> {
         queued_count: u32::try_from(row.try_get::<i64, _>("queued_count")?).map_err(|_| {
             CoreError::Internal("queued turn count must not be negative".to_owned())
         })?,
+        team_mode: decode_wire_enum::<ThreadTeamMode>(&row.try_get::<String, _>("team_mode")?)?,
+        promoted_to_orchestrator_after_turn_id: row
+            .try_get("promoted_to_orchestrator_after_turn_id")?,
+        promoted_discussion_rounds: row
+            .try_get::<Option<i64>, _>("promoted_discussion_rounds")?
+            .map(|value| {
+                u32::try_from(value).map_err(|_| {
+                    CoreError::Internal(
+                        "stored promoted_discussion_rounds must not be negative".to_owned(),
+                    )
+                })
+            })
+            .transpose()?,
     })
 }
 

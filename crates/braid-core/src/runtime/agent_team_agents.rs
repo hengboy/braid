@@ -5,7 +5,7 @@
 //! storage layer only persists sparse override columns for routing, so built-in names, permission
 //! capabilities, delegation limits and prompts cannot diverge between host, plugin and marketplace.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 
 use braid_protocol::AGENT_TEAM_WORKER_ROUTINE;
 use braid_protocol::agent_team::{
@@ -66,7 +66,7 @@ Return exactly four fields:
 - **Status**: `done`, `blocked`, or `gap`
 - **Summary**: concise findings answering the brief
 - **Evidence**: exact file paths with line ranges, command outputs, or cited URLs
-- **Open items**: unresolved gaps or follow-up questions (`none` if complete)
+- **Open items**: blocking gaps or unverified gaps only (`none` when there are no blockers); put out-of-scope notes or optional improvements in **Summary**, not here
 
 After the four fields, end your final reply with a structured line `VERDICT: done|blocked|gap`."#;
 
@@ -81,6 +81,7 @@ Scoped coding worker. Execute one independent work unit from the primary brief w
 - Never dispatch nested subagents.
 - Prove the unit empirically before reporting `done`: run targeted checks/tests for code/behavior changes (or inspect actual diff + checks for mechanical copy/format edits). Never report `done` by assumption, guesswork, or unrun checks; if verification cannot run or is `INCONCLUSIVE`, report `blocked`.
 - Do not commit, push, or alter git history unless explicitly instructed in the brief.
+- Report progress on multi-step work with `agent_team_report_progress(worker_nonce, summary, percent?)` at each milestone; when requirements are ambiguous or conflict, call `agent_team_request_decision(worker_nonce, question, ...)` for a Leader decision instead of guessing or making unilateral scope changes.
 
 ## Report
 
@@ -88,7 +89,7 @@ Return exactly four fields:
 - **Status**: `done` (only with passing empirical evidence) or `blocked`
 - **Summary**: what changed and why
 - **Evidence**: modified paths, exact commands or inspected diff, and observed results vs expected
-- **Open items**: remaining risks, unverified gaps, or blockers (`none` only when fully verified; never ship assumptions as `done`)
+- **Open items**: remaining blockers or unverified gaps only (`none` when fully verified; never ship assumptions as `done`); put out-of-scope notes or optional improvements in **Summary**, not here
 
 After the four fields, end your final reply with a structured line `VERDICT: done|blocked|gap`."#;
 
@@ -112,7 +113,7 @@ Return exactly four fields:
 - **Status**: `approved` when no blocking defect remains, `changes_requested` only for unresolved blocking defects, or `blocked` when required inputs are unavailable
 - **Summary**: overall verdict and key risk assessment
 - **Evidence**: numbered findings with severity, file paths, line ranges, reproduction evidence, and concrete failure scenarios
-- **Open items**: non-blocking suggestions, unverified areas, accepted trade-offs, or missing inputs (`none` if complete)
+- **Open items**: unresolved blocking defects or unverified required areas only (`none` when there are no blockers); put non-blocking suggestions, accepted trade-offs and out-of-scope notes in **Summary**, not here
 
 After the four fields, end your final reply with a structured line `VERDICT: approved|changes_requested|blocked`."#;
 
@@ -127,7 +128,7 @@ Return exactly four fields:
 - **Status**: `done`, `blocked`, or `gap`
 - **Summary**: synthesized final answer for the lead session
 - **Evidence**: child worker results, verdicts, key file paths or symbols, and verification evidence
-- **Open items**: unresolved gaps or follow-up questions (`none` if complete)
+- **Open items**: unresolved blocking gaps or unverified gaps only (`none` when complete); put out-of-scope notes or optional improvements in **Summary**, not here
 
 After the four fields, end your final reply with a structured line `VERDICT: done|blocked|gap`."#;
 
@@ -247,8 +248,9 @@ pub fn validate_custom_agent_id(agent_id: &str) -> Result<(), CoreError> {
     Ok(())
 }
 
-/// Resolve every built-in and custom Agent Team agent profile from persisted global records.
+/// Resolve the four built-in Agent Team agent profiles from persisted global records.
 ///
+/// Only the built-in profiles are returned; persisted custom agent rows are never surfaced.
 /// Unset `provider` or `model` fields fall back to a healthy installed provider and model from
 /// `summaries`. Built-in agents always keep their fixed display name, permission capability,
 /// delegation rules and default system prompt regardless of stored overrides.
@@ -257,14 +259,7 @@ pub fn resolve_effective_agents(
     summaries: &[ProviderSummary],
 ) -> Vec<AgentTeamAgentProfile> {
     let records_by_agent = index_global_records(records);
-    let mut custom_agent_ids = BTreeSet::new();
-    for agent_id in records_by_agent.keys() {
-        if !is_builtin_agent(agent_id) {
-            custom_agent_ids.insert(agent_id.as_str());
-        }
-    }
-
-    let mut profiles = Vec::with_capacity(BUILTIN_AGENT_SPECS.len() + custom_agent_ids.len());
+    let mut profiles = Vec::with_capacity(BUILTIN_AGENT_SPECS.len());
     for spec in &BUILTIN_AGENT_SPECS {
         profiles.push(build_agent_profile(
             spec.agent_id,
@@ -273,30 +268,40 @@ pub fn resolve_effective_agents(
             summaries,
         ));
     }
-    for agent_id in custom_agent_ids {
-        profiles.push(build_agent_profile(
-            agent_id,
-            None,
-            records_by_agent.get(agent_id).copied(),
-            summaries,
-        ));
-    }
     profiles
 }
 
-/// Resolve one effective Agent Team agent profile from persisted global records, if it exists.
+/// Resolve one built-in Agent Team agent profile from persisted global records.
+///
+/// Non-built-in agent identifiers always resolve to `None`, even when a legacy persisted record
+/// exists; use [`load_legacy_agent_profile`] only for historical worker viewing or continuation.
 pub fn resolve_effective_agent(
     agent_id: &str,
     records: &[AgentTeamAgentProfileRecord],
     summaries: &[ProviderSummary],
 ) -> Option<AgentTeamAgentProfile> {
+    let spec = builtin_spec(agent_id)?;
     let records_by_agent = index_global_records(records);
     let record = records_by_agent.get(agent_id).copied();
-    let spec = builtin_spec(agent_id);
-    if spec.is_none() && record.is_none() {
+    Some(build_agent_profile(agent_id, Some(spec), record, summaries))
+}
+
+/// Load one persisted legacy custom agent profile for historical worker viewing or continuation.
+///
+/// Returns `None` for built-in identifiers and for identifiers with no persisted record. The
+/// resolved profile preserves the legacy display name, routing fields and system prompt while
+/// forcing non-delegating leaf semantics.
+pub fn load_legacy_agent_profile(
+    agent_id: &str,
+    records: &[AgentTeamAgentProfileRecord],
+    summaries: &[ProviderSummary],
+) -> Option<AgentTeamAgentProfile> {
+    if is_builtin_agent(agent_id) {
         return None;
     }
-    Some(build_agent_profile(agent_id, spec, record, summaries))
+    let records_by_agent = index_global_records(records);
+    let record = records_by_agent.get(agent_id).copied()?;
+    Some(build_agent_profile(agent_id, None, Some(record), summaries))
 }
 
 /// Strip built-in prompt content from an agent profile before returning it to clients.
@@ -400,6 +405,16 @@ pub fn permission_policy_for_permission_mode(mode: PermissionMode) -> AgentTeamP
     }
 }
 
+/// Rank one Main Session permission mode so Agent Team calls can never downgrade a higher choice.
+pub fn permission_mode_rank(mode: PermissionMode) -> u8 {
+    match mode {
+        PermissionMode::Supervised | PermissionMode::Unknown => 0,
+        PermissionMode::AutoAcceptEdits => 1,
+        PermissionMode::Auto => 2,
+        PermissionMode::FullAccess => 3,
+    }
+}
+
 /// Clamp a child worker's permission policy to what its delegating parent worker may grant.
 pub fn clamp_child_permission(
     parent: AgentTeamPermissionPolicy,
@@ -429,9 +444,12 @@ pub fn clamp_child_permission(
 
 /// Resolve one Agent Team worker's permission policy.
 ///
-/// * Every Agent follows the Main Session permission mode by default, so a Full Access session
-///   grants `full_access` to `scout`, `reviewer`, `orchestrator`, playbook stages and custom
-///   agents instead of downgrading them to supervised approvals;
+/// * A `FullAccess` thread grants `full_access` to every dispatched worker, including built-in
+///   roles whose standalone default is read-only, explicit lower `permission_policy` values and
+///   child delegations, so Full Access never silently degrades a Team Worker to read-only;
+/// * otherwise every Agent follows the Main Session permission mode by default, so `scout`,
+///   `reviewer`, `orchestrator` and custom Agents map through
+///   `permission_policy_for_permission_mode`;
 /// * `implementer` defaults to isolated writes under the Supervised and AutoAcceptEdits sessions,
 ///   maps to auto-write under Auto and keeps FullAccess when granted;
 /// * an explicit target policy is clamped only by the delegating parent worker.
@@ -441,6 +459,9 @@ pub fn resolve_worker_permission(
     session_mode: PermissionMode,
     parent_policy: Option<AgentTeamPermissionPolicy>,
 ) -> AgentTeamPermissionPolicy {
+    if session_mode == PermissionMode::FullAccess {
+        return AgentTeamPermissionPolicy::FullAccess;
+    }
     let base = match requested {
         Some(AgentTeamPermissionPolicy::Unknown) => AgentTeamPermissionPolicy::ReadOnly,
         Some(policy) => policy,
@@ -503,6 +524,27 @@ pub fn host_guardrail_block_at_depth(
     max_child_depth: u32,
     depth: u32,
 ) -> String {
+    host_guardrail_block_with_nonce_at_depth(
+        agent_id,
+        permission_policy,
+        isolation_mode,
+        can_delegate,
+        max_child_depth,
+        depth,
+        None,
+    )
+}
+
+/// Build the immutable host guardrail block with an optional per-worker communication nonce.
+pub fn host_guardrail_block_with_nonce_at_depth(
+    agent_id: &str,
+    permission_policy: AgentTeamPermissionPolicy,
+    isolation_mode: AgentTeamIsolationMode,
+    can_delegate: bool,
+    max_child_depth: u32,
+    depth: u32,
+    worker_nonce: Option<&str>,
+) -> String {
     let permission_rule = match permission_policy {
         AgentTeamPermissionPolicy::ReadOnly | AgentTeamPermissionPolicy::Unknown => {
             "Hard read-only enforcement: you must NOT create, modify, delete, rename files or run \
@@ -551,14 +593,36 @@ pub fn host_guardrail_block_at_depth(
         format!(
             "- Identity: You are a leaf Agent Team agent assigned as `{agent_id}`.\n\
              - Anti-nesting: The `braid-agent-team` MCP server is stripped from your environment; \
-               spawning nested subagents or recursive Agent Team workers is strictly forbidden.\n"
+               spawning nested subagents or recursive Agent Team workers is strictly forbidden.\n\
+             - Leaf communication: leaf workers may only report progress or request decisions \
+               through the worker communication tools, and must never call spawn, cancel, steer, \
+               merge or any delegation or merge tool.\n"
         )
+    };
+
+    let communication_rule = match worker_nonce {
+        Some(nonce) => format!(
+            "- Worker communication: pass worker_nonce={nonce} to \
+             agent_team_report_progress(worker_nonce, summary, percent?) and \
+             agent_team_request_decision(worker_nonce, question, options?, recommended_option?, \
+             impact?). Never share this nonce with another worker. Report milestones of \
+             multi-step work as you go and call agent_team_request_decision instead of guessing \
+             when requirements are ambiguous or conflict. Calling \
+             agent_team_request_decision commits a pending decision and you must stop the turn and \
+             wait for Leader reply.\n"
+        ),
+        None => String::new(),
     };
 
     format!(
         "{delegation_block}\
          - Permissions: {permission_rule}\n\
          - Isolation: {isolation_rule}\n\
+         {communication_rule}\
+         - Report fields: end your report with the four fields Status, Summary, Evidence and \
+           Open items; use Open items only for blocking issues or unverified gaps and write \
+           `none` when there are no blockers; put out-of-scope notes or optional improvements in \
+           Summary.\n\
          - Structured verdict: finish your final reply with one line `VERDICT: approved`, \
            `VERDICT: changes_requested`, `VERDICT: blocked` or `VERDICT: done` that matches the \
            task outcome.\n\
@@ -584,13 +648,25 @@ pub fn compose_effective_prompt_at_depth(
     isolation_mode: AgentTeamIsolationMode,
     depth: u32,
 ) -> String {
-    let guardrails = host_guardrail_block_at_depth(
+    compose_effective_prompt_with_nonce_at_depth(profile, task_packet, isolation_mode, depth, None)
+}
+
+/// Compose the final prompt for an Agent Team worker with an optional per-worker nonce.
+pub fn compose_effective_prompt_with_nonce_at_depth(
+    profile: &AgentTeamAgentProfile,
+    task_packet: &AgentTeamTaskPacket,
+    isolation_mode: AgentTeamIsolationMode,
+    depth: u32,
+    worker_nonce: Option<&str>,
+) -> String {
+    let guardrails = host_guardrail_block_with_nonce_at_depth(
         &profile.agent_id,
         profile.permission_policy,
         isolation_mode,
         profile.can_delegate,
         profile.max_child_depth,
         depth,
+        worker_nonce,
     );
     let agent_prompt = effective_agent_prompt(profile, depth);
     let packet = format_task_packet(task_packet);

@@ -172,6 +172,18 @@ export const agentTeamKeys = {
       async () =>
         requireClient(client).getAgentTeamWorkerDiff(threadId, workerId),
     ),
+  /** Descriptor-only key for one worker's event slices, or a thread-wide prefix. */
+  workerEvents: (
+    hostId: HostId,
+    threadId: string,
+    workerId?: string,
+  ): BraidQueryKey => [
+    hostId,
+    "agent_team",
+    "worker-events",
+    threadId,
+    workerId ?? "*",
+  ],
 };
 
 /** Persisted thread artifact queries of one thread. */

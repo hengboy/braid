@@ -2,7 +2,10 @@ import type {
   AgentTeamAgentProfile,
   AgentTeamPlaybookDefinition,
   AgentTeamPlaybookRun,
+  AgentTeamPlaybookStageState,
   AgentTeamPolicy,
+  AgentTeamWorkerDecision,
+  AgentTeamWorkerEvent,
   AgentTeamWorkerHotSnapshot,
   AgentTeamWorkerItem,
   AgentTeamWorkerSummary,
@@ -21,7 +24,7 @@ import { agentTeamKeys, threadArtifactKeys } from "../src/queries";
 import { RpcClient, type RpcSocket } from "../src/rpc-client";
 import { createBraidStore } from "../src/store";
 
-function thread(threadId: string): Thread {
+function thread(threadId: string, overrides: Partial<Thread> = {}): Thread {
   return {
     thread_id: threadId,
     project_id: "p1",
@@ -38,6 +41,48 @@ function thread(threadId: string): Thread {
     queued_count: 0,
     last_event_seq: 0,
     updated_at: 1,
+    ...overrides,
+  };
+}
+
+function workerEvent(
+  eventId: string,
+  workerId: string,
+  overrides: Partial<AgentTeamWorkerEvent> = {},
+): AgentTeamWorkerEvent {
+  return {
+    event_id: eventId,
+    worker_id: workerId,
+    parent_thread_id: "t1",
+    kind: "progress",
+    summary: `event ${eventId}`,
+    percent: null,
+    payload: null,
+    created_at: 100,
+    ...overrides,
+  };
+}
+
+function workerDecision(
+  decisionId: string,
+  workerId: string,
+  overrides: Partial<AgentTeamWorkerDecision> = {},
+): AgentTeamWorkerDecision {
+  return {
+    decision_id: decisionId,
+    worker_id: workerId,
+    parent_thread_id: "t1",
+    turn_ordinal: 1,
+    question: `question ${decisionId}`,
+    options: ["yes", "no"],
+    recommended_option: null,
+    impact: null,
+    status: "pending",
+    answer_text: null,
+    answered_by: null,
+    created_at: 100,
+    resolved_at: null,
+    ...overrides,
   };
 }
 
@@ -311,6 +356,251 @@ describe("agent-team v5 client-runtime store", () => {
     expect(host.threadArtifacts.t1?.[0]?.pinned).toBe(true);
   });
 
+  it("preserves thread team_mode across snapshots, live events and HTTP merges", () => {
+    const store = createBraidStore();
+    store.applySnapshot(
+      "h",
+      "t1",
+      snapshot([], policy, "t1", {
+        thread: thread("t1", { team_mode: "orchestrator" }),
+      }),
+    );
+    let host = store.getState().hosts.h;
+    expect(
+      host.threads.find((entry) => entry.thread_id === "t1")?.team_mode,
+    ).toBe("orchestrator");
+
+    store.applyEvent(
+      "h",
+      event(1, {
+        type: "thread_updated",
+        thread: thread("t1", {
+          team_mode: "standard",
+          last_event_seq: 2,
+          updated_at: 10,
+        }),
+      }),
+    );
+    host = store.getState().hosts.h;
+    expect(
+      host.threads.find((entry) => entry.thread_id === "t1")?.team_mode,
+    ).toBe("standard");
+
+    store.setThreads("h", "p1", [
+      thread("t2", {
+        team_mode: "orchestrator",
+        last_event_seq: 1,
+        updated_at: 5,
+      }),
+    ]);
+    host = store.getState().hosts.h;
+    expect(
+      host.threads.find((entry) => entry.thread_id === "t2")?.team_mode,
+    ).toBe("orchestrator");
+
+    store.applyEvent(
+      "h",
+      event(2, {
+        type: "thread_updated",
+        thread: thread("t2", {
+          team_mode: "standard",
+          last_event_seq: 4,
+          updated_at: 10,
+        }),
+      }),
+    );
+    // A stale HTTP row never regresses the live team mode.
+    store.setThreads("h", "p1", [
+      thread("t2", {
+        team_mode: "orchestrator",
+        last_event_seq: 1,
+        updated_at: 5,
+      }),
+    ]);
+    host = store.getState().hosts.h;
+    expect(
+      host.threads.find((entry) => entry.thread_id === "t2")?.team_mode,
+    ).toBe("standard");
+
+    // Legacy fixtures without team_mode stay readable as undefined.
+    store.setThreads("h", "p1", [thread("t3")]);
+    host = store.getState().hosts.h;
+    expect(
+      host.threads.find((entry) => entry.thread_id === "t3")?.team_mode,
+    ).toBeUndefined();
+  });
+
+  it("preserves worker direction, stage and progress fields across snapshot and live updates", () => {
+    const store = createBraidStore();
+    const pending = workerDecision("d-1", "w-1", { created_at: 120 });
+    store.applySnapshot(
+      "h",
+      "t1",
+      snapshot([
+        worker("w-1", {
+          status: "waiting_decision",
+          direction: "implement the API",
+          stage_id: "stage-1",
+          latest_progress: "halfway",
+          progress_updated_at: 150,
+          pending_decision: pending,
+        }),
+      ]),
+    );
+    let saved = store.getState().hosts.h.agentTeamWorkers.t1?.[0];
+    expect(saved).toMatchObject({
+      status: "waiting_decision",
+      direction: "implement the API",
+      stage_id: "stage-1",
+      latest_progress: "halfway",
+      progress_updated_at: 150,
+      pending_decision: pending,
+    });
+
+    // A live update that omits the new optional projections keeps them.
+    store.applyEvent(
+      "h",
+      event(1, {
+        type: "agent_team_worker_updated",
+        worker: worker("w-1", {
+          status: "waiting_decision",
+          latest_progress: "almost done",
+          progress_updated_at: 200,
+        }),
+      }),
+    );
+    saved = store.getState().hosts.h.agentTeamWorkers.t1?.[0];
+    expect(saved?.direction).toBe("implement the API");
+    expect(saved?.stage_id).toBe("stage-1");
+    expect(saved?.latest_progress).toBe("almost done");
+    expect(saved?.progress_updated_at).toBe(200);
+    expect(saved?.pending_decision).toEqual(pending);
+
+    // An explicit host null clears the pending decision and direction.
+    store.applyEvent(
+      "h",
+      event(2, {
+        type: "agent_team_worker_updated",
+        worker: worker("w-1", {
+          status: "running",
+          pending_decision: null,
+          direction: null,
+        }),
+      }),
+    );
+    saved = store.getState().hosts.h.agentTeamWorkers.t1?.[0];
+    expect(saved?.pending_decision).toBeNull();
+    expect(saved?.direction).toBeNull();
+    expect(saved?.stage_id).toBe("stage-1");
+  });
+
+  it("preserves playbook stage worker ids, plan artifact and rework count", () => {
+    const store = createBraidStore();
+    const stage: AgentTeamPlaybookStageState = {
+      stage_id: "stage-1",
+      status: "active",
+      worker_id: "w-1",
+      worker_ids: ["w-1", "w-2"],
+      plan_artifact_id: "a-plan",
+      rework_count: 2,
+      started_at: 100,
+      completed_at: null,
+    };
+    store.applySnapshot(
+      "h",
+      "t1",
+      snapshot([], policy, "t1", {
+        agent_team_playbook_runs: [playbookRun("pb-1", { stages: [stage] })],
+      }),
+    );
+    let savedStage = store.getState().hosts.h.playbookRuns.t1?.[0]?.stages[0];
+    expect(savedStage).toMatchObject({
+      worker_ids: ["w-1", "w-2"],
+      plan_artifact_id: "a-plan",
+      rework_count: 2,
+    });
+
+    const updatedStage: AgentTeamPlaybookStageState = {
+      ...stage,
+      status: "waiting_gate",
+      worker_ids: ["w-1", "w-2", "w-3"],
+      rework_count: 3,
+    };
+    store.applyEvent(
+      "h",
+      event(1, {
+        type: "agent_team_playbook_run_updated",
+        run: playbookRun("pb-1", {
+          status: "waiting_gate",
+          updated_at: 200,
+          stages: [updatedStage],
+        }),
+      }),
+    );
+    savedStage = store.getState().hosts.h.playbookRuns.t1?.[0]?.stages[0];
+    expect(savedStage).toMatchObject({
+      status: "waiting_gate",
+      worker_ids: ["w-1", "w-2", "w-3"],
+      plan_artifact_id: "a-plan",
+      rework_count: 3,
+    });
+  });
+
+  it("merges worker events and decisions with dedupe and cleans them on thread delete", () => {
+    const store = createBraidStore();
+    store.applySnapshot("h", "t1", snapshot([]));
+    store.applyAgentTeamWorkerEvents("h", {
+      events: [
+        workerEvent("e-2", "w-1", { created_at: 200 }),
+        workerEvent("e-1", "w-1", { created_at: 100 }),
+      ],
+      decisions: [
+        workerDecision("d-2", "w-1", { created_at: 200 }),
+        workerDecision("d-1", "w-1", { created_at: 100 }),
+      ],
+    });
+    store.applyAgentTeamWorkerEvents("h", {
+      events: [
+        workerEvent("e-1", "w-1", { created_at: 100, summary: "replayed" }),
+        workerEvent("e-3", "w-1", { created_at: 300 }),
+        workerEvent("e-w2", "w-2", {
+          parent_thread_id: "t1",
+          created_at: 150,
+        }),
+      ],
+      decisions: [
+        workerDecision("d-1", "w-1", {
+          created_at: 100,
+          status: "answered_by_user",
+          answer_text: "yes",
+        }),
+        workerDecision("d-3", "w-1", { created_at: 300 }),
+      ],
+    });
+    let host = store.getState().hosts.h;
+    expect(
+      host.agentTeamWorkerEvents?.["w-1"]?.map((entry) => entry.event_id),
+    ).toEqual(["e-1", "e-2", "e-3"]);
+    expect(host.agentTeamWorkerEvents?.["w-1"]).toHaveLength(3);
+    expect(host.agentTeamWorkerEvents?.["w-2"]).toHaveLength(1);
+    expect(
+      host.agentTeamWorkerDecisions?.["w-1"]?.map((entry) => entry.decision_id),
+    ).toEqual(["d-1", "d-2", "d-3"]);
+    expect(host.agentTeamWorkerDecisions?.["w-1"]?.[0]).toMatchObject({
+      status: "answered_by_user",
+      answer_text: "yes",
+    });
+
+    store.applyEvent(
+      "h",
+      event(2, { type: "thread_deleted", thread_id: "t1" }),
+    );
+    host = store.getState().hosts.h;
+    expect(host.agentTeamWorkerEvents?.["w-1"]).toBeUndefined();
+    expect(host.agentTeamWorkerEvents?.["w-2"]).toBeUndefined();
+    expect(host.agentTeamWorkerDecisions?.["w-1"]).toBeUndefined();
+  });
+
   it("replaces snapshot workers authoritatively and drops stale projections", () => {
     const store = createBraidStore();
     store.applySnapshot(
@@ -340,6 +630,13 @@ describe("agent-team v5 client-runtime store", () => {
       turns: [workerTurn("turn-2", { worker_id: "w-2" })],
       hot: hotSnapshot("w-2", "turn-2", 1, "live"),
     });
+    store.applyAgentTeamWorkerEvents("h", {
+      events: [
+        workerEvent("e-1", "w-1", { created_at: 100 }),
+        workerEvent("e-2", "w-2", { created_at: 100 }),
+      ],
+      decisions: [workerDecision("d-1", "w-1", { created_at: 100 })],
+    });
     store.applySnapshot(
       "h",
       "t1",
@@ -355,6 +652,9 @@ describe("agent-team v5 client-runtime store", () => {
     expect(host.workerTurns["w-2"]).toHaveLength(1);
     expect(host.workerHotSnapshots["w-1"]).toBeUndefined();
     expect(host.workerHotSnapshots["w-2"]?.text).toBe("live");
+    expect(host.agentTeamWorkerEvents?.["w-1"]).toBeUndefined();
+    expect(host.agentTeamWorkerEvents?.["w-2"]).toHaveLength(1);
+    expect(host.agentTeamWorkerDecisions?.["w-1"]).toBeUndefined();
   });
 
   it("folds worker, item, guardrail, playbook, artifact and policy events", () => {
@@ -730,6 +1030,10 @@ describe("agent-team v5 client-runtime store", () => {
       turns: [workerTurn("turn-1")],
       hot: hotSnapshot("w-1", "turn-1", 1, "live"),
     });
+    store.applyAgentTeamWorkerEvents("h", {
+      events: [workerEvent("e-1", "w-1", { parent_thread_id: "t1" })],
+      decisions: [workerDecision("d-1", "w-1", { parent_thread_id: "t1" })],
+    });
     store.applyEvent(
       "h",
       event(2, { type: "thread_deleted", thread_id: "t1" }),
@@ -739,9 +1043,12 @@ describe("agent-team v5 client-runtime store", () => {
     expect(host.workerItems["w-1"]).toBeUndefined();
     expect(host.workerTurns["w-1"]).toBeUndefined();
     expect(host.workerHotSnapshots["w-1"]).toBeUndefined();
+    expect(host.agentTeamWorkerEvents?.["w-1"]).toBeUndefined();
+    expect(host.agentTeamWorkerDecisions?.["w-1"]).toBeUndefined();
     expect(host.agentTeamPolicyByThread.t1).toBeUndefined();
     expect(host.playbookRuns.t1).toBeUndefined();
     expect(host.threadArtifacts.t1).toBeUndefined();
+    expect(host.agentTeamWorkerEvents).toEqual({});
 
     const ids = Array.from({ length: 14 }, (_, index) => `t${index + 1}`);
     for (const id of ids) {
@@ -766,6 +1073,20 @@ describe("agent-team v5 client-runtime store", () => {
         turns: [workerTurn(`turn-${id}`, { worker_id: `w-${id}` })],
         hot: hotSnapshot(`w-${id}`, `turn-${id}`, 1, "live"),
       });
+      store.applyAgentTeamWorkerEvents("h", {
+        events: [
+          workerEvent(`e-${id}`, `w-${id}`, {
+            parent_thread_id: id,
+            created_at: 100,
+          }),
+        ],
+        decisions: [
+          workerDecision(`d-${id}`, `w-${id}`, {
+            parent_thread_id: id,
+            created_at: 100,
+          }),
+        ],
+      });
       store.touchThread("h", id);
     }
     host = store.getState().hosts.h;
@@ -773,14 +1094,20 @@ describe("agent-team v5 client-runtime store", () => {
     expect(host.workerItems["w-t1"]).toBeUndefined();
     expect(host.workerTurns["w-t1"]).toBeUndefined();
     expect(host.workerHotSnapshots["w-t1"]).toBeUndefined();
+    expect(host.agentTeamWorkerEvents?.["w-t1"]).toBeUndefined();
+    expect(host.agentTeamWorkerDecisions?.["w-t1"]).toBeUndefined();
     expect(host.agentTeamPolicyByThread.t1).toBeUndefined();
     expect(host.playbookRuns.t1).toBeUndefined();
     expect(host.threadArtifacts.t1).toBeUndefined();
     expect(host.agentTeamWorkers.t2).toBeUndefined();
+    expect(host.agentTeamWorkerEvents?.["w-t2"]).toBeUndefined();
+    expect(host.agentTeamWorkerDecisions?.["w-t2"]).toBeUndefined();
     expect(host.agentTeamWorkers.t3).toHaveLength(1);
     expect(host.workerItems["w-t3"]).toHaveLength(1);
     expect(host.workerTurns["w-t3"]).toHaveLength(1);
     expect(host.workerHotSnapshots["w-t3"]?.text).toBe("live");
+    expect(host.agentTeamWorkerEvents?.["w-t3"]).toHaveLength(1);
+    expect(host.agentTeamWorkerDecisions?.["w-t3"]).toHaveLength(1);
     expect(host.agentTeamPolicyByThread.t3).toEqual(policy);
     expect(host.playbookRuns.t3).toHaveLength(1);
     expect(host.threadArtifacts.t3).toHaveLength(1);
@@ -998,6 +1325,20 @@ describe("agent-team v5 client-runtime store", () => {
       "t1",
       "w-1",
     ]);
+    expect(agentTeamKeys.workerEvents("h", "t1", "w-1")).toEqual([
+      "h",
+      "agent_team",
+      "worker-events",
+      "t1",
+      "w-1",
+    ]);
+    expect(agentTeamKeys.workerEvents("h", "t1")).toEqual([
+      "h",
+      "agent_team",
+      "worker-events",
+      "t1",
+      "*",
+    ]);
     expect(threadArtifactKeys.list("h", "t1").queryKey).toEqual([
       "h",
       "thread_artifact",
@@ -1168,6 +1509,31 @@ describe("agent-team v5 client-runtime store", () => {
       thread_id: "t1",
       artifact_id: "a-1",
     });
+    await client.threadPromoteToOrchestrator({
+      thread_id: "t1",
+      provider: "claude",
+      model: "claude-sonnet",
+      reasoning_effort: "high",
+      message: "orchestrate",
+      start_workflow: true,
+    });
+    await client.threadPromoteToOrchestrator({ thread_id: "t2" });
+    await client.threadSetTeamMode({
+      thread_id: "t1",
+      mode: "standard",
+    });
+    await client.agentTeamWorkerReplyDecision({
+      thread_id: "t1",
+      worker_id: "w1",
+      decision_id: "d-1",
+      text: "use option A",
+    });
+    await client.agentTeamWorkerReplyDecision({
+      thread_id: "t1",
+      worker_id: "w1",
+      text: "no decision id",
+    });
+    await client.agentTeamWorkerListEvents({ thread_id: "t1" });
     expect(frames.map((frame) => frame.method)).toEqual([
       "agent_team_agent_list",
       "agent_team_agent_upsert",
@@ -1194,6 +1560,12 @@ describe("agent-team v5 client-runtime store", () => {
       "thread_artifact_upsert",
       "thread_artifact_set_pinned",
       "thread_artifact_delete",
+      "thread_promote_to_orchestrator",
+      "thread_promote_to_orchestrator",
+      "thread_set_team_mode",
+      "agent_team_worker_reply_decision",
+      "agent_team_worker_reply_decision",
+      "agent_team_worker_list_events",
     ]);
     expect(frames[0]?.params).toEqual({});
     expect(frames[1]?.params).toEqual({ input: { agent_id: "custom" } });
@@ -1252,7 +1624,49 @@ describe("agent-team v5 client-runtime store", () => {
       thread_id: "t1",
       artifact_id: "a-1",
     });
+    expect(frames[25]?.params).toEqual({
+      thread_id: "t1",
+      provider: "claude",
+      model: "claude-sonnet",
+      reasoning_effort: "high",
+      message: "orchestrate",
+      start_workflow: true,
+    });
+    expect(frames[26]?.params).toEqual({
+      thread_id: "t2",
+      provider: null,
+      model: null,
+      reasoning_effort: null,
+      message: null,
+      start_workflow: null,
+    });
+    expect(frames[27]?.params).toEqual({
+      thread_id: "t1",
+      mode: "standard",
+    });
+    expect(frames[28]?.params).toEqual({
+      thread_id: "t1",
+      worker_id: "w1",
+      decision_id: "d-1",
+      text: "use option A",
+    });
+    expect(frames[29]?.params).toEqual({
+      thread_id: "t1",
+      worker_id: "w1",
+      decision_id: null,
+      text: "no decision id",
+    });
+    expect(frames[30]?.params).toEqual({
+      thread_id: "t1",
+      worker_id: null,
+      after_created_at: null,
+      limit: null,
+    });
     expect(client.agentTeamWorkerSpawn.name).toMatch(/^bound /);
+    expect(client.threadPromoteToOrchestrator.name).toMatch(/^bound /);
+    expect(client.threadSetTeamMode.name).toMatch(/^bound /);
+    expect(client.agentTeamWorkerReplyDecision.name).toMatch(/^bound /);
+    expect(client.agentTeamWorkerListEvents.name).toMatch(/^bound /);
     expect("agentTeamRoleList" in client).toBe(false);
     expect("agentTeamRunSpawn" in client).toBe(false);
   });

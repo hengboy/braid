@@ -1,9 +1,12 @@
+use super::leader_tool_policy::{
+    OrchestratorLeaderToolDecision, evaluate_orchestrator_leader_tool_approval,
+};
 use super::*;
 use crate::sync::MutexRecovery;
 
 use crate::ports::WaitOutcome;
 use crate::storage::{TurnWaitStart, TurnWaitUpdate};
-use braid_protocol::domain::{ContextUsage, TurnWaitKind};
+use braid_protocol::domain::{ContextUsage, PermissionMode, TurnWaitKind};
 
 /// Minimum spacing between two persisted non-terminal progress events of the same tool call.
 const TOOL_PROGRESS_PERSIST_INTERVAL_MS: i64 = 250;
@@ -1035,6 +1038,52 @@ impl Actor {
         now: i64,
     ) -> Result<(), CoreError> {
         let approval_id = format!("{turn_id}:{request_id}");
+        if kind == ApprovalKind::ToolApproval {
+            let mut thread_transaction = self.storage.begin_write().await?;
+            let auto_decision = load_thread(&mut thread_transaction, thread_id)
+                .await?
+                .filter(|thread| {
+                    thread.team_mode == ThreadTeamMode::Orchestrator
+                        && thread.permission_mode == PermissionMode::FullAccess
+                })
+                .map(|_| evaluate_orchestrator_leader_tool_approval(&request));
+            drop(thread_transaction);
+            if let Some(decision) = auto_decision {
+                let outcome = match decision {
+                    OrchestratorLeaderToolDecision::AutoApprove => {
+                        tracing::info!(
+                            %thread_id,
+                            %turn_id,
+                            %request_id,
+                            tool = request.tool_name.as_deref().unwrap_or("unknown"),
+                            "host auto-approved an allowed Orchestrator leader tool request"
+                        );
+                        ApprovalOutcome::Approved
+                    }
+                    OrchestratorLeaderToolDecision::AutoDeny => {
+                        tracing::warn!(
+                            %thread_id,
+                            %turn_id,
+                            %request_id,
+                            tool = request.tool_name.as_deref().unwrap_or("unknown"),
+                            "host auto-denied a non-allowlisted Orchestrator leader tool request"
+                        );
+                        ApprovalOutcome::Denied
+                    }
+                };
+                self.router.resolve(
+                    &request_id,
+                    ApprovalDecision {
+                        outcome,
+                        modified_input: None,
+                        answer: None,
+                        answers: None,
+                        answers_grouped: None,
+                    },
+                );
+                return Ok(());
+            }
+        }
         let approval = Approval {
             approval_id: approval_id.clone(),
             thread_id: thread_id.to_owned(),

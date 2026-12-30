@@ -1,4 +1,137 @@
+use braid_protocol::domain::{DeliveryIntent, DispatchMode, UserMessage};
+use braid_protocol::rpc::{AgentTeamPlaybookRunStartParams, AgentTeamPlaybookRunStartResult};
+
 use super::*;
+use crate::runtime::agent_team_agents::{self, BUILTIN_AGENT_ORCHESTRATOR};
+use crate::runtime::agent_team_playbooks::{
+    find_playbook, is_active_playbook_run, is_orchestrator_delivery,
+};
+
+/// Completed turns of a thread in chronological ordinal order.
+fn completed_turns_in_order(turns: Vec<Turn>) -> Vec<Turn> {
+    let mut completed: Vec<Turn> = turns
+        .into_iter()
+        .filter(|turn| turn.status == TurnStatus::Completed)
+        .collect();
+    completed.sort_by_key(|turn| turn.ordinal);
+    completed
+}
+
+/// Promotion anchors recorded on a thread entering orchestrator mode: the last completed turn id
+/// and the number of completed discussion rounds. Both are absent without completed history.
+fn promotion_anchors(completed: &[Turn]) -> (Option<String>, Option<u32>) {
+    let last_turn_id = completed.last().map(|turn| turn.turn_id.clone());
+    let rounds =
+        (!completed.is_empty()).then(|| u32::try_from(completed.len()).unwrap_or(u32::MAX));
+    (last_turn_id, rounds)
+}
+
+/// Build the deterministic handoff brief for the thread from its completed history and artifacts.
+async fn build_handoff_brief_in_tx(
+    transaction: &mut Transaction<'_, Sqlite>,
+    thread: &Thread,
+    completed: &[Turn],
+) -> Result<Option<String>, CoreError> {
+    if completed.is_empty() {
+        return Ok(None);
+    }
+    let artifacts = list_thread_artifacts_in_tx(transaction, &thread.thread_id).await?;
+    let workspace = load_workspace(transaction, &thread.workspace_id).await?;
+    let brief =
+        handoff::build_orchestrator_handoff_brief(completed, &artifacts, workspace.as_ref());
+    Ok((!brief.trim().is_empty()).then_some(brief))
+}
+
+/// Goal used by the automatically started `orchestrator-delivery` workflow on promotion.
+fn promote_workflow_goal(message: Option<&str>, completed: &[Turn], title: &str) -> String {
+    fn bounded(text: &str) -> String {
+        let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        collapsed.chars().take(400).collect()
+    }
+    if let Some(message) = message.map(str::trim).filter(|value| !value.is_empty()) {
+        let goal = bounded(message);
+        if !goal.is_empty() {
+            return goal;
+        }
+    }
+    for turn in completed.iter().rev() {
+        let goal = bounded(&turn.user_message.text);
+        if !goal.is_empty() {
+            return goal;
+        }
+    }
+    let title = title.trim();
+    if !title.is_empty() && title != super::NEW_THREAD_TITLE {
+        let goal = bounded(title);
+        if !goal.is_empty() {
+            return goal;
+        }
+    }
+    "Continue the existing conversation and deliver the requested change.".to_owned()
+}
+
+/// Fold an accepted nested outcome's events and actions into the command outcome.
+pub(super) fn merge_outcome_parts(target: &mut Outcome, source: Outcome) {
+    target.events.extend(source.events);
+    target.notices.extend(source.notices);
+    target.host_events.extend(source.host_events);
+    target.actions.extend(source.actions);
+    if let Some(cleanup) = source.terminal_cleanup {
+        target.terminal_cleanup = Some(cleanup);
+    }
+}
+
+/// Return a nested rejection while keeping the events and actions of mutations already applied in
+/// the same transaction (which the command commit still persists).
+pub(super) fn merge_prior_outcome(prior: Outcome, mut rejection: Outcome) -> Outcome {
+    let mut events = prior.events;
+    events.extend(rejection.events);
+    rejection.events = events;
+    let mut notices = prior.notices;
+    notices.extend(rejection.notices);
+    rejection.notices = notices;
+    let mut host_events = prior.host_events;
+    host_events.extend(rejection.host_events);
+    rejection.host_events = host_events;
+    let mut actions = prior.actions;
+    actions.extend(rejection.actions);
+    rejection.actions = actions;
+    if rejection.terminal_cleanup.is_none() {
+        rejection.terminal_cleanup = prior.terminal_cleanup;
+    }
+    rejection
+}
+
+/// Reload the thread and ensure the event list ends with a `thread_updated` carrying it.
+///
+/// When the last recorded `thread_updated` already matches the committed row it is kept, so a
+/// nested message submission's own update is not duplicated stale.
+async fn ensure_current_thread_event(
+    transaction: &mut Transaction<'_, Sqlite>,
+    thread_id: &str,
+    events: &mut Vec<(&'static str, ServerEvent)>,
+) -> Result<Thread, CoreError> {
+    let final_thread = load_thread(transaction, thread_id)
+        .await?
+        .ok_or(CoreError::NotFound)?;
+    let already_current = events
+        .iter()
+        .rev()
+        .find_map(|(_, event)| match event {
+            ServerEvent::ThreadUpdated { thread } => Some(thread),
+            _ => None,
+        })
+        .is_some_and(|last| last == &final_thread);
+    if !already_current {
+        events.push((
+            "thread_updated",
+            ServerEvent::ThreadUpdated {
+                thread: final_thread.clone(),
+            },
+        ));
+    }
+    Ok(final_thread)
+}
 
 /// Off-transaction work and outcome of archiving one thread.
 pub(super) struct PreparedThreadArchive {
@@ -138,6 +271,390 @@ impl Actor {
         outcome.data = json!({ "thread_id": thread_id, "title": title });
         Ok(outcome)
     }
+    /// Change the collaboration mode of a thread.
+    ///
+    /// Entering orchestrator mode applies the built-in orchestrator routing profile, resets the
+    /// provider session and, for a thread that already has completed turns, generates a pending
+    /// handoff brief for the first main-session turn. Leaving orchestrator mode refuses while an
+    /// Agent Team playbook run is active and clears any pending handoff brief.
+    pub(super) async fn plan_thread_set_team_mode(
+        &self,
+        transaction: &mut Transaction<'_, Sqlite>,
+        params: ThreadSetTeamModeParams,
+        now: i64,
+    ) -> Result<Outcome, CoreError> {
+        let thread_id = params.thread_id;
+        if params.mode == ThreadTeamMode::Unknown {
+            return Ok(Outcome::rejected_with(
+                &thread_id,
+                ErrorCode::ValidationFailed,
+                "unknown thread team mode",
+            ));
+        }
+        let Some(mut thread) = load_thread(transaction, &thread_id).await? else {
+            return Ok(thread_not_found(&thread_id));
+        };
+        if thread.archived_at.is_some() {
+            return Ok(Outcome::rejected_with(
+                &thread_id,
+                ErrorCode::InvalidState,
+                "an archived thread cannot change team mode",
+            ));
+        }
+        let mut outcome = Outcome::accepted(&thread_id);
+        match params.mode {
+            ThreadTeamMode::Orchestrator => {
+                let entering = thread.team_mode != ThreadTeamMode::Orchestrator;
+                let routing = self.resolve_orchestrator_routing_in_tx(transaction).await?;
+                let (provider, model, reasoning_effort) = match routing {
+                    Some((provider, model, effort)) => (
+                        provider,
+                        model,
+                        effort.or_else(|| thread.reasoning_effort.clone()),
+                    ),
+                    None => (
+                        thread.provider.clone(),
+                        thread.model.clone(),
+                        thread.reasoning_effort.clone(),
+                    ),
+                };
+                let completed =
+                    completed_turns_in_order(list_turns(transaction, &thread_id).await?);
+                let (promotion_turn_id, promotion_rounds) = promotion_anchors(&completed);
+                let brief = if entering {
+                    build_handoff_brief_in_tx(transaction, &thread, &completed).await?
+                } else {
+                    None
+                };
+                let reset_session = entering
+                    || provider != thread.provider
+                    || model != thread.model
+                    || reasoning_effort != thread.reasoning_effort;
+                if reset_session && let Some(session_id) = thread.provider_session_id.clone() {
+                    outcome.actions.push(Action::CloseProviderSession {
+                        provider: thread.provider.clone(),
+                        session_id,
+                    });
+                }
+                if entering {
+                    sqlx::query(
+                        "UPDATE proj_threads SET team_mode = ?, provider = ?, model = ?, \
+                         reasoning_effort = ?, provider_session_id = NULL, \
+                         context_usage_json = NULL, orchestrator_handoff_brief = ?, \
+                         promoted_to_orchestrator_after_turn_id = ?, promoted_discussion_rounds = ?, \
+                         updated_at = ? WHERE thread_id = ?",
+                    )
+                    .bind(ThreadTeamMode::Orchestrator.as_str())
+                    .bind(&provider)
+                    .bind(&model)
+                    .bind(&reasoning_effort)
+                    .bind(brief.as_deref())
+                    .bind(&promotion_turn_id)
+                    .bind(promotion_rounds.map(i64::from))
+                    .bind(now)
+                    .bind(&thread_id)
+                    .execute(&mut **transaction)
+                    .await?;
+                } else if reset_session {
+                    sqlx::query(
+                        "UPDATE proj_threads SET team_mode = ?, provider = ?, model = ?, \
+                         reasoning_effort = ?, provider_session_id = NULL, \
+                         context_usage_json = NULL, updated_at = ? WHERE thread_id = ?",
+                    )
+                    .bind(ThreadTeamMode::Orchestrator.as_str())
+                    .bind(&provider)
+                    .bind(&model)
+                    .bind(&reasoning_effort)
+                    .bind(now)
+                    .bind(&thread_id)
+                    .execute(&mut **transaction)
+                    .await?;
+                } else {
+                    sqlx::query(
+                        "UPDATE proj_threads SET team_mode = ?, provider = ?, model = ?, \
+                         reasoning_effort = ?, updated_at = ? WHERE thread_id = ?",
+                    )
+                    .bind(ThreadTeamMode::Orchestrator.as_str())
+                    .bind(&provider)
+                    .bind(&model)
+                    .bind(&reasoning_effort)
+                    .bind(now)
+                    .bind(&thread_id)
+                    .execute(&mut **transaction)
+                    .await?;
+                }
+                thread.team_mode = ThreadTeamMode::Orchestrator;
+                thread.provider = provider;
+                thread.model = model;
+                thread.reasoning_effort = reasoning_effort;
+                if entering {
+                    thread.promoted_to_orchestrator_after_turn_id = promotion_turn_id;
+                    thread.promoted_discussion_rounds = promotion_rounds;
+                }
+                if reset_session {
+                    thread.provider_session_id = None;
+                    thread.context_usage = None;
+                }
+                thread.updated_at = now;
+            }
+            ThreadTeamMode::Standard => {
+                let runs = list_playbook_runs_in_tx(transaction, &thread_id).await?;
+                if runs.iter().any(|run| is_active_playbook_run(run.status)) {
+                    return Ok(Outcome::rejected_with(
+                        &thread_id,
+                        ErrorCode::InvalidState,
+                        "a thread with an active Agent Team playbook run cannot switch to \
+                         standard mode; cancel the run first",
+                    ));
+                }
+                sqlx::query(
+                    "UPDATE proj_threads SET team_mode = ?, orchestrator_handoff_brief = NULL, \
+                     promoted_to_orchestrator_after_turn_id = NULL, promoted_discussion_rounds = NULL, \
+                     updated_at = ? WHERE thread_id = ?",
+                )
+                .bind(ThreadTeamMode::Standard.as_str())
+                .bind(now)
+                .bind(&thread_id)
+                .execute(&mut **transaction)
+                .await?;
+                thread.team_mode = ThreadTeamMode::Standard;
+                thread.promoted_to_orchestrator_after_turn_id = None;
+                thread.promoted_discussion_rounds = None;
+                thread.updated_at = now;
+            }
+            ThreadTeamMode::Unknown => unreachable!("unknown team mode rejected above"),
+        }
+        outcome.events.push((
+            "thread_updated",
+            ServerEvent::ThreadUpdated {
+                thread: thread.clone(),
+            },
+        ));
+        outcome.data = serde_json::to_value(ThreadSetTeamModeResult { thread })?;
+        Ok(outcome)
+    }
+
+    /// Resolve the built-in orchestrator routing profile inside the caller's transaction.
+    ///
+    /// Returns `None` when the built-in profile cannot be resolved or carries no usable
+    /// provider/model; callers then keep the thread's current routing fields.
+    pub(super) async fn resolve_orchestrator_routing_in_tx(
+        &self,
+        transaction: &mut Transaction<'_, Sqlite>,
+    ) -> Result<Option<(String, String, Option<String>)>, CoreError> {
+        let records = list_agent_profile_records_in_tx(transaction).await?;
+        let summaries = self.providers.summaries();
+        let Some(profile) = agent_team_agents::resolve_effective_agent(
+            BUILTIN_AGENT_ORCHESTRATOR,
+            &records,
+            &summaries,
+        ) else {
+            return Ok(None);
+        };
+        let provider = profile.provider.trim().to_owned();
+        let model = profile.model.trim().to_owned();
+        if provider.is_empty() || model.is_empty() {
+            return Ok(None);
+        }
+        let reasoning_effort = profile
+            .reasoning_effort
+            .map(|effort| effort.trim().to_owned())
+            .filter(|effort| !effort.is_empty());
+        Ok(Some((provider, model, reasoning_effort)))
+    }
+
+    /// Promote a thread into orchestrator team mode.
+    ///
+    /// The promotion preserves every existing turn, artifact and timeline entry, applies the
+    /// built-in orchestrator routing profile (overridden by explicit non-empty parameters), resets
+    /// the provider session and clears the reported context usage. A thread with completed history
+    /// gets a pending handoff brief for its first main-session turn; the optional `message`
+    /// continuation is queued and dispatched through the normal submit path, and the
+    /// `orchestrator-delivery` workflow starts automatically for a thread with existing history
+    /// unless `start_workflow` overrides it.
+    pub(super) async fn plan_thread_promote_to_orchestrator(
+        &self,
+        transaction: &mut Transaction<'_, Sqlite>,
+        params: ThreadPromoteToOrchestratorParams,
+        now: i64,
+    ) -> Result<Outcome, CoreError> {
+        let thread_id = params.thread_id;
+        let Some(mut thread) = load_thread(transaction, &thread_id).await? else {
+            return Ok(thread_not_found(&thread_id));
+        };
+        if thread.archived_at.is_some() {
+            return Ok(Outcome::rejected_with(
+                &thread_id,
+                ErrorCode::InvalidState,
+                "an archived thread cannot change team mode",
+            ));
+        }
+        let trimmed = |value: Option<String>| value.map(|raw| raw.trim().to_owned());
+        let provider_override = trimmed(params.provider);
+        let model_override = trimmed(params.model);
+        let reasoning_effort_override = trimmed(params.reasoning_effort);
+        let message = trimmed(params.message);
+        for (value, field) in [
+            (provider_override.as_deref(), "provider"),
+            (model_override.as_deref(), "model"),
+            (reasoning_effort_override.as_deref(), "reasoning_effort"),
+            (message.as_deref(), "message"),
+        ] {
+            if value == Some("") {
+                return Ok(Outcome::rejected_with(
+                    &thread_id,
+                    ErrorCode::ValidationFailed,
+                    format!("{field} must not be empty"),
+                ));
+            }
+        }
+
+        let turns = list_turns(transaction, &thread_id).await?;
+        let completed = completed_turns_in_order(turns);
+        let has_history = !completed.is_empty();
+        let (promotion_turn_id, promotion_rounds) = promotion_anchors(&completed);
+        let should_start = params.start_workflow.unwrap_or(has_history);
+        // Validate the built-in playbook before mutating any row, so a host without the workflow
+        // definition rejects the promotion cleanly instead of committing a half-applied switch.
+        if should_start && find_playbook("orchestrator-delivery").is_none() {
+            return Ok(Outcome::rejected_with(
+                &thread_id,
+                ErrorCode::NotFound,
+                "agent_team playbook `orchestrator-delivery` does not exist",
+            ));
+        }
+
+        let routing = self.resolve_orchestrator_routing_in_tx(transaction).await?;
+        let profile_provider = routing.as_ref().map(|(provider, _, _)| provider.clone());
+        let profile_model = routing.as_ref().map(|(_, model, _)| model.clone());
+        let profile_effort = routing.and_then(|(_, _, effort)| effort);
+        let submit_provider = provider_override.clone();
+        let submit_model = model_override.clone();
+        let submit_reasoning_effort = reasoning_effort_override.clone();
+        let provider = provider_override
+            .or(profile_provider)
+            .unwrap_or_else(|| thread.provider.clone());
+        let model = model_override
+            .or(profile_model)
+            .unwrap_or_else(|| thread.model.clone());
+        let reasoning_effort = reasoning_effort_override
+            .or(profile_effort)
+            .or_else(|| thread.reasoning_effort.clone());
+
+        let brief = if has_history {
+            build_handoff_brief_in_tx(transaction, &thread, &completed).await?
+        } else {
+            None
+        };
+
+        let mut outcome = Outcome::accepted(&thread_id);
+        if let Some(session_id) = thread.provider_session_id.clone() {
+            outcome.actions.push(Action::CloseProviderSession {
+                provider: thread.provider.clone(),
+                session_id,
+            });
+        }
+        sqlx::query(
+            "UPDATE proj_threads SET team_mode = ?, provider = ?, model = ?, reasoning_effort = ?, \
+             provider_session_id = NULL, context_usage_json = NULL, \
+             orchestrator_handoff_brief = ?, promoted_to_orchestrator_after_turn_id = ?, \
+             promoted_discussion_rounds = ?, updated_at = ? WHERE thread_id = ?",
+        )
+        .bind(ThreadTeamMode::Orchestrator.as_str())
+        .bind(&provider)
+        .bind(&model)
+        .bind(&reasoning_effort)
+        .bind(brief.as_deref())
+        .bind(&promotion_turn_id)
+        .bind(promotion_rounds.map(i64::from))
+        .bind(now)
+        .bind(&thread_id)
+        .execute(&mut **transaction)
+        .await?;
+        thread.team_mode = ThreadTeamMode::Orchestrator;
+        thread.provider = provider;
+        thread.model = model;
+        thread.reasoning_effort = reasoning_effort;
+        thread.provider_session_id = None;
+        thread.context_usage = None;
+        thread.promoted_to_orchestrator_after_turn_id = promotion_turn_id;
+        thread.promoted_discussion_rounds = promotion_rounds;
+        thread.updated_at = now;
+
+        if let Some(message_text) = message.as_deref() {
+            let submit = self
+                .plan_message_submit(
+                    transaction,
+                    MessageSubmitParams {
+                        thread_id: thread_id.clone(),
+                        message: UserMessage {
+                            text: message_text.to_owned(),
+                            attachments: Vec::new(),
+                        },
+                        dispatch_mode: DispatchMode::StartImmediately,
+                        delivery_intent: DeliveryIntent::default(),
+                        provider: submit_provider,
+                        model: submit_model,
+                        reasoning_effort: submit_reasoning_effort,
+                        permission_mode: None,
+                        interaction_mode: None,
+                    },
+                    now,
+                    None,
+                    None,
+                    None,
+                )
+                .await?;
+            if submit.status != CommandStatus::Accepted {
+                let mut merged = merge_prior_outcome(outcome, submit);
+                ensure_current_thread_event(transaction, &thread_id, &mut merged.events).await?;
+                return Ok(merged);
+            }
+            merge_outcome_parts(&mut outcome, submit);
+        }
+
+        let mut playbook_run = list_playbook_runs_in_tx(transaction, &thread_id)
+            .await?
+            .into_iter()
+            .rev()
+            .find(|run| {
+                is_orchestrator_delivery(&run.playbook_id) && is_active_playbook_run(run.status)
+            });
+        if playbook_run.is_none() && should_start {
+            let goal = promote_workflow_goal(message.as_deref(), &completed, &thread.title);
+            let start = self
+                .plan_agent_team_playbook_run_start(
+                    transaction,
+                    AgentTeamPlaybookRunStartParams {
+                        thread_id: thread_id.clone(),
+                        playbook_id: "orchestrator-delivery".to_owned(),
+                        parent_turn_id: None,
+                        goal: Some(goal),
+                        permission_mode: None,
+                    },
+                    now,
+                )
+                .await?;
+            if start.status != CommandStatus::Accepted {
+                let mut merged = merge_prior_outcome(outcome, start);
+                ensure_current_thread_event(transaction, &thread_id, &mut merged.events).await?;
+                return Ok(merged);
+            }
+            let result: AgentTeamPlaybookRunStartResult =
+                serde_json::from_value(start.data.clone()).unwrap_or_default();
+            playbook_run = Some(result.run);
+            merge_outcome_parts(&mut outcome, start);
+        }
+
+        let final_thread =
+            ensure_current_thread_event(transaction, &thread_id, &mut outcome.events).await?;
+        outcome.data = serde_json::to_value(ThreadPromoteToOrchestratorResult {
+            thread: final_thread,
+            playbook_run,
+        })?;
+        Ok(outcome)
+    }
+
     /// Prepare the off-transaction work of archiving one thread.
     ///
     /// A live turn is sealed and asked to cancel first, then every process tagged for the thread
@@ -293,7 +810,7 @@ impl Actor {
             outcome.events.push((
                 "agent_team_worker_updated",
                 ServerEvent::AgentTeamWorkerUpdated {
-                    worker: worker.clone(),
+                    worker: Box::new(worker.clone()),
                 },
             ));
         }
@@ -1324,6 +1841,9 @@ fn created_thread(plan: &ThreadCreatePlan, workspace_id: &str, now: i64) -> Thre
         forked_from_thread_id: None,
         context_usage: None,
         queued_count: 0,
+        team_mode: ThreadTeamMode::Standard,
+        promoted_to_orchestrator_after_turn_id: None,
+        promoted_discussion_rounds: None,
     }
 }
 

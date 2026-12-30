@@ -10,10 +10,14 @@ import type {
   Activity,
   AgentExtensionList,
   AgentTeamAgentProfile,
+  AgentTeamAgentUpsertInput,
   AgentTeamPlaybookDefinition,
   AgentTeamPlaybookRun,
   AgentTeamPolicy,
+  AgentTeamWorkerDecision,
+  AgentTeamWorkerEvent,
   AgentTeamWorkerHotSnapshot,
+  AgentTeamWorkerReplyDecisionParams,
   AgentTeamWorkerSummary,
   AgentTeamWorkerTurn,
   Approval,
@@ -29,6 +33,7 @@ import type {
   SubagentSummary,
   Thread,
   ThreadArtifact,
+  ThreadTeamMode,
   ToolCallProgress,
   Turn,
   Workspace,
@@ -59,7 +64,7 @@ import {
   requestComposerInsert,
   subscribeComposerInsert,
 } from "@/lib/composer-insert";
-import { isRejectedCommandResult } from "@/lib/errors";
+import { failureOf, isRejectedCommandResult } from "@/lib/errors";
 import { useT } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import type { AgentSetupSummary } from "../agent-setup";
@@ -82,6 +87,7 @@ import {
 import { composerUserInputHistory } from "./composer-history";
 import { resolveComposerDefaults } from "./composerDefaults";
 import { PlaybookProgressBar } from "./PlaybookProgressBar";
+import { activePlaybookRun } from "./playbooks";
 import { QueueBar } from "./QueueBar";
 import { SessionContextPanel } from "./SessionContextPanel";
 import { SubagentPanel } from "./SubagentPanel";
@@ -115,6 +121,62 @@ const MAX_COMPOSER_INPUTS = 24;
 /** Maximum retained resolved approvals for the active thread's timeline. */
 const MAX_RESOLVED_APPROVALS = 200;
 const EMPTY_BROWSER_NOTICES: readonly BrowserTimelineNotice[] = [];
+
+type WorkerEventState = {
+  events: Record<string, AgentTeamWorkerEvent[]>;
+  decisions: Record<string, AgentTeamWorkerDecision[]>;
+};
+
+const EMPTY_WORKER_EVENT_STATE: WorkerEventState = {
+  events: {},
+  decisions: {},
+};
+
+/** Groups one worker-event listing result by worker id. */
+function partitionWorkerEventResult(result: unknown): WorkerEventState | null {
+  if (!result || typeof result !== "object") {
+    return null;
+  }
+  const record = result as { events?: unknown; decisions?: unknown };
+  if (!Array.isArray(record.events) && !Array.isArray(record.decisions)) {
+    return null;
+  }
+  const events: Record<string, AgentTeamWorkerEvent[]> = {};
+  const decisions: Record<string, AgentTeamWorkerDecision[]> = {};
+  for (const value of Array.isArray(record.events) ? record.events : []) {
+    const event = value as AgentTeamWorkerEvent | null;
+    if (
+      !event ||
+      typeof event !== "object" ||
+      typeof event.worker_id !== "string"
+    ) {
+      continue;
+    }
+    let list = events[event.worker_id];
+    if (!list) {
+      list = [];
+      events[event.worker_id] = list;
+    }
+    list.push(event);
+  }
+  for (const value of Array.isArray(record.decisions) ? record.decisions : []) {
+    const decision = value as AgentTeamWorkerDecision | null;
+    if (
+      !decision ||
+      typeof decision !== "object" ||
+      typeof decision.worker_id !== "string"
+    ) {
+      continue;
+    }
+    let list = decisions[decision.worker_id];
+    if (!list) {
+      list = [];
+      decisions[decision.worker_id] = list;
+    }
+    list.push(decision);
+  }
+  return { events, decisions };
+}
 
 /** Stores one composer input and evicts the least recently written thread. */
 function rememberComposerInputEntry(
@@ -282,6 +344,11 @@ export type ThreadWorkspaceProps = {
   agentTeamWorkerHotSnapshots?: Record<string, AgentTeamWorkerHotSnapshot>;
   /** Persisted thread artifacts of this thread. */
   threadArtifacts?: ThreadArtifact[];
+  /** Reads one persisted thread artifact's Markdown body for inline preview. */
+  onReadThreadArtifact?: (
+    threadId: string,
+    artifactId: string,
+  ) => Promise<string>;
   /** Persisted Agent Team playbook runs of this thread. */
   playbookRuns?: AgentTeamPlaybookRun[];
   /** Effective Agent Team agent profiles offered by the composer. */
@@ -301,6 +368,21 @@ export type ThreadWorkspaceProps = {
     threadId: string,
     workerId: string,
   ) => Promise<unknown>;
+  /** Reads one thread's Agent Worker progress and decision events. */
+  onLoadAgentTeamWorkerEvents?: (
+    threadId: string,
+    workerId?: string,
+  ) => Promise<unknown>;
+  /** Answers one pending Worker escalation decision and resumes it. */
+  onReplyWorkerDecision?: (
+    params: AgentTeamWorkerReplyDecisionParams,
+  ) => Promise<unknown> | unknown;
+  /** Updates one built-in Agent Team role route from the composer. */
+  onUpsertAgentTeamAgent?: (
+    input: AgentTeamAgentUpsertInput,
+  ) => Promise<unknown> | unknown;
+  /** Opens Settings on the Agent Team category. */
+  onOpenAgentTeamSettings?: () => void;
   /** Opens one Agent Worker conversation tab without replacing the timeline. */
   onOpenAgentTeamWorker?: (workerId: string, title?: string) => void;
   /** Opens one Agent Worker worktree diff tab. */
@@ -645,6 +727,7 @@ export function ThreadWorkspace({
   agentTeamWorkerTurns = {},
   agentTeamWorkerHotSnapshots = {},
   threadArtifacts = [],
+  onReadThreadArtifact,
   playbookRuns = [],
   agentTeamAgents = [],
   agentTeamPlaybooks = [],
@@ -652,6 +735,10 @@ export function ThreadWorkspace({
   onLoadAgentTeamPlaybooks,
   agentTeamPolicy = null,
   onLoadAgentTeamWorkerTurns,
+  onLoadAgentTeamWorkerEvents,
+  onReplyWorkerDecision,
+  onUpsertAgentTeamAgent,
+  onOpenAgentTeamSettings,
   onOpenAgentTeamWorker,
   onOpenAgentTeamDiff,
   plugins = [],
@@ -786,6 +873,13 @@ export function ThreadWorkspace({
   /** Whether the narrow-window context overlay is open over the conversation. */
   const [contextOpen, setContextOpen] = useState(false);
   const [composerEpoch, setComposerEpoch] = useState(0);
+  /** Requests the remounted composer take focus once after an insert request. */
+  const [focusComposerOnMount, setFocusComposerOnMount] = useState(false);
+  // The new composer instance takes focus from `focusOnMount` during its mount;
+  // reset the flag right after so later remounts (thread switches) do not.
+  useEffect(() => {
+    setFocusComposerOnMount(false);
+  }, [composerEpoch]);
   /**
    * Live `Working for` fold disclosure the reader chose, kept per conversation
    * so switching threads away and back restores the same state.
@@ -1234,6 +1328,9 @@ export function ThreadWorkspace({
       latestComposerInputRef.current = next;
       rememberComposerInputEntry(composerInputsRef.current, threadId, next);
       writeThreadInput(threadId, next);
+      if (request.focus === true) {
+        setFocusComposerOnMount(true);
+      }
       setComposerEpoch((value) => value + 1);
     });
   }, [initialComposerInput, resolvedDefaults, threadId]);
@@ -1303,6 +1400,144 @@ export function ThreadWorkspace({
       setStopNotice(false);
     }
   }, [running]);
+
+  const [workerEventState, setWorkerEventState] = useState<WorkerEventState>(
+    EMPTY_WORKER_EVENT_STATE,
+  );
+  const workerEventSignature = agentTeamWorkers
+    .map(
+      (worker) =>
+        `${worker.worker_id}:${worker.status}:${worker.progress_updated_at ?? ""}:${worker.pending_decision?.decision_id ?? ""}`,
+    )
+    .join("|");
+  useEffect(() => {
+    setWorkerEventState(EMPTY_WORKER_EVENT_STATE);
+  }, [thread?.thread_id]);
+  useEffect(() => {
+    if (
+      !onLoadAgentTeamWorkerEvents ||
+      !thread?.thread_id ||
+      agentTeamWorkers.length === 0
+    ) {
+      setWorkerEventState((current) =>
+        current === EMPTY_WORKER_EVENT_STATE
+          ? current
+          : EMPTY_WORKER_EVENT_STATE,
+      );
+      return;
+    }
+    let active = true;
+    void onLoadAgentTeamWorkerEvents(thread.thread_id)
+      .then((result) => {
+        if (!active) {
+          return;
+        }
+        const next = partitionWorkerEventResult(result);
+        if (next) {
+          setWorkerEventState(next);
+        }
+      })
+      .catch(() => {
+        // Events stay optional; the timeline renders without them.
+      });
+    return () => {
+      active = false;
+    };
+  }, [
+    agentTeamWorkers.length,
+    onLoadAgentTeamWorkerEvents,
+    thread?.thread_id,
+    workerEventSignature,
+  ]);
+  const orchestratorHandoff = useMemo(() => {
+    if (thread?.team_mode !== "orchestrator") {
+      return null;
+    }
+    const afterTurnId = thread.promoted_to_orchestrator_after_turn_id ?? "";
+    const rounds = thread.promoted_discussion_rounds ?? 0;
+    if (!afterTurnId || rounds <= 0) {
+      return null;
+    }
+    return { rounds, afterTurnId };
+  }, [
+    thread?.team_mode,
+    thread?.promoted_to_orchestrator_after_turn_id,
+    thread?.promoted_discussion_rounds,
+  ]);
+  const planArtifact = useMemo(() => {
+    const run =
+      activePlaybookRun(playbookRuns) ??
+      [...playbookRuns].sort(
+        (left, right) =>
+          right.updated_at - left.updated_at ||
+          right.playbook_run_id.localeCompare(left.playbook_run_id),
+      )[0] ??
+      null;
+    if (!run) {
+      return null;
+    }
+    const stage = run.stages.find((entry) => entry.stage_id === "plan_confirm");
+    const artifactId = stage?.plan_artifact_id?.trim();
+    if (!artifactId) {
+      return null;
+    }
+    const artifact = threadArtifacts.find(
+      (entry) => entry.artifact_id === artifactId,
+    );
+    return {
+      name: artifact ? artifactBaseName(artifact.path) : artifactId,
+      path: artifact?.path ?? null,
+    };
+  }, [playbookRuns, threadArtifacts]);
+  const planArtifactName = planArtifact?.name ?? null;
+  const planArtifactPath = planArtifact?.path ?? null;
+
+  const orchestratorAgent =
+    visibleAgentTeamAgents.find((agent) => agent.agent_id === "orchestrator") ??
+    null;
+  /**
+   * Switching a real thread to Orchestrator promotes it in place, starting the
+   * workflow on the existing discussion when there is one, and switching back
+   * to standard clears the team mode. Drafts have no thread id yet, so the
+   * composer owns their selection.
+   */
+  const changeAgentTeamMode = async (
+    mode: ThreadTeamMode,
+  ): Promise<boolean> => {
+    if (!thread?.thread_id) {
+      return true;
+    }
+    try {
+      let result: unknown;
+      if (mode === "orchestrator") {
+        const hasDiscussion = turns.some(
+          (turn) => turn.status !== "queued" && turn.rolled_back_at == null,
+        );
+        result = await onCommand({
+          method: "thread_promote_to_orchestrator",
+          thread_id: thread.thread_id,
+          provider: orchestratorAgent?.provider ?? null,
+          model: orchestratorAgent?.model ?? null,
+          reasoning_effort: orchestratorAgent?.reasoning_effort ?? null,
+          message: null,
+          start_workflow: hasDiscussion,
+        });
+      } else if (mode === "standard") {
+        result = await onCommand({
+          method: "thread_set_team_mode",
+          thread_id: thread.thread_id,
+          mode: "standard",
+        });
+      } else {
+        return true;
+      }
+      return !(
+        isRejectedCommandResult(result) || failureOf(result, t) !== null
+      );
+    } catch {
+      return false;
+    }
+  };
 
   const availableProviders = descriptor?.available_providers ?? [];
   const noAgentReady =
@@ -1533,6 +1768,10 @@ export function ThreadWorkspace({
                   threadArtifacts={threadArtifacts}
                   onLoadAgentTeamAgents={onLoadAgentTeamAgents}
                   onLoadAgentTeamPlaybooks={onLoadAgentTeamPlaybooks}
+                  teamMode={draftThread.team_mode ?? "standard"}
+                  onTeamModeChange={changeAgentTeamMode}
+                  onUpsertAgentTeamAgent={onUpsertAgentTeamAgent}
+                  onOpenAgentTeamSettings={onOpenAgentTeamSettings}
                   onSearchFiles={onSearchFiles}
                   pluginMentions={pluginComposerMentions}
                   defaults={resolvedDefaults}
@@ -1728,7 +1967,25 @@ export function ThreadWorkspace({
       };
   const prefillComposerFromRelay = (request: AgentTeamWorkerRelayRequest) => {
     setContextOpen(false);
-    requestComposerInsert(thread.thread_id, request.text);
+    requestComposerInsert(
+      thread.thread_id,
+      request.text,
+      undefined,
+      undefined,
+      undefined,
+      { focus: true },
+    );
+  };
+  const requestPlanRevision = () => {
+    setContextOpen(false);
+    requestComposerInsert(
+      thread.thread_id,
+      t("Please revise the current plan: "),
+      undefined,
+      undefined,
+      undefined,
+      { focus: true },
+    );
   };
   const setArtifactPinned = (artifact: SessionArtifact, pinned: boolean) => {
     if (artifact.artifact?.artifact_id) {
@@ -1812,6 +2069,17 @@ export function ThreadWorkspace({
     onPrefillComposer: prefillComposerFromRelay,
     onSetWorkerArtifactPinned: setArtifactPinned,
     workerArtifacts,
+    workerEvents: workerEventState.events,
+    workerDecisions: workerEventState.decisions,
+    onReplyWorkerDecision,
+    playbookRuns,
+    playbooks: visibleAgentTeamPlaybooks,
+    agentTeamPolicy: visibleAgentTeamPolicy,
+    planArtifactName,
+    planArtifactPath,
+    onReadThreadArtifact,
+    orchestratorHandoff,
+    onRequestPlanRevision: requestPlanRevision,
     onFocusPendingQuestion: focusPendingQuestionPanel,
     onOpenDiff,
     onOpenFile,
@@ -1979,7 +2247,10 @@ export function ThreadWorkspace({
                   <PlaybookProgressBar
                     runs={playbookRuns}
                     playbooks={visibleAgentTeamPlaybooks}
+                    workers={visibleAgentTeamWorkers}
+                    maxConcurrency={visibleAgentTeamPolicy?.max_concurrency}
                     onCommand={onCommand}
+                    onRequestPlanRevision={requestPlanRevision}
                   />
                 </div>
               ) : null}
@@ -2055,6 +2326,11 @@ export function ThreadWorkspace({
                   onClose={() => setOpenAgentTeamWorkerId(null)}
                   onCommand={onCommand}
                   onLoadTurns={onLoadAgentTeamWorkerTurns}
+                  events={workerEventState.events[openAgentTeamWorkerId] ?? []}
+                  decisions={
+                    workerEventState.decisions[openAgentTeamWorkerId] ?? []
+                  }
+                  onReplyDecision={onReplyWorkerDecision}
                   onOpenWorkerDiff={
                     onOpenAgentTeamDiff
                       ? (threadId, workerId, title) =>
@@ -2179,6 +2455,7 @@ export function ThreadWorkspace({
                 agentTeamWorkers={visibleAgentTeamWorkers}
                 turns={turns}
                 agentTeamPolicy={visibleAgentTeamPolicy}
+                threadMode={thread.team_mode ?? null}
                 onOpenAgentTeamWorker={openAgentTeamWorkerFromPanel}
                 plugins={plugins}
                 pluginCommands={pluginSessionContextCommands}
@@ -2307,7 +2584,9 @@ export function ThreadWorkspace({
                 thread={thread}
                 descriptor={descriptor}
                 running={running}
-                focusOnMount={isUnstartedThread(thread, turns)}
+                focusOnMount={
+                  isUnstartedThread(thread, turns) || focusComposerOnMount
+                }
                 onStop={activeTurn ? stopActiveTurn : undefined}
                 stopping={stoppingActiveTurn}
                 onHoldQueue={activeTurn ? () => cancelCommand(true) : undefined}
@@ -2345,6 +2624,10 @@ export function ThreadWorkspace({
                 threadArtifacts={threadArtifacts}
                 onLoadAgentTeamAgents={onLoadAgentTeamAgents}
                 onLoadAgentTeamPlaybooks={onLoadAgentTeamPlaybooks}
+                teamMode={thread.team_mode ?? "standard"}
+                onTeamModeChange={changeAgentTeamMode}
+                onUpsertAgentTeamAgent={onUpsertAgentTeamAgent}
+                onOpenAgentTeamSettings={onOpenAgentTeamSettings}
                 onSearchFiles={onSearchFiles}
                 pluginMentions={pluginComposerMentions}
                 onDefaultsChange={onComposerDefaultsChange}

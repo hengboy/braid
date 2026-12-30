@@ -19,8 +19,8 @@ import { isRejectedCommandResult } from "@/lib/errors";
 import {
   type AgentTeamDispatchPlan,
   agentTeamWorkerActive,
+  findAgentTeamWorker,
   resolveAgentTeamDispatch,
-  workerShortId,
 } from "../features/thread/agent-team-runs";
 import type { ComposerDraft } from "../features/thread/Composer";
 import type { resolveComposerDefaults } from "../features/thread/composerDefaults";
@@ -661,14 +661,16 @@ export function useProjectActions(input: {
         return true;
       }
       const workers = workersForThread(threadId);
-      const worker = workers.find(
-        (candidate) =>
-          (dispatch.workerId !== null &&
-            candidate.worker_id === dispatch.workerId) ||
-          candidate.short_id === dispatch.shortId ||
-          candidate.worker_id === dispatch.shortId ||
-          workerShortId(candidate) === dispatch.shortId,
-      );
+      const worker =
+        workers.find(
+          (candidate) =>
+            dispatch.workerId !== null &&
+            candidate.worker_id === dispatch.workerId,
+        ) ??
+        findAgentTeamWorker(dispatch.shortId, workers) ??
+        (dispatch.workerId
+          ? findAgentTeamWorker(dispatch.workerId, workers)
+          : undefined);
       const workerId =
         worker?.worker_id ?? dispatch.workerId ?? dispatch.shortId;
       const active = worker ? agentTeamWorkerActive(worker) : false;
@@ -771,13 +773,55 @@ export function useProjectActions(input: {
     );
   };
 
+  /**
+   * Promotes a thread into orchestrator team mode before its first message or
+   * dispatch, reporting a rejection through the dismissible command error.
+   */
+  const promoteDraftThreadToOrchestrator = async (
+    threadId: string,
+  ): Promise<boolean> => {
+    try {
+      const result = await runCommand({
+        method: "thread_promote_to_orchestrator",
+        thread_id: threadId,
+        provider: null,
+        model: null,
+        reasoning_effort: null,
+        message: null,
+        start_workflow: false,
+      });
+      if (isRejectedCommandResult(result)) {
+        setCommandError(
+          failureOf(result, t) ??
+            t("The thread could not be promoted to Orchestrator mode."),
+        );
+        return false;
+      }
+      return true;
+    } catch (error) {
+      setCommandError(describeError(error));
+      return false;
+    }
+  };
+
   const submitMessage = async (draft: ComposerDraft): Promise<boolean> => {
     if (selectedThread) {
       const threadId = selectedThread.thread_id;
+      if (
+        selectedThread.team_mode !== "orchestrator" &&
+        draft.teamMode === "orchestrator"
+      ) {
+        if (!(await promoteDraftThreadToOrchestrator(threadId))) {
+          return false;
+        }
+      }
       const handled = await dispatchAgentTeamDraft(threadId, draft);
       if (handled !== null) {
         return handled;
       }
+      const orchestratorMode =
+        selectedThread.team_mode === "orchestrator" ||
+        draft.teamMode === "orchestrator";
       void runCommand({
         method: "message_submit",
         thread_id: threadId,
@@ -786,9 +830,9 @@ export function useProjectActions(input: {
         delivery_intent: draft.deliveryIntent,
         interaction_mode: draft.interactionMode,
         permission_mode: draft.permissionMode,
-        provider: draft.provider,
-        model: draft.model,
-        reasoning_effort: draft.reasoningEffort,
+        provider: orchestratorMode ? null : draft.provider,
+        model: orchestratorMode ? null : draft.model,
+        reasoning_effort: orchestratorMode ? null : draft.reasoningEffort,
       });
       return true;
     }
@@ -859,12 +903,18 @@ export function useProjectActions(input: {
         // message to be accepted.
         void refreshProjectProjections();
       }
+      if (draft.teamMode === "orchestrator") {
+        if (!(await promoteDraftThreadToOrchestrator(created.thread_id))) {
+          return false;
+        }
+      }
       const handled = await dispatchAgentTeamDraft(created.thread_id, draft);
       if (handled !== null) {
         if (!handled) {
           return false;
         }
       } else {
+        const orchestratorMode = draft.teamMode === "orchestrator";
         const submitted = await runCommand({
           method: "message_submit",
           thread_id: created.thread_id,
@@ -873,9 +923,9 @@ export function useProjectActions(input: {
           delivery_intent: draft.deliveryIntent,
           interaction_mode: draft.interactionMode,
           permission_mode: draft.permissionMode,
-          provider: draft.provider,
-          model: draft.model,
-          reasoning_effort: draft.reasoningEffort,
+          provider: orchestratorMode ? null : draft.provider,
+          model: orchestratorMode ? null : draft.model,
+          reasoning_effort: orchestratorMode ? null : draft.reasoningEffort,
         });
         if (isRejectedCommandResult(submitted)) {
           setCommandError(

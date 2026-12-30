@@ -67,6 +67,8 @@ pub struct BrowserMcpAccess {
     pub subagent_id: Option<String>,
     pub restricted_browser_only: bool,
     pub session_ids: Vec<String>,
+    /// Epoch milliseconds after which the host stops accepting `token`, when known.
+    pub expires_at_ms: Option<i64>,
 }
 
 /// Host service that mints scoped browser access for an agent session.
@@ -159,6 +161,7 @@ fn env_access(binding: &BrowserMcpBinding) -> Option<BrowserMcpAccess> {
         subagent_id,
         restricted_browser_only,
         session_ids,
+        expires_at_ms: None,
     })
 }
 
@@ -615,6 +618,7 @@ mod tests {
             subagent_id: None,
             restricted_browser_only: false,
             session_ids: Vec::new(),
+            expires_at_ms: None,
         }
     }
 

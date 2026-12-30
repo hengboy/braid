@@ -284,12 +284,14 @@ pub(crate) async fn preview_absolute(
                 "host data directory is unavailable",
             )
         })?;
-    if canonical.starts_with(&data_dir)
-        && !canonical.starts_with(braid_core::storage::session_documents_root(&data_dir))
-    {
-        return Err(forbidden(
-            "the requested path is inside the host data directory",
-        ));
+    if canonical.starts_with(&data_dir) {
+        let session_docs_root = braid_core::storage::session_documents_root(&data_dir);
+        let plan_root = data_dir.join(braid_core::storage::artifacts::AGENT_TEAM_PLAN_DIRECTORY);
+        if !canonical.starts_with(&session_docs_root) && !canonical.starts_with(&plan_root) {
+            return Err(forbidden(
+                "the requested path is inside the host data directory",
+            ));
+        }
     }
     let metadata = tokio::fs::metadata(&canonical)
         .await

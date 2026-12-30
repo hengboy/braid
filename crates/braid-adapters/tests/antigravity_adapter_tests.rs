@@ -64,6 +64,7 @@ impl BrowserMcpProvider for ForkBrowserProvider {
                 subagent_id: None,
                 restricted_browser_only: false,
                 session_ids: Vec::new(),
+                expires_at_ms: None,
             })
         })
     }

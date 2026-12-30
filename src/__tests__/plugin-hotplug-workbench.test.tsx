@@ -828,8 +828,8 @@ describe("plugin hot-plug workbench wiring", () => {
       within(mentionList).getByRole("group", { name: "Team Agents" }),
     ).toBeVisible();
     expect(
-      within(mentionList).getByRole("group", { name: "Playbooks" }),
-    ).toBeVisible();
+      within(mentionList).queryByRole("group", { name: "Playbooks" }),
+    ).toBeNull();
     await user.keyboard("{Escape}");
     await user.clear(composer);
 
@@ -878,8 +878,8 @@ describe("plugin hot-plug workbench wiring", () => {
       within(coreList).getByRole("group", { name: "Team Agents" }),
     ).toBeVisible();
     expect(
-      within(coreList).getByRole("group", { name: "Playbooks" }),
-    ).toBeVisible();
+      within(coreList).queryByRole("group", { name: "Playbooks" }),
+    ).toBeNull();
     await user.keyboard("{Escape}");
     await user.clear(coreComposer);
   });

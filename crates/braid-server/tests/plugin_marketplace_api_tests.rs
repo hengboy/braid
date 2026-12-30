@@ -1276,6 +1276,8 @@ fn orchestrator_target() -> AgentTeamWorkerSpawnTarget {
         isolation_mode: None,
         title: Some("Root orchestrator".to_owned()),
         auto_feedback: None,
+        direction: None,
+        stage_id: None,
         task_packet: AgentTeamTaskPacket {
             goal: "coordinate child work".to_owned(),
             read_scope: vec!["crates/braid-server".to_owned()],
@@ -1295,6 +1297,8 @@ fn scout_target(goal: &str) -> AgentTeamWorkerSpawnTarget {
         isolation_mode: None,
         title: None,
         auto_feedback: None,
+        direction: None,
+        stage_id: None,
         task_packet: AgentTeamTaskPacket {
             goal: goal.to_owned(),
             ..Default::default()
@@ -1561,11 +1565,14 @@ async fn orchestrator_mcp_token_scopes_agent_team_tools_to_its_child_subtree() {
         .expect("leaf token stored");
     assert_eq!(record.role, "agent_team_leaf");
     let leaf_names = tool_names(&rig, &leaf_token).await;
-    assert!(
-        !leaf_names
-            .iter()
-            .any(|name| name.starts_with("agent_team_")),
-        "leaf token must not list agent_team tools: {leaf_names:?}"
+    let leaf_agent_team_tools: Vec<&str> = leaf_names
+        .iter()
+        .filter_map(|name| name.strip_prefix("agent_team_"))
+        .collect();
+    assert_eq!(
+        leaf_agent_team_tools,
+        vec!["report_progress", "request_decision"],
+        "leaf token must list only the two worker communication tools: {leaf_names:?}"
     );
     let leaf_denied = call_tool(&rig, &leaf_token, "agent_team_list_agents", json!({})).await;
     assert_eq!(leaf_denied["isError"], json!(true), "{leaf_denied}");

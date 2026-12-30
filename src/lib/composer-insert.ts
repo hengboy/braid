@@ -15,6 +15,8 @@ export type ComposerInsertRequest = {
   attachments?: AttachmentInfo[];
   annotations?: ComposerAnnotation[];
   contexts?: ComposerContext[];
+  /** Focuses the composer after the insert lands, when requested. */
+  focus?: boolean;
 };
 
 export type ComposerAnnotationUpdateRequest = {
@@ -65,6 +67,7 @@ export function requestComposerInsert(
   attachments?: AttachmentInfo[],
   annotations?: ComposerAnnotation[],
   contexts?: ComposerContext[],
+  options?: { focus?: boolean },
 ): void {
   const hasText = text.trim().length > 0;
   const hasAttachments = Array.isArray(attachments) && attachments.length > 0;
@@ -86,6 +89,9 @@ export function requestComposerInsert(
   }
   if (hasContexts) {
     detail.contexts = contexts;
+  }
+  if (options?.focus === true) {
+    detail.focus = true;
   }
   window.dispatchEvent(
     new CustomEvent<ComposerInsertRequest>(EVENT, { detail }),

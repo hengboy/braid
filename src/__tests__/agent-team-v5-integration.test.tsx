@@ -921,14 +921,18 @@ describe("Agent Team v5 end-to-end integration", () => {
 
     const reviewerRow = screen.getByTestId("agent-team-worker-worker-reviewer");
     await user.click(
-      within(reviewerRow).getByRole("button", {
-        name: "Expand Agent Worker details",
-      }),
+      within(reviewerRow).getByTestId("agent-team-worker-open-worker-reviewer"),
     );
-    expect(reviewerRow).toHaveTextContent(
+    const reviewerPanel = await screen.findByTestId("agent-team-worker-panel");
+    expect(reviewerPanel).toHaveTextContent("codex / gpt-5.4");
+    await user.click(
+      within(reviewerPanel).getByTestId("agent-worker-packet-toggle"),
+    );
+    expect(
+      within(reviewerPanel).getByTestId("agent-worker-task-packet"),
+    ).toHaveTextContent(
       "Switched to Codex / gpt-5.4 to avoid upstream Claude.",
     );
-    expect(reviewerRow).toHaveTextContent("codex / gpt-5.4");
     await user.click(
       within(reviewerRow).getByRole("button", {
         name: "Send back to @implementer (#Wimpl-2)",
@@ -966,8 +970,10 @@ describe("Agent Team v5 end-to-end integration", () => {
     expect(await within(bar).findByText("Confirm Plan")).toBeVisible();
     expect(within(bar).getByText("Scout")).toBeVisible();
     expect(within(bar).getByText("Implement")).toBeVisible();
-    expect(within(bar).getByText("Review rounds 1/2")).toBeVisible();
-    await user.click(within(bar).getByRole("button", { name: "Advance" }));
+    expect(within(bar).getByText("Rework 1/2")).toBeVisible();
+    await user.click(
+      within(bar).getByRole("button", { name: "Confirm and continue" }),
+    );
     await waitFor(() =>
       expect(
         dispatched(client, "agent_team_playbook_run_advance"),

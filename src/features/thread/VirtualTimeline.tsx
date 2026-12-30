@@ -1,6 +1,12 @@
 import type { BraidStoreApi, BrowserClient } from "@braid/client-runtime";
 import type {
   Activity,
+  AgentTeamPlaybookDefinition,
+  AgentTeamPlaybookRun,
+  AgentTeamPolicy,
+  AgentTeamWorkerDecision,
+  AgentTeamWorkerEvent,
+  AgentTeamWorkerReplyDecisionParams,
   AgentTeamWorkerSummary,
   Approval,
   ApprovalDecision,
@@ -47,9 +53,24 @@ import { type Translate, useI18n, useT } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import { BrowserInlineNotice, type BrowserTimelineNotice } from "../browser";
 import {
+  AgentTeamAutoLog,
+  AgentTeamBatchCard,
+  AgentTeamDecisionCard,
+  AgentTeamDeliveryCard,
+  AgentTeamHandoffDivider,
+  AgentTeamPlanCard,
+  groupAgentTeamWorkers,
+  leaderAutonomousEvents,
+  playbookDeliveryRun,
+  playbookPlanConfirmationRun,
+  workerPendingDecision,
+} from "./AgentTeamBatchCard";
+import {
   type AgentTeamWorkerRelayRequest,
-  AgentTeamWorkerRow,
+  workerDisplayHandle,
+  workerWaitingDecision,
 } from "./AgentTeamWorkerRow";
+import { currentPlaybookStage } from "./playbooks";
 import {
   buildSessionChangedFilesIndex,
   latestImplementationTurn,
@@ -119,6 +140,38 @@ export type VirtualTimelineProps = {
   workerArtifacts?: Readonly<
     Record<string, import("./session-artifacts").SessionArtifact | undefined>
   >;
+  /** Progress, decision and leader-reply events keyed by worker id. */
+  workerEvents?: Readonly<Record<string, readonly AgentTeamWorkerEvent[]>>;
+  /** Escalation decisions keyed by worker id. */
+  workerDecisions?: Readonly<
+    Record<string, readonly AgentTeamWorkerDecision[]>
+  >;
+  /** Answers one worker escalation decision and resumes it. */
+  onReplyWorkerDecision?: (
+    params: AgentTeamWorkerReplyDecisionParams,
+  ) => Promise<unknown> | unknown;
+  /** Persisted playbook runs of this thread, used by the focus cards. */
+  playbookRuns?: readonly AgentTeamPlaybookRun[];
+  /** Host playbook definitions, used to resolve stage titles. */
+  playbooks?: readonly AgentTeamPlaybookDefinition[];
+  /** Effective Agent Team policy of this thread. */
+  agentTeamPolicy?: AgentTeamPolicy | null;
+  /** Filename of the plan artifact bound to a plan confirmation gate. */
+  planArtifactName?: string | null;
+  /** Path of the plan artifact bound to a plan confirmation gate. */
+  planArtifactPath?: string | null;
+  /** Reads one thread artifact's Markdown body for inline plan preview. */
+  onReadThreadArtifact?: (
+    threadId: string,
+    artifactId: string,
+  ) => Promise<string>;
+  /** Requests the composer prefill for a plan revision; never advances. */
+  onRequestPlanRevision?: (run: AgentTeamPlaybookRun) => unknown;
+  /** In-place promotion handoff inserted after the last pre-promotion turn. */
+  orchestratorHandoff?: {
+    rounds: number;
+    afterTurnId?: string | null;
+  } | null;
   /** Focuses the sticky pending question panel above the composer. */
   onFocusPendingQuestion?: () => void;
   /** Opens the review tab, optionally focused on one changed path. */
@@ -187,6 +240,8 @@ const EMPTY_ATTACHMENTS: AttachmentInfo[] = [];
 const EMPTY_ACTIVITIES: Activity[] = [];
 const EMPTY_SUBAGENTS: SubagentSummary[] = [];
 const EMPTY_AGENT_TEAM_WORKERS: readonly AgentTeamWorkerSummary[] = [];
+const EMPTY_PLAYBOOK_RUNS: readonly AgentTeamPlaybookRun[] = [];
+const EMPTY_PLAYBOOKS: readonly AgentTeamPlaybookDefinition[] = [];
 const EMPTY_BROWSER_NOTICES: readonly BrowserTimelineNotice[] = [];
 
 type RolledBackGroup = { type: "rolled-back"; turns: Turn[] };
@@ -201,7 +256,27 @@ type TurnRow = {
   pendingQuestions: Approval[];
 };
 type TimelineRow =
-  | { type: "agent_team"; worker: AgentTeamWorkerSummary }
+  | {
+      type: "agent_team_batch";
+      batch: ReturnType<typeof groupAgentTeamWorkers>[number];
+    }
+  | { type: "agent_team_auto_log"; event: AgentTeamWorkerEvent; handle: string }
+  | {
+      type: "agent_team_plan";
+      run: AgentTeamPlaybookRun;
+      workers: readonly AgentTeamWorkerSummary[];
+    }
+  | {
+      type: "agent_team_decision";
+      worker: AgentTeamWorkerSummary;
+      decision: AgentTeamWorkerDecision | null;
+    }
+  | {
+      type: "agent_team_delivery";
+      run: AgentTeamPlaybookRun;
+      workers: readonly AgentTeamWorkerSummary[];
+    }
+  | { type: "orchestrator_handoff"; rounds: number }
   | TurnRow
   | { type: "activity"; activity: Activity }
   | { type: "approval"; approval: Approval }
@@ -216,8 +291,23 @@ type TimelineRow =
   | RolledBackGroup;
 
 function turnKey(row: TimelineRow): string {
-  if (row.type === "agent_team") {
-    return `agent-team-worker-${row.worker.worker_id}`;
+  if (row.type === "agent_team_batch") {
+    return `agent-team-batch-${row.batch.id}`;
+  }
+  if (row.type === "agent_team_auto_log") {
+    return `agent-team-auto-log-${row.event.event_id}`;
+  }
+  if (row.type === "agent_team_plan") {
+    return `agent-team-plan-${row.run.playbook_run_id}`;
+  }
+  if (row.type === "agent_team_decision") {
+    return `agent-team-decision-${row.worker.worker_id}-${row.decision?.decision_id ?? "pending"}`;
+  }
+  if (row.type === "agent_team_delivery") {
+    return `agent-team-delivery-${row.run.playbook_run_id}`;
+  }
+  if (row.type === "orchestrator_handoff") {
+    return "orchestrator-handoff";
   }
   if (row.type === "turn") {
     return `turn-${row.turn.turn_id}`;
@@ -499,6 +589,113 @@ export function buildHistoryRows(
   }
   pending.sort((left, right) => left.createdAt - right.createdAt);
   return pending.map((entry) => entry.row);
+}
+
+function finiteTimestamp(value: number | null | undefined): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+function planRowTimestamp(
+  run: AgentTeamPlaybookRun,
+  workers: readonly AgentTeamWorkerSummary[],
+): number {
+  const stage =
+    run.stages.find((entry) => entry.stage_id === "plan_confirm") ??
+    currentPlaybookStage(run);
+  const stageTs =
+    finiteTimestamp(stage?.started_at) ?? finiteTimestamp(stage?.completed_at);
+  if (stageTs !== null) {
+    return stageTs;
+  }
+  let researchMax: number | null = null;
+  for (const worker of workers) {
+    if (worker.stage_id !== "research") {
+      continue;
+    }
+    const ts =
+      finiteTimestamp(worker.finished_at) ??
+      finiteTimestamp(worker.progress_updated_at) ??
+      finiteTimestamp(worker.started_at) ??
+      finiteTimestamp(worker.created_at);
+    if (ts !== null && (researchMax === null || ts > researchMax)) {
+      researchMax = ts;
+    }
+  }
+  if (researchMax !== null) {
+    return researchMax + 1;
+  }
+  return finiteTimestamp(run.updated_at) ?? 0;
+}
+
+function deliveryRowTimestamp(
+  run: AgentTeamPlaybookRun,
+  workers: readonly AgentTeamWorkerSummary[],
+): number {
+  const deliver = run.stages.find((entry) => entry.stage_id === "deliver");
+  let latest = 0;
+  const consider = (value: number | null | undefined) => {
+    const ts = finiteTimestamp(value);
+    if (ts !== null && ts > latest) {
+      latest = ts;
+    }
+  };
+  consider(deliver?.completed_at);
+  consider(run.completed_at);
+  consider(run.updated_at);
+  for (const worker of workers) {
+    consider(worker.finished_at);
+    consider(worker.created_at);
+  }
+  return latest;
+}
+
+/**
+ * Chronological anchor of one timeline row, used to interleave Agent Team
+ * focus cards with historical conversation rows by their persisted evidence.
+ */
+function timelineRowTimestamp(row: TimelineRow): number {
+  switch (row.type) {
+    case "turn":
+      return finiteTimestamp(row.turn.created_at) ?? 0;
+    case "model-switch":
+      return finiteTimestamp(row.next.created_at) ?? 0;
+    case "activity":
+      return finiteTimestamp(row.activity.created_at) ?? 0;
+    case "approval":
+    case "pending-question":
+      return finiteTimestamp(row.approval.created_at) ?? 0;
+    case "rolled-back":
+      return finiteTimestamp(row.turns[0]?.created_at) ?? 0;
+    case "agent_team_batch": {
+      let earliest: number | null = null;
+      for (const worker of row.batch.workers) {
+        const ts = finiteTimestamp(worker.created_at);
+        if (ts !== null && (earliest === null || ts < earliest)) {
+          earliest = ts;
+        }
+      }
+      return earliest ?? 0;
+    }
+    case "agent_team_auto_log":
+      return finiteTimestamp(row.event.created_at) ?? 0;
+    case "agent_team_plan":
+      return planRowTimestamp(row.run, row.workers);
+    case "agent_team_decision":
+      return (
+        finiteTimestamp(row.decision?.created_at) ??
+        finiteTimestamp(row.worker.pending_decision?.created_at) ??
+        finiteTimestamp(row.worker.progress_updated_at) ??
+        finiteTimestamp(row.worker.started_at) ??
+        finiteTimestamp(row.worker.created_at) ??
+        0
+      );
+    case "agent_team_delivery":
+      return deliveryRowTimestamp(row.run, row.workers);
+    case "orchestrator_handoff":
+    case "hot":
+    case "browser_notice":
+      return 0;
+  }
 }
 
 /**
@@ -862,6 +1059,17 @@ export function VirtualTimeline({
   onPrefillComposer,
   onSetWorkerArtifactPinned,
   workerArtifacts,
+  workerEvents,
+  workerDecisions,
+  onReplyWorkerDecision,
+  playbookRuns = EMPTY_PLAYBOOK_RUNS,
+  playbooks = EMPTY_PLAYBOOKS,
+  agentTeamPolicy = null,
+  planArtifactName = null,
+  planArtifactPath = null,
+  onReadThreadArtifact,
+  onRequestPlanRevision,
+  orchestratorHandoff = null,
   projectRootPath = null,
   threadTitle,
   onOpenSubagent,
@@ -886,6 +1094,13 @@ export function VirtualTimeline({
   const unavailableBlob = useCallback(
     () => Promise.reject(new Error(t("Tool output is unavailable."))),
     [t],
+  );
+  const readPlanArtifact = useCallback(
+    (artifactId: string) =>
+      onReadThreadArtifact && threadId
+        ? onReadThreadArtifact(threadId, artifactId)
+        : Promise.reject(new Error(t("The plan content could not be loaded."))),
+    [onReadThreadArtifact, threadId, t],
   );
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>(
@@ -988,17 +1203,66 @@ export function VirtualTimeline({
     : undefined;
   // Only the hot row is re-derived for a streaming delta; the history array
   // keeps its identity so untouched timeline rows and measurements survive.
-  const agentTeamRows = useMemo<TimelineRow[]>(
-    () =>
-      [...agentTeamWorkers]
-        .sort(
-          (left, right) =>
-            left.created_at - right.created_at ||
-            left.worker_id.localeCompare(right.worker_id),
-        )
-        .map((worker) => ({ type: "agent_team" as const, worker })),
-    [agentTeamWorkers],
-  );
+  const reviewRoundsLimit = agentTeamPolicy?.review_rounds_limit ?? 2;
+  const agentTeamRows = useMemo<TimelineRow[]>(() => {
+    const rowsOut: TimelineRow[] = [];
+    for (const batch of groupAgentTeamWorkers(agentTeamWorkers, playbooks, t)) {
+      rowsOut.push({ type: "agent_team_batch", batch });
+    }
+    const workerById = new Map(
+      agentTeamWorkers.map((worker) => [worker.worker_id, worker] as const),
+    );
+    for (const event of leaderAutonomousEvents(workerEvents)) {
+      const worker = workerById.get(event.worker_id);
+      rowsOut.push({
+        type: "agent_team_auto_log",
+        event,
+        handle: worker ? workerDisplayHandle(worker) : event.worker_id,
+      });
+    }
+    const planRun = playbookPlanConfirmationRun(playbookRuns);
+    if (planRun) {
+      rowsOut.push({
+        type: "agent_team_plan",
+        run: planRun,
+        workers: [...agentTeamWorkers],
+      });
+    }
+    const orderedWorkers = [...agentTeamWorkers].sort(
+      (left, right) =>
+        left.created_at - right.created_at ||
+        left.worker_id.localeCompare(right.worker_id),
+    );
+    for (const worker of orderedWorkers) {
+      if (!workerWaitingDecision(worker)) {
+        continue;
+      }
+      rowsOut.push({
+        type: "agent_team_decision",
+        worker,
+        decision: workerPendingDecision(
+          worker,
+          workerDecisions?.[worker.worker_id],
+        ),
+      });
+    }
+    const deliveryRun = playbookDeliveryRun(playbookRuns);
+    if (deliveryRun) {
+      rowsOut.push({
+        type: "agent_team_delivery",
+        run: deliveryRun,
+        workers: [...agentTeamWorkers],
+      });
+    }
+    return rowsOut;
+  }, [
+    agentTeamWorkers,
+    playbooks,
+    playbookRuns,
+    t,
+    workerDecisions,
+    workerEvents,
+  ]);
   const browserNoticeRows = useMemo<TimelineRow[]>(
     () =>
       browserNotices.map((notice) => ({
@@ -1014,12 +1278,47 @@ export function VirtualTimeline({
       liveQuestionActivities,
       livePendingQuestions,
     );
-    return [
-      ...historyRows,
-      ...agentTeamRows,
-      ...(hotRow ? [hotRow] : []),
-      ...browserNoticeRows,
-    ];
+    type TimelineEntry = {
+      createdAt: number;
+      sequence: number;
+      row: TimelineRow;
+    };
+    const entries: TimelineEntry[] = [];
+    let sequence = 0;
+    for (const row of historyRows) {
+      entries.push({ createdAt: timelineRowTimestamp(row), sequence, row });
+      sequence += 1;
+    }
+    for (const row of agentTeamRows) {
+      entries.push({ createdAt: timelineRowTimestamp(row), sequence, row });
+      sequence += 1;
+    }
+    entries.sort(
+      (left, right) =>
+        left.createdAt - right.createdAt || left.sequence - right.sequence,
+    );
+    const merged = entries.map((entry) => entry.row);
+    if (
+      orchestratorHandoff &&
+      orchestratorHandoff.rounds > 0 &&
+      orchestratorHandoff.afterTurnId
+    ) {
+      const afterTurnId = orchestratorHandoff.afterTurnId;
+      const index = merged.findIndex(
+        (row) => row.type === "turn" && row.turn.turn_id === afterTurnId,
+      );
+      if (index >= 0) {
+        merged.splice(index + 1, 0, {
+          type: "orchestrator_handoff",
+          rounds: orchestratorHandoff.rounds,
+        });
+      }
+    }
+    if (hotRow) {
+      merged.push(hotRow);
+    }
+    merged.push(...browserNoticeRows);
+    return merged;
   }, [
     historyRows,
     agentTeamRows,
@@ -1028,6 +1327,7 @@ export function VirtualTimeline({
     runningTurn,
     liveQuestionActivities,
     livePendingQuestions,
+    orchestratorHandoff,
   ]);
   const firstTurnRowIndex = useMemo(
     () => rows.findIndex((row) => row.type === "turn"),
@@ -1706,22 +2006,73 @@ export function VirtualTimeline({
   };
 
   const renderRow = (row: TimelineRow, isFirstTurn: boolean) => {
-    if (row.type === "agent_team") {
+    if (row.type === "agent_team_batch") {
       return (
         <div className="py-1">
-          <AgentTeamWorkerRow
-            worker={row.worker}
+          <AgentTeamBatchCard
+            batch={row.batch}
+            reviewRoundsLimit={reviewRoundsLimit}
             approvals={approvals}
             relatedWorkers={agentTeamWorkers}
-            artifact={workerArtifacts?.[row.worker.worker_id]}
+            workerArtifacts={workerArtifacts}
             onOpenWorker={onOpenAgentTeamWorker}
             onOpenDiff={onOpenAgentTeamDiff}
             onPrefillComposer={onPrefillComposer}
             onSetArtifactPinned={onSetWorkerArtifactPinned}
             onCommand={onCommand}
-            onOpenFile={onOpenFile}
-            onOpenDiffPath={onOpenDiff}
           />
+        </div>
+      );
+    }
+    if (row.type === "agent_team_auto_log") {
+      return (
+        <div className="py-0.5">
+          <AgentTeamAutoLog event={row.event} handle={row.handle} />
+        </div>
+      );
+    }
+    if (row.type === "agent_team_plan") {
+      return (
+        <div className="py-1">
+          <AgentTeamPlanCard
+            run={row.run}
+            planArtifactName={planArtifactName}
+            planArtifactPath={planArtifactPath}
+            onReadPlanArtifact={
+              onReadThreadArtifact && threadId ? readPlanArtifact : undefined
+            }
+            onOpenArtifact={onOpenFile}
+            onRequestPlanRevision={onRequestPlanRevision}
+            onCommand={onCommand}
+          />
+        </div>
+      );
+    }
+    if (row.type === "agent_team_decision") {
+      return (
+        <div className="py-1">
+          <AgentTeamDecisionCard
+            worker={row.worker}
+            decision={row.decision}
+            threadId={threadId}
+            onReplyDecision={onReplyWorkerDecision}
+            onCommand={onCommand}
+            onOpenWorker={onOpenAgentTeamWorker}
+          />
+        </div>
+      );
+    }
+    if (row.type === "agent_team_delivery") {
+      return (
+        <div className="py-1">
+          <AgentTeamDeliveryCard run={row.run} workers={row.workers} />
+        </div>
+      );
+    }
+    if (row.type === "orchestrator_handoff") {
+      return (
+        <div className="py-1.5">
+          <AgentTeamHandoffDivider rounds={row.rounds} />
         </div>
       );
     }

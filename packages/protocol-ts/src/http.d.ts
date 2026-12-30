@@ -544,6 +544,11 @@ export type ThreadSearchResult = { thread_id: string, project_id: string, title:
 export type ThreadArtifactsResponse = { artifacts: Array<ThreadArtifact>, };
 
 /**
+ * Response body carrying one persisted thread artifact and its file content.
+ */
+export type ThreadArtifactContentResponse = { artifact: ThreadArtifact, content: string, };
+
+/**
  * Thread listing returned by `GET /api/projects/:id/threads`.
  */
 export type ThreadsResponse = { threads: Array<Thread>, };

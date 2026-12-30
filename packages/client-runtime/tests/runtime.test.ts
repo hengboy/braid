@@ -2448,6 +2448,30 @@ describe("client runtime extension", () => {
     expect(listedSessions).toEqual([ptySessionFixture("s1")]);
   });
 
+  it("http_client_reads_thread_artifact_content", async () => {
+    const call = captureHttp({
+      artifact: {
+        artifact_id: "a-plan",
+        thread_id: "t1",
+        path: "/repo/docs/plan.md",
+        title: "plan.md",
+        kind: "plan",
+        source: "main_session",
+        source_worker_id: null,
+        pinned: false,
+        created_at: 1,
+        updated_at: 1,
+      },
+      content: "# Plan body",
+    });
+    const content = await call.client.readThreadArtifact("t1", "a-plan");
+    expect(call.calls[0]?.url).toBe(
+      "https://host.example/api/threads/t1/artifacts/a-plan",
+    );
+    expect(call.calls[0]?.init.method).toBe("GET");
+    expect(content).toBe("# Plan body");
+  });
+
   // REQ-006: PTY creation and close map to the host lifecycle endpoints.
   it("http_client_creates_and_closes_pty_sessions", async () => {
     const create = captureHttp(ptySessionFixture("s1"));
@@ -4546,6 +4570,32 @@ describe("no project registration", () => {
     await expect(
       noProjectHttp(missing.client).getNoProject?.(),
     ).resolves.toBeNull();
+  });
+
+  // A host may wrap the read in a `{ project }` envelope, with `null` when absent.
+  it("http_client_get_no_project_accepts_the_project_envelope", async () => {
+    const absent = captureHttp({ project: null });
+    await expect(
+      noProjectHttp(absent.client).getNoProject?.(),
+    ).resolves.toBeNull();
+    expect(pathOf(absent.calls[0]?.url)).toBe("/api/no-project");
+    expect(absent.calls[0]?.init.method).toBe("GET");
+
+    const hidden = project("no-project");
+    const found = captureHttp({ project: hidden });
+    await expect(noProjectHttp(found.client).getNoProject?.()).resolves.toEqual(
+      hidden,
+    );
+    expect(pathOf(found.calls[0]?.url)).toBe("/api/no-project");
+
+    const failed = captureHttpStatus(500, {
+      code: "internal",
+      message: "host failed",
+      detail: null,
+    });
+    await expect(
+      noProjectHttp(failed.client).getNoProject?.(),
+    ).rejects.toBeInstanceOf(Error);
   });
 
   // Creation is a POST; a duplicate registration carries the server message.

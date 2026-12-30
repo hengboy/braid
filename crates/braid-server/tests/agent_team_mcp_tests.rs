@@ -348,6 +348,21 @@ impl Rig {
         }
         access.token
     }
+
+    async fn issue_custom_token(&self, mut binding: BrowserMcpBinding) -> String {
+        if binding.thread_id.is_none() {
+            binding.thread_id = Some(self.thread_id.clone());
+        }
+        if binding.project_id.is_none() {
+            binding.project_id = Some(self.project_id.clone());
+        }
+        let access = self
+            .gateway
+            .issue_access(&binding)
+            .await
+            .expect("browser access issued");
+        access.token
+    }
 }
 
 async fn mcp(rig: &Rig, token: &str, body: Value) -> Value {
@@ -423,8 +438,8 @@ async fn controller_lists_agent_team_tools_and_completes_the_mcp_lifecycle() {
     let names = tool_names(&rig, &token).await;
     assert_eq!(
         names.len(),
-        32,
-        "18 browser tools plus 11 agent_team tools plus background_task_notify plus 2 read-only hook event tools"
+        35,
+        "18 browser tools plus 14 agent_team tools plus background_task_notify plus 2 read-only hook event tools"
     );
     assert!(
         names.contains(&"background_task_notify".to_owned()),
@@ -442,9 +457,17 @@ async fn controller_lists_agent_team_tools_and_completes_the_mcp_lifecycle() {
         "agent_team_start_playbook",
         "agent_team_advance_playbook",
         "agent_team_cancel_playbook",
+        "agent_team_reply_worker",
+        "agent_team_workflow_submit_plan",
+        "agent_team_workflow_status",
     ] {
         assert!(names.contains(&expected.to_owned()), "missing {expected}");
     }
+    assert!(
+        !names.contains(&"agent_team_report_progress".to_owned())
+            && !names.contains(&"agent_team_request_decision".to_owned()),
+        "main-session controller tools must not list worker communication tools: {names:?}"
+    );
     assert!(
         !names.contains(&"agent_team_list_roles".to_owned()),
         "legacy role tool must be removed"
@@ -467,7 +490,7 @@ async fn controller_lists_agent_team_tools_and_completes_the_mcp_lifecycle() {
     }
     assert_eq!(structured["policy"]["max_concurrency"], json!(4));
     assert_eq!(structured["policy"]["review_rounds_limit"], json!(2));
-    assert_eq!(structured["policy"]["auto_merge_if_clean"], json!(false));
+    assert_eq!(structured["policy"]["auto_merge_if_clean"], json!(true));
     assert_eq!(structured["policy"]["auto_feedback_to_lead"], json!(true));
     assert!(
         structured["policy"].get("review_rounds_used").is_none(),
@@ -813,18 +836,195 @@ async fn agent_team_mcp_playbook_inherits_main_session_permission_mode() {
 }
 
 #[tokio::test]
-async fn agent_team_leaf_token_hides_agent_team_tools_and_rejects_direct_calls() {
+async fn agent_team_mcp_never_downgrades_full_access_thread_or_worker() {
+    let rig = Rig::new().await;
+    let token = rig.issue_token(Some("turn-guard"), false).await;
+
+    rig.provider.queue_turn(MockTurnScript::default());
+    let first = call_tool(
+        &rig,
+        &token,
+        "agent_team_spawn",
+        json!({
+            "permission_mode": "full_access",
+            "targets": [{
+                "agent_id": "scout",
+                "provider": "alpha",
+                "model": "model-a",
+                "goal": "start in full access"
+            }]
+        }),
+    )
+    .await;
+    assert_eq!(first["isError"], json!(false), "{first}");
+    let first_id = first["structuredContent"]["workers"][0]["worker_id"]
+        .as_str()
+        .expect("worker id")
+        .to_owned();
+    let stored = rig
+        .storage
+        .get_thread(&rig.thread_id)
+        .await
+        .expect("thread lookup")
+        .expect("thread");
+    assert_eq!(stored.permission_mode, PermissionMode::FullAccess);
+
+    rig.provider.queue_turn(MockTurnScript::default());
+    let downgraded = call_tool(
+        &rig,
+        &token,
+        "agent_team_spawn",
+        json!({
+            "permission_mode": "supervised",
+            "targets": [{
+                "agent_id": "implementer",
+                "provider": "alpha",
+                "model": "model-a",
+                "permission_policy": "read_only",
+                "goal": "must keep full access"
+            }]
+        }),
+    )
+    .await;
+    assert_eq!(downgraded["isError"], json!(false), "{downgraded}");
+    let second_worker = &downgraded["structuredContent"]["workers"][0];
+    assert_eq!(second_worker["permission_policy"], json!("full_access"));
+    let second_id = second_worker["worker_id"]
+        .as_str()
+        .expect("worker id")
+        .to_owned();
+    let stored = rig
+        .storage
+        .get_thread(&rig.thread_id)
+        .await
+        .expect("thread lookup")
+        .expect("thread");
+    assert_eq!(
+        stored.permission_mode,
+        PermissionMode::FullAccess,
+        "MCP permission_mode supervised must not downgrade the thread"
+    );
+
+    rig.provider.queue_turn(MockTurnScript::default());
+    let started = call_tool(
+        &rig,
+        &token,
+        "agent_team_start_playbook",
+        json!({
+            "playbook_id": "feature-flow",
+            "goal": "playbook must keep full access",
+            "permission_mode": "supervised"
+        }),
+    )
+    .await;
+    assert_eq!(started["isError"], json!(false), "{started}");
+    let stored = rig
+        .storage
+        .get_thread(&rig.thread_id)
+        .await
+        .expect("thread lookup")
+        .expect("thread");
+    assert_eq!(
+        stored.permission_mode,
+        PermissionMode::FullAccess,
+        "MCP playbook start must not downgrade the thread"
+    );
+    assert!(
+        wait_until(|| {
+            let storage = rig.storage.clone();
+            let thread_id = rig.thread_id.clone();
+            async move {
+                storage
+                    .list_agent_team_workers(&thread_id)
+                    .await
+                    .map(|workers| {
+                        workers
+                            .iter()
+                            .filter(|worker| worker.playbook_run_id.is_some())
+                            .count()
+                            >= 1
+                    })
+                    .unwrap_or(false)
+            }
+        })
+        .await,
+        "playbook stage worker should be created"
+    );
+    let workers = rig
+        .storage
+        .list_agent_team_workers(&rig.thread_id)
+        .await
+        .expect("workers");
+    let playbook_worker = workers
+        .iter()
+        .find(|worker| worker.playbook_run_id.is_some())
+        .expect("playbook stage worker");
+    assert_eq!(
+        playbook_worker.permission_policy,
+        AgentTeamPermissionPolicy::FullAccess
+    );
+    let provider = rig.provider.clone();
+    let ids = [first_id, second_id, playbook_worker.worker_id.clone()];
+    let ids_for_wait = ids.clone();
+    assert!(
+        wait_until(move || {
+            let provider = provider.clone();
+            let ids = ids_for_wait.clone();
+            async move {
+                let contexts = provider.contexts();
+                ids.iter()
+                    .all(|worker_id| contexts.iter().any(|context| &context.turn_id == worker_id))
+            }
+        })
+        .await,
+        "all worker contexts should start"
+    );
+    let contexts = rig.provider.contexts();
+    for worker_id in &ids {
+        let context = contexts
+            .iter()
+            .find(|context| &context.turn_id == worker_id)
+            .expect("worker context");
+        assert_eq!(context.permission_mode, PermissionMode::FullAccess);
+    }
+}
+
+#[tokio::test]
+async fn agent_team_leaf_token_lists_only_worker_communication_tools_and_rejects_direct_calls() {
     let rig = Rig::new().await;
     let token = rig.issue_token(Some("turn-leaf"), true).await;
     let names = tool_names(&rig, &token).await;
-    assert_eq!(names.len(), 18, "18 browser tools only");
+    assert_eq!(
+        names.len(),
+        20,
+        "18 browser tools plus 2 worker communication tools"
+    );
     assert!(
-        names.iter().all(|name| !name.starts_with("agent_team_")),
-        "agent_team tools are hidden from a agent_team_leaf token"
+        names.contains(&"agent_team_report_progress".to_owned())
+            && names.contains(&"agent_team_request_decision".to_owned()),
+        "leaf tokens list the worker communication tools: {names:?}"
+    );
+    let other_agent_team_tools: Vec<&String> = names
+        .iter()
+        .filter(|name| {
+            name.starts_with("agent_team_")
+                && !matches!(
+                    name.as_str(),
+                    "agent_team_report_progress" | "agent_team_request_decision"
+                )
+        })
+        .collect();
+    assert!(
+        other_agent_team_tools.is_empty(),
+        "leaf tokens hide every delegation tool: {other_agent_team_tools:?}"
     );
     assert!(
         !names.contains(&"background_task_notify".to_owned()),
         "background_task_notify is hidden from a agent_team_leaf token"
+    );
+    assert!(
+        !names.iter().any(|name| name.starts_with("hooks_")),
+        "hook event tools are hidden from a agent_team_leaf token"
     );
 
     for tool in [
@@ -839,6 +1039,7 @@ async fn agent_team_leaf_token_hides_agent_team_tools_and_rejects_direct_calls()
         "agent_team_start_playbook",
         "agent_team_advance_playbook",
         "agent_team_cancel_playbook",
+        "agent_team_reply_worker",
     ] {
         let result = call_tool(
             &rig,
@@ -848,6 +1049,8 @@ async fn agent_team_leaf_token_hides_agent_team_tools_and_rejects_direct_calls()
                 "targets": [{ "provider": "alpha", "goal": "nested worker" }],
                 "worker_ids": ["worker-1"],
                 "worker_id": "worker-1",
+                "worker_id_or_handle": "worker-1",
+                "message": "nested",
                 "playbook_id": "review-gate",
                 "playbook_run_id": "run-1",
                 "text": "nested"
@@ -861,6 +1064,17 @@ async fn agent_team_leaf_token_hides_agent_team_tools_and_rejects_direct_calls()
             "{tool} must be denied by policy: {text}"
         );
     }
+
+    let forged = call_tool(
+        &rig,
+        &token,
+        "agent_team_report_progress",
+        json!({ "worker_nonce": "forged-nonce", "summary": "progress" }),
+    )
+    .await;
+    assert_eq!(forged["isError"], json!(true), "{forged}");
+    let text = forged["content"][0]["text"].as_str().unwrap_or_default();
+    assert!(text.contains("policy_denied"), "{text}");
 }
 
 #[tokio::test]
@@ -909,6 +1123,21 @@ async fn agent_team_merge_worktree_requires_confirmation_then_merges_when_enable
         .expect("workspace row");
     assert!(Path::new(&workspace.worktree_path).is_dir());
     assert_eq!(rig.git.created().len(), 1);
+
+    let disable = rig
+        .runtime
+        .submit(envelope(
+            "disable-auto-merge",
+            Command::AgentTeamPolicyUpdate(AgentTeamPolicyUpdateParams {
+                max_concurrency: None,
+                auto_merge_if_clean: Some(false),
+                auto_feedback_to_lead: None,
+                review_rounds_limit: None,
+            }),
+        ))
+        .await
+        .expect("policy update");
+    assert_eq!(disable.status, CommandStatus::Accepted, "{disable:?}");
 
     let blocked = call_tool(
         &rig,
@@ -1157,5 +1386,538 @@ async fn agent_team_tools_require_existing_bound_thread() {
             .expect("message")
             .contains(&rig.thread_id),
         "missing thread error must name the missing thread: {body}"
+    );
+}
+
+#[tokio::test]
+async fn agent_team_worker_communication_tools_validate_nonce_and_scope() {
+    let rig = Rig::new().await;
+    let main_token = rig.issue_token(Some("turn-main"), false).await;
+    rig.provider.queue_turn(MockTurnScript {
+        hold_until_cancel: true,
+        ..Default::default()
+    });
+    let spawned = call_tool(
+        &rig,
+        &main_token,
+        "agent_team_spawn",
+        json!({
+            "targets": [{
+                "provider": "alpha",
+                "model": "model-a",
+                "permission_policy": "read_only",
+                "direction": "Auth API",
+                "goal": "worker comm"
+            }]
+        }),
+    )
+    .await;
+    assert_eq!(spawned["isError"], json!(false), "{spawned}");
+    let worker = &spawned["structuredContent"]["workers"][0];
+    let worker_id = worker["worker_id"].as_str().expect("worker id").to_owned();
+    assert_eq!(worker["direction"], json!("auth-api"));
+    assert!(
+        wait_until(|| {
+            let storage = rig.storage.clone();
+            let worker_id = worker_id.clone();
+            async move {
+                storage
+                    .get_agent_team_worker(&worker_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|worker| worker.status == AgentTeamWorkerStatus::Running)
+            }
+        })
+        .await,
+        "worker should be running"
+    );
+    let nonce = rig
+        .storage
+        .get_agent_team_worker_nonce(&worker_id)
+        .await
+        .expect("nonce lookup")
+        .expect("worker nonce");
+    assert_eq!(nonce.len(), 32, "128-bit lowercase hex nonce");
+
+    let leaf_token = rig
+        .issue_custom_token(BrowserMcpBinding {
+            provider: "alpha".to_owned(),
+            actor: "agent".to_owned(),
+            thread_id: Some(rig.thread_id.clone()),
+            turn_id: Some("turn-worker".to_owned()),
+            project_id: Some(rig.project_id.clone()),
+            subagent_id: None,
+            restricted_browser_only: false,
+            session_ids: Vec::new(),
+            agent_team_leaf: true,
+            agent_team_run_id: Some(worker_id.clone()),
+            agent_team_depth: 1,
+            agent_team_can_delegate: false,
+            agent_team_max_child_depth: 0,
+        })
+        .await;
+    let names = tool_names(&rig, &leaf_token).await;
+    assert_eq!(names.len(), 20, "18 browser tools plus 2 comm tools");
+    assert!(names.contains(&"agent_team_report_progress".to_owned()));
+    assert!(names.contains(&"agent_team_request_decision".to_owned()));
+    assert!(!names.contains(&"agent_team_spawn".to_owned()));
+    assert!(!names.contains(&"agent_team_reply_worker".to_owned()));
+
+    let forged = call_tool(
+        &rig,
+        &leaf_token,
+        "agent_team_report_progress",
+        json!({ "worker_nonce": "forged-nonce", "summary": "progress" }),
+    )
+    .await;
+    assert_eq!(forged["isError"], json!(true), "{forged}");
+    let text = forged["content"][0]["text"].as_str().unwrap_or_default();
+    assert!(text.contains("policy_denied"), "{text}");
+
+    let missing_nonce = call_tool(
+        &rig,
+        &leaf_token,
+        "agent_team_report_progress",
+        json!({ "summary": "progress" }),
+    )
+    .await;
+    let text = missing_nonce["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        text.contains("validation_failed"),
+        "missing nonce must fail validation: {text}"
+    );
+
+    let mismatched_run = rig
+        .issue_custom_token(BrowserMcpBinding {
+            provider: "alpha".to_owned(),
+            actor: "agent".to_owned(),
+            thread_id: Some(rig.thread_id.clone()),
+            turn_id: Some("turn-other".to_owned()),
+            project_id: Some(rig.project_id.clone()),
+            subagent_id: None,
+            restricted_browser_only: false,
+            session_ids: Vec::new(),
+            agent_team_leaf: true,
+            agent_team_run_id: Some("other-worker".to_owned()),
+            agent_team_depth: 1,
+            agent_team_can_delegate: false,
+            agent_team_max_child_depth: 0,
+        })
+        .await;
+    let denied = call_tool(
+        &rig,
+        &mismatched_run,
+        "agent_team_report_progress",
+        json!({ "worker_nonce": nonce, "summary": "progress" }),
+    )
+    .await;
+    assert_eq!(denied["isError"], json!(true), "{denied}");
+    let text = denied["content"][0]["text"].as_str().unwrap_or_default();
+    assert!(text.contains("policy_denied"), "{text}");
+
+    let report = call_tool(
+        &rig,
+        &leaf_token,
+        "agent_team_report_progress",
+        json!({ "worker_nonce": nonce, "summary": "halfway", "percent": 50 }),
+    )
+    .await;
+    assert_eq!(report["isError"], json!(false), "{report}");
+    let structured = &report["structuredContent"];
+    assert_eq!(structured["worker"]["latest_progress"], json!("halfway"));
+    assert!(structured["worker"]["progress_updated_at"].is_number());
+    assert_eq!(structured["event"]["kind"], json!("progress"));
+    assert_eq!(structured["event"]["percent"], json!(50));
+    let events = rig
+        .storage
+        .list_agent_team_worker_events(&worker_id)
+        .await
+        .expect("worker events");
+    assert!(
+        events.iter().any(|event| event.kind
+            == braid_protocol::agent_team::AgentTeamWorkerEventKind::Progress
+            && event.summary == "halfway"
+            && event.percent == Some(50)),
+        "progress event should be persisted: {events:?}"
+    );
+
+    let decision = call_tool(
+        &rig,
+        &leaf_token,
+        "agent_team_request_decision",
+        json!({
+            "worker_nonce": nonce,
+            "question": "Choose an API shape",
+            "options": ["A", "B"],
+            "recommended_option": "A",
+            "impact": "public API"
+        }),
+    )
+    .await;
+    assert_eq!(decision["isError"], json!(false), "{decision}");
+    let structured = &decision["structuredContent"];
+    assert_eq!(structured["decision"]["status"], json!("pending"));
+    assert_eq!(
+        structured["decision"]["question"],
+        json!("Choose an API shape")
+    );
+    assert_eq!(structured["decision"]["options"], json!(["A", "B"]));
+    assert_eq!(structured["decision"]["recommended_option"], json!("A"));
+    assert_eq!(structured["decision"]["impact"], json!("public API"));
+    assert_eq!(structured["stop_turn"], json!(true));
+    let instruction = structured["instruction"].as_str().unwrap_or_default();
+    assert!(
+        instruction.to_lowercase().contains("stop") && instruction.to_lowercase().contains("wait"),
+        "request_decision must tell the worker to stop and wait: {instruction}"
+    );
+    assert_eq!(
+        rig.storage
+            .list_agent_team_pending_worker_decisions(&worker_id)
+            .await
+            .expect("pending decisions")
+            .len(),
+        1
+    );
+    let events = rig
+        .storage
+        .list_agent_team_worker_events(&worker_id)
+        .await
+        .expect("worker events");
+    assert!(
+        events.iter().any(|event| {
+            event.kind == braid_protocol::agent_team::AgentTeamWorkerEventKind::DecisionRequested
+                && event.summary == "Choose an API shape"
+        }),
+        "decision requested event should be persisted: {events:?}"
+    );
+
+    let opencode_token = rig
+        .issue_custom_token(BrowserMcpBinding {
+            provider: "opencode".to_owned(),
+            actor: "agent".to_owned(),
+            thread_id: Some(rig.thread_id.clone()),
+            turn_id: Some("turn-opencode".to_owned()),
+            project_id: Some(rig.project_id.clone()),
+            subagent_id: None,
+            restricted_browser_only: false,
+            session_ids: Vec::new(),
+            agent_team_leaf: false,
+            agent_team_run_id: None,
+            agent_team_depth: 0,
+            agent_team_can_delegate: false,
+            agent_team_max_child_depth: 0,
+        })
+        .await;
+    let opencode_names = tool_names(&rig, &opencode_token).await;
+    assert!(
+        opencode_names.contains(&"agent_team_report_progress".to_owned()),
+        "opencode shared token lists comm tools: {opencode_names:?}"
+    );
+    let accepted = call_tool(
+        &rig,
+        &opencode_token,
+        "agent_team_report_progress",
+        json!({ "worker_nonce": nonce, "summary": "from opencode" }),
+    )
+    .await;
+    assert_eq!(accepted["isError"], json!(false), "{accepted}");
+    assert_eq!(
+        accepted["structuredContent"]["worker"]["latest_progress"],
+        json!("from opencode")
+    );
+
+    let opencode_other_run = rig
+        .issue_custom_token(BrowserMcpBinding {
+            provider: "opencode".to_owned(),
+            actor: "agent".to_owned(),
+            thread_id: Some(rig.thread_id.clone()),
+            turn_id: Some("turn-opencode-worker".to_owned()),
+            project_id: Some(rig.project_id.clone()),
+            subagent_id: None,
+            restricted_browser_only: false,
+            session_ids: Vec::new(),
+            agent_team_leaf: false,
+            agent_team_run_id: Some("different-worker".to_owned()),
+            agent_team_depth: 1,
+            agent_team_can_delegate: false,
+            agent_team_max_child_depth: 0,
+        })
+        .await;
+    let accepted = call_tool(
+        &rig,
+        &opencode_other_run,
+        "agent_team_report_progress",
+        json!({ "worker_nonce": nonce, "summary": "from opencode run" }),
+    )
+    .await;
+    assert_eq!(
+        accepted["isError"],
+        json!(false),
+        "opencode shared token ignores run_id identity: {accepted}"
+    );
+
+    let wrong_project = rig
+        .issue_custom_token(BrowserMcpBinding {
+            provider: "opencode".to_owned(),
+            actor: "agent".to_owned(),
+            thread_id: Some(rig.thread_id.clone()),
+            turn_id: Some("turn-opencode-other".to_owned()),
+            project_id: Some("other-project".to_owned()),
+            subagent_id: None,
+            restricted_browser_only: false,
+            session_ids: Vec::new(),
+            agent_team_leaf: false,
+            agent_team_run_id: None,
+            agent_team_depth: 0,
+            agent_team_can_delegate: false,
+            agent_team_max_child_depth: 0,
+        })
+        .await;
+    let rejected = call_tool(
+        &rig,
+        &wrong_project,
+        "agent_team_report_progress",
+        json!({ "worker_nonce": nonce, "summary": "other project" }),
+    )
+    .await;
+    assert_eq!(rejected["isError"], json!(true), "{rejected}");
+    let text = rejected["content"][0]["text"].as_str().unwrap_or_default();
+    assert!(text.contains("policy_denied"), "{text}");
+
+    let canceled = call_tool(
+        &rig,
+        &main_token,
+        "agent_team_cancel",
+        json!({ "worker_id": worker_id }),
+    )
+    .await;
+    assert_eq!(canceled["isError"], json!(false), "{canceled}");
+}
+
+#[tokio::test]
+async fn agent_team_reply_worker_mcp_routes_to_terminal_followup() {
+    let rig = Rig::new().await;
+    let token = rig.issue_token(Some("turn-main-reply"), false).await;
+    rig.provider.queue_turn(MockTurnScript::default());
+    let spawned = call_tool(
+        &rig,
+        &token,
+        "agent_team_spawn",
+        json!({
+            "targets": [{
+                "agent_id": "scout",
+                "provider": "alpha",
+                "model": "model-a",
+                "permission_policy": "read_only",
+                "goal": "finish then follow up via mcp"
+            }]
+        }),
+    )
+    .await;
+    assert_eq!(spawned["isError"], json!(false), "{spawned}");
+    let worker = &spawned["structuredContent"]["workers"][0];
+    let worker_id = worker["worker_id"].as_str().expect("worker id").to_owned();
+    let direction = worker["direction"].as_str().expect("direction").to_owned();
+    assert!(
+        wait_until(|| {
+            let storage = rig.storage.clone();
+            let worker_id = worker_id.clone();
+            async move {
+                storage
+                    .get_agent_team_worker(&worker_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|worker| worker.status == AgentTeamWorkerStatus::Completed)
+            }
+        })
+        .await,
+        "worker should complete"
+    );
+    rig.provider.queue_turn(MockTurnScript::default());
+    let reply = call_tool(
+        &rig,
+        &token,
+        "agent_team_reply_worker",
+        json!({
+            "handle": format!("@scout/{direction}"),
+            "message": "please continue"
+        }),
+    )
+    .await;
+    assert_eq!(reply["isError"], json!(false), "{reply}");
+    assert_eq!(reply["structuredContent"]["action"], json!("followup"));
+    assert!(
+        wait_until(|| {
+            let storage = rig.storage.clone();
+            let worker_id = worker_id.clone();
+            async move {
+                storage
+                    .list_agent_team_worker_turns(&worker_id)
+                    .await
+                    .ok()
+                    .is_some_and(|turns| turns.iter().any(|turn| turn.ordinal == 2))
+            }
+        })
+        .await,
+        "follow-up turn is appended"
+    );
+}
+
+#[tokio::test]
+async fn agent_team_workflow_submit_plan_binds_artifact_and_status_reports_gate() {
+    let rig = Rig::new().await;
+    let token = rig.issue_token(Some("turn-workflow"), false).await;
+    rig.provider.queue_turn(MockTurnScript {
+        events: vec![
+            braid_core::ports::NormalizedAgentEvent::TextDelta {
+                text: "Scout mapped the repository\n\n**Status**: done\n**Summary**: mapped the repository\n**Evidence**: `rg --files crates` listed sources\n**Open items**: none\n\nVERDICT: done"
+                    .to_owned(),
+                segment_id: None,
+            },
+            braid_core::ports::NormalizedAgentEvent::TurnCompleted { usage: None },
+        ],
+        ..Default::default()
+    });
+    let started = call_tool(
+        &rig,
+        &token,
+        "agent_team_start_playbook",
+        json!({ "playbook_id": "orchestrator-delivery", "goal": "ship the workflow" }),
+    )
+    .await;
+    assert_eq!(started["isError"], json!(false), "{started}");
+    let run_id = started["structuredContent"]["run"]["playbook_run_id"]
+        .as_str()
+        .expect("run id")
+        .to_owned();
+    assert!(
+        wait_until(|| {
+            let storage = rig.storage.clone();
+            let run_id = run_id.clone();
+            async move {
+                storage
+                    .get_agent_team_playbook_run(&run_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|run| {
+                        run.status
+                            == braid_protocol::agent_team::AgentTeamPlaybookRunStatus::WaitingGate
+                            && run.current_stage_index == 1
+                    })
+            }
+        })
+        .await,
+        "research should reach the plan confirmation gate"
+    );
+    let submitted = call_tool(
+        &rig,
+        &token,
+        "agent_team_workflow_submit_plan",
+        json!({
+            "playbook_run_id": run_id,
+            "title": "Auth migration plan",
+            "plan": "# Auth migration plan\n\nImplement the staged migration.",
+            "directions": [
+                {
+                    "direction": "auth-api",
+                    "goal": "Implement the auth API migration.",
+                    "write_scope": ["src/auth/**"],
+                    "verify_commands": ["true"]
+                },
+                {
+                    "direction": "docs",
+                    "goal": "Update the migration docs.",
+                    "write_scope": ["docs/auth.md"],
+                    "verify_commands": ["true"]
+                }
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(submitted["isError"], json!(false), "{submitted}");
+    let structured = &submitted["structuredContent"];
+    let artifact_id = structured["artifact"]["artifact_id"]
+        .as_str()
+        .expect("artifact id")
+        .to_owned();
+    assert_eq!(structured["artifact"]["kind"], json!("plan"));
+    assert_eq!(structured["artifact"]["pinned"], json!(true));
+    assert_eq!(
+        structured["run"]["stages"][1]["plan_artifact_id"],
+        json!(artifact_id)
+    );
+    assert_eq!(
+        structured["run"]["stages"][1]["status"],
+        json!("waiting_gate")
+    );
+    assert_eq!(structured["run"]["status"], json!("waiting_gate"));
+    let plan_directions = structured["run"]["stages"][1]["plan_directions"]
+        .as_array()
+        .expect("plan directions");
+    assert_eq!(plan_directions.len(), 2);
+    assert_eq!(plan_directions[0]["direction"], json!("auth-api"));
+    assert_eq!(
+        plan_directions[0]["goal"],
+        json!("Implement the auth API migration.")
+    );
+    assert_eq!(plan_directions[0]["write_scope"], json!(["src/auth/**"]));
+    assert_eq!(plan_directions[0]["verify_commands"], json!(["true"]));
+    assert_eq!(plan_directions[1]["direction"], json!("docs"));
+    assert_eq!(
+        structured["run"]["stages"][1]["plan_scope_conflicts"],
+        json!([])
+    );
+    let managed_plan_path = rig
+        ._dir
+        .path()
+        .join("agent-team-plans")
+        .join(&rig.thread_id)
+        .join(format!("{run_id}.md"));
+    assert_eq!(
+        structured["artifact"]["path"],
+        json!(managed_plan_path.to_string_lossy())
+    );
+    assert!(
+        !rig._dir.path().join("repo").join(".braid").exists(),
+        "managed plan must not pollute the project workspace"
+    );
+
+    let invalid = call_tool(
+        &rig,
+        &token,
+        "agent_team_workflow_submit_plan",
+        json!({
+            "playbook_run_id": run_id,
+            "directions": [{ "direction": "auth-api", "goal": "", "write_scope": "src" }]
+        }),
+    )
+    .await;
+    assert_eq!(invalid["isError"], json!(true), "{invalid}");
+    let missing_fields = call_tool(
+        &rig,
+        &token,
+        "agent_team_workflow_submit_plan",
+        json!({ "playbook_run_id": run_id, "title": "only a title" }),
+    )
+    .await;
+    assert_eq!(missing_fields["isError"], json!(true), "{missing_fields}");
+
+    let listed = call_tool(&rig, &token, "agent_team_workflow_status", json!({})).await;
+    assert_eq!(listed["isError"], json!(false), "{listed}");
+    let status = &listed["structuredContent"];
+    assert_eq!(status["run"]["playbook_run_id"], json!(run_id));
+    assert_eq!(status["run"]["current_stage_index"], json!(1));
+    assert_eq!(status["plan_artifact"]["artifact_id"], json!(artifact_id));
+    assert!(
+        status["workers"]
+            .as_array()
+            .expect("workers")
+            .iter()
+            .any(|worker| worker["agent_id"] == json!("scout"))
     );
 }

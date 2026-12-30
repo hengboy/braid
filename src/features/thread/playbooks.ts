@@ -125,6 +125,40 @@ export function playbookStageTitle(
   return humanizeId(stageId);
 }
 
+/** Canonical stage ids of the built-in end-to-end workflow. */
+export const PLAYBOOK_CANONICAL_STAGE_IDS = [
+  "research",
+  "plan_confirm",
+  "implement",
+  "review",
+  "deliver",
+] as const;
+
+/** Translation keys of the canonical stages. */
+const PLAYBOOK_STAGE_TITLE_KEYS: Record<string, string> = {
+  research: "Research",
+  plan_confirm: "Plan",
+  implement: "Implement",
+  review: "Review",
+  deliver: "Deliver",
+};
+
+/**
+ * Display title of one stage: the built-in semantic stages keep their stable
+ * short names, and any other stage falls back to its definition title.
+ */
+export function playbookStageDisplayTitle(
+  stageId: string,
+  definition: AgentTeamPlaybookDefinition | null | undefined,
+  t: (source: string) => string,
+): string {
+  const key = PLAYBOOK_STAGE_TITLE_KEYS[stageId];
+  if (key) {
+    return t(key);
+  }
+  return t(playbookStageTitle(stageId, definition));
+}
+
 /** Display name of one playbook, falling back to a readable id. */
 export function playbookDisplayName(
   playbookId: string,

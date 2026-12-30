@@ -33,6 +33,11 @@ import { PreviewCard } from "@/components/ui/preview-card";
 import { type Translate, useT } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import type { ActivePluginCommand } from "../plugins";
+import {
+  workerCompactStatus,
+  workerDisplayHandle,
+  workerWaitingDecision,
+} from "./AgentTeamWorkerRow";
 import { agentTeamStatusMeta, shortAgentTeamModel } from "./agent-team-runs";
 import {
   ThreadActionsMenu,
@@ -1066,8 +1071,10 @@ export function ThreadRow({
                     </span>
                     <span className="shrink-0 text-[10px] font-medium text-muted-foreground/70 tabular-nums">
                       {[
-                        modelLabel?.trim() ||
-                          providerDisplayName(thread.provider),
+                        thread.team_mode === "orchestrator"
+                          ? "Orchestrator"
+                          : modelLabel?.trim() ||
+                            providerDisplayName(thread.provider),
                         activity,
                       ]
                         .filter(Boolean)
@@ -1076,26 +1083,20 @@ export function ThreadRow({
                   </span>
                   {agentTeamWorkers.map((run) => {
                     const runStatus = agentTeamStatusMeta(run.status);
+                    const waiting = workerWaitingDecision(run);
                     const runTitle =
                       run.title.trim() ||
                       run.agent_id ||
                       providerDisplayName(run.provider);
-                    const runTime =
-                      run.finished_at ?? run.started_at ?? run.created_at;
-                    const runActivity =
-                      runTime < MIN_ACTIVITY_MS
-                        ? ""
-                        : formatRelativeActivity(runTime, nowMs, t);
-                    const runModel = shortAgentTeamModel(run.model);
-                    const meta = [runModel, runActivity]
-                      .filter(Boolean)
-                      .join(" · ");
+                    const handle = workerDisplayHandle(run);
+                    const meta = workerCompactStatus(run, t);
                     return (
                       <button
                         key={run.worker_id}
                         type="button"
                         data-agent-team-agent-line={run.worker_id}
                         data-agent-team-worker-id={run.worker_id}
+                        data-agent-team-worker-status={run.status}
                         title={runTitle}
                         onClick={(event) => {
                           event.stopPropagation();
@@ -1105,7 +1106,10 @@ export function ThreadRow({
                             runTitle,
                           );
                         }}
-                        className="flex min-h-[18px] w-full cursor-pointer items-center gap-1.5 rounded-sm text-left text-[10.5px] leading-snug text-muted-foreground transition-colors hover:bg-foreground/[0.045] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
+                        className={cn(
+                          "flex min-h-[18px] w-full cursor-pointer items-center gap-1.5 rounded-sm text-left text-[10.5px] leading-snug text-muted-foreground transition-colors hover:bg-foreground/[0.045] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
+                          waiting && "text-warning",
+                        )}
                       >
                         <StatusIcon
                           kind={runStatus.kind}
@@ -1123,17 +1127,25 @@ export function ThreadRow({
                           providerId={run.provider}
                           className="size-3.5 shrink-0 text-foreground/75"
                         />
-                        <span className="min-w-0 flex-1 truncate text-[11px] font-medium text-foreground/85">
-                          {runTitle}
+                        <span
+                          className={cn(
+                            "min-w-0 flex-1 truncate font-mono text-[11px] font-medium",
+                            waiting ? "text-warning" : "text-foreground/85",
+                          )}
+                        >
+                          {handle}
                         </span>
-                        {meta ? (
-                          <span
-                            className="shrink-0 text-[10px] font-medium text-muted-foreground/70 tabular-nums"
-                            title={run.model}
-                          >
-                            {meta}
-                          </span>
-                        ) : null}
+                        <span
+                          className={cn(
+                            "shrink-0 text-[10px] font-medium tabular-nums",
+                            waiting
+                              ? "text-warning"
+                              : "text-muted-foreground/70",
+                          )}
+                          title={run.model}
+                        >
+                          {meta}
+                        </span>
                       </button>
                     );
                   })}

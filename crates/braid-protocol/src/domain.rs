@@ -73,6 +73,15 @@ wire_enum! {
 }
 
 wire_enum! {
+    /// Collaboration mode of one thread.
+    #[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
+    ThreadTeamMode {
+        Standard => "standard",
+        Orchestrator => "orchestrator",
+    }
+}
+
+wire_enum! {
     /// Persisted turn lifecycle state, including the first-class queued state.
     #[ts(export_to = "../../packages/protocol-ts/src/domain.d.ts")]
     TurnStatus {
@@ -463,6 +472,19 @@ pub struct Thread {
     /// Queued turns waiting behind the active run.
     #[serde(default)]
     pub queued_count: u32,
+    /// Collaboration mode of this thread; older peers omit it and read the fallback.
+    #[serde(default)]
+    #[ts(as = "Option<ThreadTeamMode>")]
+    #[ts(optional)]
+    pub team_mode: ThreadTeamMode,
+    /// Last completed turn id before a mid-discussion promotion into orchestrator mode.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub promoted_to_orchestrator_after_turn_id: Option<String>,
+    /// Number of completed discussion rounds recorded when the thread was promoted.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub promoted_discussion_rounds: Option<u32>,
 }
 
 /// Current context-window usage reported by an agent tool for the main session.
@@ -501,6 +523,7 @@ wire_enum! {
     DirectedWakeSource {
         BackgroundTask => "background_task",
         AgentTeamFeedback => "agent_team_feedback",
+        AgentTeamDecision => "agent_team_decision",
     }
 }
 
@@ -1737,7 +1760,7 @@ pub enum ServerEvent {
         timestamp_ms: i64,
     },
     AgentTeamWorkerUpdated {
-        worker: AgentTeamWorkerSummary,
+        worker: Box<AgentTeamWorkerSummary>,
     },
     AgentTeamWorkerItemAppended {
         item: AgentTeamWorkerItem,
@@ -1754,7 +1777,7 @@ pub enum ServerEvent {
         turn: AgentTeamWorkerTurn,
     },
     AgentTeamWorkerTurnDelta {
-        delta: AgentTeamWorkerTurnDelta,
+        delta: Box<AgentTeamWorkerTurnDelta>,
     },
     AgentTeamWorkerHotSnapshot {
         snapshot: AgentTeamWorkerHotSnapshot,
@@ -2034,7 +2057,7 @@ enum KnownServerEvent {
         timestamp_ms: i64,
     },
     AgentTeamWorkerUpdated {
-        worker: AgentTeamWorkerSummary,
+        worker: Box<AgentTeamWorkerSummary>,
     },
     AgentTeamWorkerItemAppended {
         item: AgentTeamWorkerItem,
@@ -2051,7 +2074,7 @@ enum KnownServerEvent {
         turn: AgentTeamWorkerTurn,
     },
     AgentTeamWorkerTurnDelta {
-        delta: AgentTeamWorkerTurnDelta,
+        delta: Box<AgentTeamWorkerTurnDelta>,
     },
     AgentTeamWorkerHotSnapshot {
         snapshot: AgentTeamWorkerHotSnapshot,

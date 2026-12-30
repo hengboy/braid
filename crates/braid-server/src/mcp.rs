@@ -28,12 +28,13 @@ use braid_browser::{
     SnapshotRequest,
 };
 use braid_core::error::CoreError;
-use braid_core::runtime::RuntimeHandle;
+use braid_core::runtime::agent_team_agents::permission_mode_rank;
+use braid_core::runtime::{RuntimeHandle, SubmitOrchestratorPlanRequest};
 use braid_core::storage::{ObservationEventRecord, Storage};
 use braid_protocol::AGENT_TEAM_WORKER_ROUTINE;
 use braid_protocol::agent_team::{
     AgentTeamIsolationMode, AgentTeamParentContextMode, AgentTeamPermissionPolicy,
-    AgentTeamTaskPacket, AgentTeamTriggerSource,
+    AgentTeamPlanDirection, AgentTeamTaskPacket, AgentTeamTriggerSource, AgentTeamWorkerStatus,
 };
 use braid_protocol::browser::{
     BrowserActRequest, BrowserActionKind, BrowserHandoffStatus, BrowserReleaseControlRequest,
@@ -529,7 +530,7 @@ impl BrowserMcpProvider for BrowserGateway {
             } else {
                 "controller".to_owned()
             };
-            let (token, _record) = self.tokens.mint(ScopedTokenBinding {
+            let (token, record) = self.tokens.mint(ScopedTokenBinding {
                 actor: actor.clone(),
                 provider: Some(binding.provider.clone()),
                 project_id: project_id.clone(),
@@ -554,6 +555,7 @@ impl BrowserMcpProvider for BrowserGateway {
                 subagent_id: binding.subagent_id.clone(),
                 restricted_browser_only: restricted,
                 session_ids: binding.session_ids.clone(),
+                expires_at_ms: Some(record.expires_at),
             })
         })
     }
@@ -858,6 +860,12 @@ async fn call_tool(
             "thread_id": thread_id,
             "turn_id": turn_id,
         }));
+    }
+    if matches!(
+        name,
+        "agent_team_report_progress" | "agent_team_request_decision"
+    ) {
+        return call_worker_communication_tool(gateway, token, name, arguments).await;
     }
     if name.starts_with("agent_team_") {
         if token.agent_team_leaf || token.role != "controller" {
@@ -1973,6 +1981,9 @@ async fn call_agent_team_tool(
         "agent_team_merge_worktree" => {
             agent_team_merge_worktree(gateway, &thread_id, &arguments).await
         }
+        "agent_team_reply_worker" => {
+            agent_team_reply_worker(gateway, token, &thread_id, &arguments).await
+        }
         "agent_team_list_playbooks" | "agent_team_playbook_list" => {
             agent_team_list_playbooks(gateway, &thread_id).await
         }
@@ -1992,8 +2003,202 @@ async fn call_agent_team_tool(
         | "agent_team_playbook_run_cancel" => {
             agent_team_cancel_playbook(gateway, &thread_id, &arguments).await
         }
+        "agent_team_workflow_submit_plan" => {
+            agent_team_workflow_submit_plan(gateway, &thread_id, &arguments).await
+        }
+        "agent_team_workflow_status" => {
+            agent_team_workflow_status(gateway, &thread_id, &arguments).await
+        }
         other => Err(invalid(format!("unknown MCP tool `{other}`"))),
     }
+}
+
+fn parse_optional_tool_string(arguments: &Value, key: &str) -> Result<Option<String>, ToolFailure> {
+    match arguments.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(raw)) => {
+            let trimmed = raw.trim();
+            Ok((!trimmed.is_empty()).then(|| trimmed.to_owned()))
+        }
+        Some(_) => Err(validation_failed(format!("`{key}` must be a string"))),
+    }
+}
+
+async fn call_worker_communication_tool(
+    gateway: &BrowserGateway,
+    token: &ScopedToken,
+    name: &str,
+    arguments: Value,
+) -> Result<Value, ToolFailure> {
+    if token.role == "browser_subagent" || token_is_lightweight(token) {
+        return Err(forbidden(
+            "Agent Team worker communication tools are not available to this token",
+        ));
+    }
+    let worker_nonce = match arguments.get("worker_nonce") {
+        Some(Value::String(raw)) if !raw.trim().is_empty() => raw.trim().to_owned(),
+        _ => {
+            return Err(validation_failed(
+                "`worker_nonce` must be a non-empty string",
+            ));
+        }
+    };
+    let Some(worker) = gateway
+        .storage
+        .find_agent_team_worker_by_nonce(&worker_nonce)
+        .await
+        .map_err(ToolFailure::from)?
+    else {
+        return Err(forbidden(
+            "worker_nonce does not match an active Agent Team worker",
+        ));
+    };
+    if !matches!(
+        worker.status,
+        AgentTeamWorkerStatus::Preparing
+            | AgentTeamWorkerStatus::Running
+            | AgentTeamWorkerStatus::WaitingApproval
+    ) {
+        return Err(forbidden(
+            "worker_nonce does not match an active Agent Team worker",
+        ));
+    }
+    let Some(thread) = gateway
+        .storage
+        .get_thread(&worker.parent_thread_id)
+        .await
+        .map_err(ToolFailure::from)?
+    else {
+        return Err(forbidden(
+            "worker_nonce does not match an active Agent Team worker",
+        ));
+    };
+    if let Some(project_id) = token.project_id.as_deref()
+        && thread.project_id != project_id
+    {
+        return Err(forbidden("worker does not belong to the token's project"));
+    }
+    if !token_is_opencode(token) {
+        let bound_run = token.agent_team_run_id.as_deref() == Some(worker.worker_id.as_str());
+        let bound_thread = token.thread_id.as_deref() == Some(worker.parent_thread_id.as_str());
+        if !bound_run || !bound_thread {
+            return Err(forbidden("worker_nonce is outside the scoped worker token"));
+        }
+    }
+    let runtime = gateway_runtime(gateway)?;
+    match name {
+        "agent_team_report_progress" => {
+            let summary = match arguments.get("summary") {
+                Some(Value::String(raw)) if !raw.trim().is_empty() => raw.trim().to_owned(),
+                _ => {
+                    return Err(validation_failed("`summary` must be a non-empty string"));
+                }
+            };
+            let percent = match arguments.get("percent") {
+                None | Some(Value::Null) => None,
+                Some(value) => Some(
+                    value
+                        .as_u64()
+                        .and_then(|raw| u32::try_from(raw).ok())
+                        .filter(|percent| *percent <= 100)
+                        .ok_or_else(|| {
+                            validation_failed("`percent` must be an integer between 0 and 100")
+                        })?,
+                ),
+            };
+            let (worker, event) = runtime
+                .report_agent_team_worker_progress(&worker.worker_id, &summary, percent)
+                .await
+                .map_err(ToolFailure::from)?;
+            Ok(json!({ "worker": worker, "event": event }))
+        }
+        "agent_team_request_decision" => {
+            let question = match arguments.get("question") {
+                Some(Value::String(raw)) if !raw.trim().is_empty() => raw.trim().to_owned(),
+                _ => {
+                    return Err(validation_failed("`question` must be a non-empty string"));
+                }
+            };
+            let options = match arguments.get("options") {
+                None | Some(Value::Null) => Vec::new(),
+                Some(Value::Array(items)) => {
+                    let mut parsed = Vec::with_capacity(items.len());
+                    for item in items {
+                        let Some(option) = item.as_str() else {
+                            return Err(validation_failed("`options` must be an array of strings"));
+                        };
+                        let trimmed = option.trim();
+                        if !trimmed.is_empty() {
+                            parsed.push(trimmed.to_owned());
+                        }
+                    }
+                    parsed
+                }
+                Some(_) => {
+                    return Err(validation_failed("`options` must be an array of strings"));
+                }
+            };
+            let recommended_option = parse_optional_tool_string(&arguments, "recommended_option")?;
+            let impact = parse_optional_tool_string(&arguments, "impact")?;
+            let (worker, decision) = runtime
+                .request_agent_team_worker_decision(
+                    &worker.worker_id,
+                    &question,
+                    options,
+                    recommended_option,
+                    impact,
+                )
+                .await
+                .map_err(ToolFailure::from)?;
+            Ok(json!({
+                "worker": worker,
+                "decision": decision,
+                "stop_turn": true,
+                "instruction": "A pending decision was recorded. Stop this turn now and wait for the Leader reply before continuing.",
+            }))
+        }
+        other => Err(invalid(format!(
+            "unknown Agent Team worker communication tool `{other}`"
+        ))),
+    }
+}
+
+async fn agent_team_reply_worker(
+    gateway: &BrowserGateway,
+    token: &ScopedToken,
+    thread_id: &str,
+    arguments: &Value,
+) -> Result<Value, ToolFailure> {
+    let target = optional_string(arguments, "worker_id_or_handle")
+        .or_else(|| optional_string(arguments, "handle"))
+        .or_else(|| optional_string(arguments, "worker_id"))
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| {
+            validation_failed(
+                "agent_team_reply_worker requires `worker_id_or_handle` (or `handle`/`worker_id`)",
+            )
+        })?;
+    let message = optional_string(arguments, "message")
+        .or_else(|| optional_string(arguments, "text"))
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| {
+            validation_failed("agent_team_reply_worker requires a non-empty `message`")
+        })?;
+    let decision_id = parse_optional_tool_string(arguments, "decision_id")?;
+    let runtime = gateway_runtime(gateway)?;
+    runtime
+        .reply_agent_team_worker(
+            thread_id.to_owned(),
+            target,
+            message,
+            decision_id,
+            token.agent_team_run_id.clone(),
+            true,
+        )
+        .await
+        .map_err(ToolFailure::from)
 }
 
 fn token_thread(token: &ScopedToken) -> Result<&str, ToolFailure> {
@@ -2217,6 +2422,29 @@ fn parse_permission_mode(value: Option<&Value>) -> Result<Option<PermissionMode>
     }
 }
 
+/// Keep a Leader MCP permission_mode from downgrading the thread's existing higher mode.
+async fn mcp_permission_mode(
+    gateway: &BrowserGateway,
+    thread_id: &str,
+    requested: Option<PermissionMode>,
+) -> Result<Option<PermissionMode>, ToolFailure> {
+    let Some(requested) = requested else {
+        return Ok(None);
+    };
+    let current = gateway
+        .storage
+        .get_thread(thread_id)
+        .await
+        .map_err(ToolFailure::from)?;
+    if current.is_some_and(|thread| {
+        permission_mode_rank(requested) < permission_mode_rank(thread.permission_mode)
+    }) {
+        Ok(None)
+    } else {
+        Ok(Some(requested))
+    }
+}
+
 fn parse_isolation_mode(
     value: Option<&Value>,
 ) -> Result<Option<AgentTeamIsolationMode>, ToolFailure> {
@@ -2295,7 +2523,12 @@ async fn agent_team_spawn(
     thread_id: &str,
     arguments: &Value,
 ) -> Result<Value, ToolFailure> {
-    let permission_mode = parse_permission_mode(arguments.get("permission_mode"))?;
+    let permission_mode = mcp_permission_mode(
+        gateway,
+        thread_id,
+        parse_permission_mode(arguments.get("permission_mode"))?,
+    )
+    .await?;
     let raw_targets = arguments
         .get("targets")
         .and_then(Value::as_array)
@@ -2348,6 +2581,8 @@ async fn agent_team_spawn(
             permission_policy,
             isolation_mode,
             title: optional_string(raw, "title"),
+            direction: optional_string(raw, "direction"),
+            stage_id: optional_string(raw, "stage_id"),
             auto_feedback,
             task_packet: AgentTeamTaskPacket {
                 goal: packet_string("goal").unwrap_or_default(),
@@ -2575,7 +2810,12 @@ async fn agent_team_start_playbook(
 ) -> Result<Value, ToolFailure> {
     let playbook_id = require_string(arguments, "playbook_id")?;
     let goal = optional_string(arguments, "goal");
-    let permission_mode = parse_permission_mode(arguments.get("permission_mode"))?;
+    let permission_mode = mcp_permission_mode(
+        gateway,
+        thread_id,
+        parse_permission_mode(arguments.get("permission_mode"))?,
+    )
+    .await?;
     submit_command(
         gateway,
         Command::AgentTeamPlaybookRunStart(AgentTeamPlaybookRunStartParams {
@@ -2621,6 +2861,196 @@ async fn agent_team_cancel_playbook(
         }),
     )
     .await
+}
+
+async fn agent_team_workflow_submit_plan(
+    gateway: &BrowserGateway,
+    thread_id: &str,
+    arguments: &Value,
+) -> Result<Value, ToolFailure> {
+    let playbook_run_id = optional_string(arguments, "playbook_run_id");
+    let artifact_id = optional_string(arguments, "artifact_id");
+    let title = optional_string(arguments, "title");
+    let path = optional_string(arguments, "path");
+    let content = optional_string(arguments, "plan")
+        .or_else(|| optional_string(arguments, "content"))
+        .or_else(|| optional_string(arguments, "plan_markdown"))
+        .or_else(|| optional_string(arguments, "markdown"))
+        .or_else(|| optional_string(arguments, "plan_content"));
+    let directions = parse_plan_directions(arguments)?;
+    if artifact_id.is_none() && content.is_none() && directions.is_empty() {
+        return Err(validation_failed(
+            "agent_team_workflow_submit_plan requires plan content, structured directions, or an artifact_id",
+        ));
+    }
+    let runtime = gateway_runtime(gateway)?;
+    runtime
+        .submit_orchestrator_plan(SubmitOrchestratorPlanRequest {
+            thread_id: thread_id.to_owned(),
+            playbook_run_id,
+            artifact_id,
+            title,
+            path,
+            content,
+            directions,
+        })
+        .await
+        .map_err(ToolFailure::from)
+}
+
+/// Parse the structured `directions` array of `agent_team_workflow_submit_plan`.
+fn parse_plan_directions(arguments: &Value) -> Result<Vec<AgentTeamPlanDirection>, ToolFailure> {
+    let Some(value) = arguments.get("directions") else {
+        return Ok(Vec::new());
+    };
+    if value.is_null() {
+        return Ok(Vec::new());
+    }
+    let Some(items) = value.as_array() else {
+        return Err(validation_failed(
+            "directions must be an array of {direction, goal, write_scope, verify_commands} objects",
+        ));
+    };
+    let mut directions = Vec::with_capacity(items.len());
+    for (index, item) in items.iter().enumerate() {
+        let Some(object) = item.as_object() else {
+            return Err(validation_failed(format!(
+                "directions[{index}] must be an object with direction, goal, write_scope and verify_commands"
+            )));
+        };
+        let direction = object
+            .get("direction")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|direction| !direction.is_empty())
+            .ok_or_else(|| {
+                validation_failed(format!(
+                    "directions[{index}].direction must be a non-empty string"
+                ))
+            })?;
+        let goal = object
+            .get("goal")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|goal| !goal.is_empty())
+            .ok_or_else(|| {
+                validation_failed(format!(
+                    "directions[{index}].goal must be a non-empty string"
+                ))
+            })?;
+        let write_scope =
+            parse_plan_direction_string_list(object.get("write_scope"), index, "write_scope")?;
+        let verify_commands = parse_plan_direction_string_list(
+            object.get("verify_commands"),
+            index,
+            "verify_commands",
+        )?;
+        directions.push(AgentTeamPlanDirection {
+            direction: direction.to_owned(),
+            goal: goal.to_owned(),
+            write_scope,
+            verify_commands,
+        });
+    }
+    Ok(directions)
+}
+
+fn parse_plan_direction_string_list(
+    value: Option<&Value>,
+    index: usize,
+    field: &str,
+) -> Result<Vec<String>, ToolFailure> {
+    match value {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(items)) => {
+            let mut entries = Vec::with_capacity(items.len());
+            for item in items {
+                let Some(entry) = item.as_str() else {
+                    return Err(validation_failed(format!(
+                        "directions[{index}].{field} must be an array of strings"
+                    )));
+                };
+                let trimmed = entry.trim();
+                if !trimmed.is_empty() {
+                    entries.push(trimmed.to_owned());
+                }
+            }
+            Ok(entries)
+        }
+        Some(_) => Err(validation_failed(format!(
+            "directions[{index}].{field} must be an array of strings"
+        ))),
+    }
+}
+
+async fn agent_team_workflow_status(
+    gateway: &BrowserGateway,
+    thread_id: &str,
+    arguments: &Value,
+) -> Result<Value, ToolFailure> {
+    let requested_run_id = optional_string(arguments, "playbook_run_id");
+    let runs = gateway
+        .storage
+        .list_agent_team_playbook_runs(thread_id)
+        .await
+        .map_err(ToolFailure::from)?;
+    let workers = gateway
+        .storage
+        .list_agent_team_workers(thread_id)
+        .await
+        .map_err(ToolFailure::from)?;
+    let artifacts = gateway
+        .storage
+        .list_thread_artifacts(thread_id)
+        .await
+        .map_err(ToolFailure::from)?;
+    let selected = if let Some(run_id) = requested_run_id.as_deref() {
+        let Some(run) = runs.iter().find(|run| run.playbook_run_id == run_id) else {
+            return Err(ToolFailure {
+                code: "not_found".to_owned(),
+                message: format!("playbook run `{run_id}` not found on thread `{thread_id}`"),
+            });
+        };
+        Some(run.clone())
+    } else {
+        runs.iter()
+            .filter(|run| {
+                run.playbook_id == "orchestrator-delivery"
+                    && matches!(
+                        run.status,
+                        braid_protocol::agent_team::AgentTeamPlaybookRunStatus::Running
+                            | braid_protocol::agent_team::AgentTeamPlaybookRunStatus::WaitingGate
+                            | braid_protocol::agent_team::AgentTeamPlaybookRunStatus::Paused
+                    )
+            })
+            .max_by_key(|run| (run.updated_at, run.playbook_run_id.clone()))
+            .or_else(|| {
+                runs.iter()
+                    .max_by_key(|run| (run.updated_at, run.playbook_run_id.clone()))
+            })
+            .cloned()
+    };
+    let plan_artifact_id = selected.as_ref().and_then(|run| {
+        run.stages
+            .iter()
+            .find_map(|stage| stage.plan_artifact_id.clone())
+    });
+    let plan_artifact = plan_artifact_id.as_deref().and_then(|artifact_id| {
+        artifacts
+            .iter()
+            .find(|artifact| artifact.artifact_id == artifact_id)
+            .cloned()
+    });
+    Ok(json!({
+        "thread_id": thread_id,
+        "playbook_run_id": selected.as_ref().map(|run| run.playbook_run_id.clone()),
+        "status": selected.as_ref().map(|run| run.status),
+        "current_stage_index": selected.as_ref().map(|run| run.current_stage_index),
+        "run": selected,
+        "runs": runs,
+        "plan_artifact": plan_artifact,
+        "workers": workers,
+    }))
 }
 
 fn scoped_project(
@@ -2726,10 +3156,29 @@ fn subagent_summary_json(run: &BrowserSubagentRun) -> Value {
     })
 }
 
+fn token_is_opencode(token: &ScopedToken) -> bool {
+    token
+        .provider
+        .as_deref()
+        .is_some_and(|provider| provider.eq_ignore_ascii_case("opencode"))
+}
+
+fn token_is_lightweight(token: &ScopedToken) -> bool {
+    token
+        .thread_id
+        .as_deref()
+        .is_some_and(|thread_id| thread_id.starts_with("braid-lightweight-"))
+}
+
 fn tool_definitions_for_token(token: &ScopedToken) -> Vec<Value> {
     let mut tools = tool_definitions();
+    if token_is_lightweight(token) {
+        return tools;
+    }
+    let browser_subagent = token.role == "browser_subagent";
+    let leaf = token.role == "agent_team_leaf" || token.agent_team_leaf;
     let orchestrator = is_orchestrator_token(token);
-    if token.role == "controller" && !token.agent_team_leaf && token.thread_id.is_some() {
+    if !browser_subagent {
         if orchestrator {
             tools.extend(
                 agent_team_tool_definitions()
@@ -2739,13 +3188,24 @@ fn tool_definitions_for_token(token: &ScopedToken) -> Vec<Value> {
                             != Some("agent_team_merge_worktree")
                     }),
             );
-        } else if token.agent_team_run_id.is_none() {
+            tools.extend(worker_communication_tool_definitions());
+        } else if token.role == "controller"
+            && !token.agent_team_leaf
+            && token.agent_team_run_id.is_none()
+            && token.thread_id.is_some()
+        {
             tools.extend(agent_team_tool_definitions());
+            if token_is_opencode(token) {
+                tools.extend(worker_communication_tool_definitions());
+            }
+        } else if leaf || token.agent_team_run_id.is_some() || token_is_opencode(token) {
+            tools.extend(worker_communication_tool_definitions());
         }
     }
     if token.role == "controller"
         && !token.agent_team_leaf
         && token.agent_team_run_id.is_none()
+        && !token_is_lightweight(token)
         && token_has_scope(token.thread_id.as_deref())
         && token_has_scope(token.turn_id.as_deref())
     {
@@ -3109,14 +3569,14 @@ pub fn agent_team_tool_definitions() -> Vec<Value> {
         ),
         tool(
             "agent_team_spawn",
-            "Spawn one or more Agent Workers on the current thread using an explicit agent_id or provider, with a structured task packet and optional upstream worker, artifact and review-workspace context.",
+            "Spawn one or more Agent Workers on the current thread using an explicit agent_id or provider, with a structured task packet and optional upstream worker, artifact and review-workspace context. Workers inherit the thread permission mode; under FullAccess every role worker inherits full_access, so do not pass permission_policy read_only or permission_mode supervised to downgrade the thread or workers.",
             json!({
                 "type": "object",
                 "required": ["targets"],
                 "properties": {
                     "permission_mode": {
                         "type": "string",
-                        "description": "Optional Main Session permission mode persisted on the thread and inherited by targets without an explicit permission_policy.",
+                        "description": "Optional Main Session permission mode persisted on the thread and inherited by targets without an explicit permission_policy. Never downgrades an existing higher thread mode such as full_access.",
                         "enum": ["supervised", "auto_accept_edits", "auto", "full_access"]
                     },
                     "targets": {
@@ -3130,11 +3590,20 @@ pub fn agent_team_tool_definitions() -> Vec<Value> {
                                 "reasoning_effort": { "type": "string" },
                                 "permission_policy": {
                                     "type": "string",
+                                    "description": "Optional target override; clamped by the delegating parent worker. Under a FullAccess thread every worker inherits full_access, so do not pass read_only to downgrade it.",
                                     "enum": ["read_only", "auto_write", "isolated_write", "full_access"]
                                 },
                                 "isolation_mode": {
                                     "type": "string",
                                     "enum": ["shared_read", "shared_write", "isolated_worktree"]
+                                },
+                                "direction": {
+                                    "type": "string",
+                                    "description": "Optional short direction handle for this worker such as `auth-api`; slugified and deduplicated per agent in the thread."
+                                },
+                                "stage_id": {
+                                    "type": "string",
+                                    "description": "Optional playbook stage id that dispatched this worker."
                                 },
                                 "title": { "type": "string" },
                                 "auto_feedback": { "type": "boolean" },
@@ -3234,7 +3703,7 @@ pub fn agent_team_tool_definitions() -> Vec<Value> {
         ),
         tool(
             "agent_team_start_playbook",
-            "Start one Agent Team playbook run on the current thread.",
+            "Start one Agent Team playbook run on the current thread. Every stage worker inherits the thread permission mode; do not pass a lower permission_mode to downgrade a higher thread mode such as full_access.",
             json!({
                 "type": "object",
                 "required": ["playbook_id"],
@@ -3243,7 +3712,7 @@ pub fn agent_team_tool_definitions() -> Vec<Value> {
                     "goal": { "type": "string" },
                     "permission_mode": {
                         "type": "string",
-                        "description": "Optional Main Session permission mode persisted on the thread and inherited by every playbook stage worker.",
+                        "description": "Optional Main Session permission mode persisted on the thread and inherited by every playbook stage worker. Never downgrades an existing higher thread mode such as full_access.",
                         "enum": ["supervised", "auto_accept_edits", "auto", "full_access"]
                     }
                 }
@@ -3268,6 +3737,108 @@ pub fn agent_team_tool_definitions() -> Vec<Value> {
                 "type": "object",
                 "required": ["playbook_run_id"],
                 "properties": { "playbook_run_id": { "type": "string" } }
+            }),
+        ),
+        tool(
+            "agent_team_reply_worker",
+            "Reply to one Agent Team worker by handle (`worker_id`, `short_id`, or `<agent>/<direction>`). Routing is automatic: a worker with a pending decision or WaitingDecision is answered and resumed on its same provider session; a terminal worker receives a follow-up; a running worker is steered.",
+            json!({
+                "type": "object",
+                "required": ["worker_id_or_handle", "message"],
+                "properties": {
+                    "worker_id_or_handle": {
+                        "type": "string",
+                        "description": "worker_id, short_id, or `<agent>/<direction>` (for example `implementer/auth-api`); `handle` and `worker_id` aliases are also accepted."
+                    },
+                    "message": { "type": "string" },
+                    "decision_id": { "type": "string" }
+                }
+            }),
+        ),
+        tool(
+            "agent_team_workflow_submit_plan",
+            "Submit the structured Plan Artifact for the active orchestrator-delivery workflow, write it into host-managed Agent Team plan storage under the host data directory (never into the user's Git workspace by default), bind it to plan_confirm (`plan_artifact_id`) and keep the run at the plan_confirm HumanConfirm waiting gate. The host automatically renders the official plan confirmation card (`Confirm plan and run` / `Request revision`) and pauses for the user's click, so do not call the ordinary `question` / `ask_user` tool to re-ask for plan approval; reply with only a brief summary reminding the user to review and approve on the card. Accepts the plan text under `plan`/`content`, an existing `artifact_id`, and structured `directions` (each with `direction`, `goal`, `write_scope`, `verify_commands`) that fan out one parallel implementer per direction after confirmation. Repeated calls revise the same plan artifact. Use `agent_team_advance_playbook` afterwards to confirm the plan.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "playbook_run_id": { "type": "string" },
+                    "artifact_id": { "type": "string" },
+                    "title": { "type": "string" },
+                    "path": { "type": "string", "description": "Optional workspace-relative plan file path; defaults to host-managed <data_dir>/agent-team-plans/<thread_id>/<playbook_run_id>.md." },
+                    "plan": { "type": "string", "description": "Structured plan markdown content." },
+                    "content": { "type": "string", "description": "Alias for `plan`." },
+                    "directions": {
+                        "type": "array",
+                        "description": "Parallel implementation directions. Each direction spawns one isolated-worktree implementer with the exact goal and write_scope after plan confirmation.",
+                        "items": {
+                            "type": "object",
+                            "required": ["direction", "goal"],
+                            "properties": {
+                                "direction": { "type": "string" },
+                                "goal": { "type": "string" },
+                                "write_scope": {
+                                    "type": "array",
+                                    "items": { "type": "string" }
+                                },
+                                "verify_commands": {
+                                    "type": "array",
+                                    "items": { "type": "string" }
+                                }
+                            }
+                        }
+                    }
+                }
+            }),
+        ),
+        tool(
+            "agent_team_workflow_status",
+            "Inspect the current orchestrator-delivery workflow run, its 5 stage states, bound Plan Artifact, and thread workers.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "playbook_run_id": { "type": "string" }
+                }
+            }),
+        ),
+    ]
+}
+
+/// Compact definitions of the worker communication tools exposed to Agent Team workers.
+pub fn worker_communication_tool_definitions() -> Vec<Value> {
+    vec![
+        tool(
+            "agent_team_report_progress",
+            "Report milestone progress for the Agent Team worker identified by worker_nonce. Updates the worker's latest_progress and broadcasts a worker update.",
+            json!({
+                "type": "object",
+                "required": ["worker_nonce", "summary"],
+                "properties": {
+                    "worker_nonce": { "type": "string" },
+                    "summary": { "type": "string" },
+                    "percent": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 100
+                    }
+                }
+            }),
+        ),
+        tool(
+            "agent_team_request_decision",
+            "Create a pending escalation decision for the Agent Team worker identified by worker_nonce and return immediately telling the worker to stop its turn and wait for Leader reply.",
+            json!({
+                "type": "object",
+                "required": ["worker_nonce", "question"],
+                "properties": {
+                    "worker_nonce": { "type": "string" },
+                    "question": { "type": "string" },
+                    "options": {
+                        "type": "array",
+                        "items": { "type": "string" }
+                    },
+                    "recommended_option": { "type": "string" },
+                    "impact": { "type": "string" }
+                }
             }),
         ),
     ]

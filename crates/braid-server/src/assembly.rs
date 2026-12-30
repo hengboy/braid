@@ -729,6 +729,17 @@ pub async fn open_host_state(data_dir: &Path) -> Result<OpenedHostState, HostSta
     })
     .await
     .map_err(HostStateError::Database)?;
+    // The hidden "No Project" space is ensured at startup so a real host answers
+    // `GET /api/no-project` with 200 on the web client's first load instead of 404. A failure
+    // here (for example a registered project already occupying the `loose` root) must not keep
+    // the host from starting; the route still reports 404 until a later POST ensures it.
+    if let Err(error) = storage.ensure_no_project_space().await {
+        tracing::warn!(
+            %error,
+            data_dir = %data_dir.display(),
+            "ensuring the hidden No Project space at startup failed"
+        );
+    }
     let pairing = PairingStore::new(data_dir.join("pairing_codes.json"));
     let blobs = BlobStore::new(data_dir.join("blobs"));
     let mut identity = HostIdentity::load_or_create(&data_dir.join("host.json"))

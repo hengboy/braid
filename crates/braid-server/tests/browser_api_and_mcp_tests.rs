@@ -1680,6 +1680,7 @@ fn five_harness_mcp_configuration_builders() {
         subagent_id: None,
         restricted_browser_only: false,
         session_ids: Vec::new(),
+        expires_at_ms: None,
     };
 
     // 1. Claude Code: --mcp-config JSON file, token only in the server env map.
