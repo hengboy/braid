@@ -1029,6 +1029,10 @@ export function VirtualTimeline({
     liveQuestionActivities,
     livePendingQuestions,
   ]);
+  const firstTurnRowIndex = useMemo(
+    () => rows.findIndex((row) => row.type === "turn"),
+    [rows],
+  );
   const hotRow = useMemo(
     () =>
       buildHotRow(
@@ -1496,7 +1500,7 @@ export function VirtualTimeline({
     }
   };
 
-  const renderTurn = (row: TurnRow) => {
+  const renderTurn = (row: TurnRow, isFirstTurn = false) => {
     const turn = row.turn;
     const isLiveTurn = isTurnLive(turn, hot);
     const turnAttachments = turn.user_message.attachments
@@ -1585,7 +1589,15 @@ export function VirtualTimeline({
         seq: current.seq + 1,
       }));
     return (
-      <div data-turn-id={turn.turn_id} className="flex flex-col gap-3 py-3">
+      <div
+        data-turn-id={turn.turn_id}
+        className={cn(
+          "flex flex-col gap-3 py-3",
+          // Keep the first prompt off the top bar while preserving the 24px
+          // inter-turn rhythm (12px bottom + 12px top below).
+          isFirstTurn && "pt-6",
+        )}
+      >
         {turn.origin === "background_wake" ? null : (
           <div data-prompt-turn-id={turn.turn_id} className="flex flex-col">
             {turn.origin === "directed_wake" ||
@@ -1693,7 +1705,7 @@ export function VirtualTimeline({
     );
   };
 
-  const renderRow = (row: TimelineRow) => {
+  const renderRow = (row: TimelineRow, isFirstTurn: boolean) => {
     if (row.type === "agent_team") {
       return (
         <div className="py-1">
@@ -1714,7 +1726,7 @@ export function VirtualTimeline({
       );
     }
     if (row.type === "turn") {
-      return renderTurn(row);
+      return renderTurn(row, isFirstTurn);
     }
     if (row.type === "activity") {
       return <div className="py-1">{renderActivity(row.activity)}</div>;
@@ -1918,7 +1930,7 @@ export function VirtualTimeline({
                     className="absolute top-0 left-0 w-full"
                     style={{ transform: `translateY(${item.start}px)` }}
                   >
-                    {renderRow(row)}
+                    {renderRow(row, item.index === firstTurnRowIndex)}
                   </div>
                 );
               })}

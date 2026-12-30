@@ -302,6 +302,43 @@ describe("user message composer annotations", () => {
 });
 
 describe("session detail timeline redesign", () => {
+  it("keeps the first user prompt clear of the timeline top edge", () => {
+    const earlyActivity: Activity = {
+      activity_id: "act-early",
+      thread_id: "thread-1",
+      turn_id: null,
+      kind: "system",
+      summary: "Workspace ready",
+      payload: null,
+      created_at: 1_699_999_999_000,
+    };
+    const { container } = render(
+      <VirtualTimeline
+        turns={[
+          makeTurn({
+            turn_id: "turn-first",
+            user_message: { text: "First prompt", attachments: [] },
+          }),
+          makeTurn({
+            turn_id: "turn-second",
+            ordinal: 2,
+            user_message: { text: "Second prompt", attachments: [] },
+          }),
+        ]}
+        activities={[earlyActivity]}
+      />,
+    );
+
+    const turns = container.querySelectorAll("[data-turn-id]");
+    expect(turns).toHaveLength(2);
+    expect(turns[0]).toHaveClass("pt-6");
+    expect(
+      turns[0]?.querySelector('[data-message-author="user"]'),
+    ).not.toBeNull();
+    expect(turns[1]).toHaveClass("py-3");
+    expect(turns[1]).not.toHaveClass("pt-6");
+  });
+
   it("renders separate Brain thinking rows per reasoning item and expandable Q&A + delegation rows", async () => {
     const user = userEvent.setup();
     const onOpenSubagent = vi.fn();
