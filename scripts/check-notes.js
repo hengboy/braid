@@ -241,6 +241,10 @@ function main(argv) {
         lifecycleFound = true;
     }
   } catch (error) {
+    if (error?.code === "ENOENT") {
+      console.log("notes-pairing: skipped (.ai-workflow/notes not present)");
+      return 0;
+    }
     console.error(`notes-pairing: ${messageOf(error)}`);
     return 1;
   }

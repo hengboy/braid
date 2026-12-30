@@ -133,6 +133,33 @@ test("a MEMORY.md without docs links reports no broken link", () => {
   );
 });
 
+test("an omitted optional architecture note is skipped when tracked documents are complete", () => {
+  const documents = completeDocuments();
+  delete documents.architectureNote;
+  const result = checkDocumentationSurface(documents);
+  assert.equal(result.ok, true);
+  assert.deepEqual(result.missing, []);
+});
+
+test("an explicitly undefined optional architecture note is skipped when tracked documents are complete", () => {
+  const result = checkDocumentationSurface({
+    ...completeDocuments(),
+    architectureNote: undefined,
+  });
+  assert.equal(result.ok, true);
+  assert.deepEqual(result.missing, []);
+});
+
+test("skipping the optional architecture note still reports missing tracked needles", () => {
+  const documents = completeDocuments();
+  delete documents.architectureNote;
+  documents.memory = `Run ${FULL_ENTRY} here.\n`;
+  const result = checkDocumentationSurface(documents);
+  assert.equal(result.ok, false);
+  assertSingleMissing(result, MEMORY, FAST_ENTRY);
+  assert.equal(result.missing.length, 1);
+});
+
 test("empty documents report every required needle for their document", () => {
   const result = checkDocumentationSurface({
     memory: "",
