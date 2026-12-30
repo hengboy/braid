@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -115,6 +116,17 @@ test("a note without a Chinese sibling is reported", () => {
   );
 });
 
+const CHECK_NOTES_SCRIPT = path.resolve(
+  import.meta.dirname,
+  "../../scripts/check-notes.js",
+);
+
+function runCheckNotes(root) {
+  return spawnSync(process.execPath, [CHECK_NOTES_SCRIPT, "--root", root], {
+    encoding: "utf8",
+  });
+}
+
 test("a translation without an English body is reported as an orphan side", () => {
   withTempProject(
     {
@@ -133,4 +145,24 @@ test("a translation without an English body is reported as an orphan side", () =
       );
     },
   );
+});
+
+test("a missing .ai-workflow/notes directory is skipped", () => {
+  withTempProject({}, (root) => {
+    const result = runCheckNotes(root);
+    assert.equal(result.status, 0);
+    assert.match(
+      result.stdout,
+      /notes-pairing: skipped \(\.ai-workflow\/notes not present\)/,
+    );
+  });
+});
+
+test("an existing .ai-workflow/notes directory without a lifecycle directory still fails", () => {
+  withTempProject({}, (root) => {
+    fs.mkdirSync(path.join(root, ".ai-workflow", "notes"), { recursive: true });
+    const result = runCheckNotes(root);
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /has no lifecycle directory/);
+  });
 });

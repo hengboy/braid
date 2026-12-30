@@ -35,7 +35,9 @@ const DOCUMENTS = [
   { key: "memory", file: MEMORY },
   { key: "readme", file: README },
   { key: "readmeZh", file: README_ZH },
-  { key: "architectureNote", file: ARCHITECTURE_NOTE },
+  // Lives under the gitignored .ai-workflow tree, so fresh clones and isolated
+  // worktrees may not have it; an existing copy is still checked strictly.
+  { key: "architectureNote", file: ARCHITECTURE_NOTE, optional: true },
 ];
 
 const REQUIREMENTS = [
@@ -81,9 +83,21 @@ export function findDuplicatedBaselines(memoryText) {
   return matches;
 }
 
+function isOptionalDocument(key) {
+  return DOCUMENTS.some(
+    (entry) => entry.key === key && entry.optional === true,
+  );
+}
+
 export function checkDocumentationSurface(documents = {}) {
   const missing = [];
   for (const requirement of REQUIREMENTS) {
+    if (
+      isOptionalDocument(requirement.key) &&
+      documents[requirement.key] === undefined
+    ) {
+      continue;
+    }
     const text = documents[requirement.key];
     const content = typeof text === "string" ? text : "";
     for (const needle of requirement.needles) {
@@ -125,6 +139,7 @@ function main() {
   const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
   const documents = {};
   const unreadable = [];
+  let skippedOptional = 0;
   for (const entry of DOCUMENTS) {
     try {
       documents[entry.key] = fs.readFileSync(
@@ -132,9 +147,15 @@ function main() {
         "utf8",
       );
     } catch (error) {
+      const code =
+        error instanceof Error && error.code ? error.code : "unknown";
+      if (entry.optional === true && code === "ENOENT") {
+        skippedOptional += 1;
+        continue;
+      }
       unreadable.push({
         document: entry.file,
-        code: error instanceof Error && error.code ? error.code : "unknown",
+        code,
       });
     }
   }
@@ -159,10 +180,18 @@ function main() {
     console.log(`check-docs: ${MEMORY} links a missing "${document}"`);
   }
 
-  const needles = REQUIREMENTS.reduce(
-    (total, requirement) => total + requirement.needles.length,
-    0,
-  );
+  let checkedDocuments = 0;
+  let needles = 0;
+  for (const requirement of REQUIREMENTS) {
+    if (
+      isOptionalDocument(requirement.key) &&
+      documents[requirement.key] === undefined
+    ) {
+      continue;
+    }
+    checkedDocuments += 1;
+    needles += requirement.needles.length;
+  }
   if (
     unreadable.length > 0 ||
     !result.ok ||
@@ -175,8 +204,10 @@ function main() {
     return 1;
   }
 
+  const optionalSuffix =
+    skippedOptional > 0 ? `, ${skippedOptional} optional missing` : "";
   console.log(
-    `check-docs: OK (${DOCUMENTS.length} documents, ${needles} needles)`,
+    `check-docs: OK (${checkedDocuments} documents, ${needles} needles${optionalSuffix})`,
   );
   return 0;
 }

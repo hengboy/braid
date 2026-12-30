@@ -14,6 +14,7 @@ import { describe, expect, it, vi } from "vitest";
 import {
   AgentTeamBatchCard,
   AgentTeamDeliveryCard,
+  groupAgentTeamWorkers,
   leaderAutonomousEvents,
   mergedWriteDirectionCount,
 } from "../features/thread/AgentTeamBatchCard";
@@ -1259,6 +1260,158 @@ describe("Agent Team orchestrator UI", () => {
     expect(screen.getByTestId("agent-team-delivery-card")).toHaveTextContent(
       "Merged 1 direction and passed verification",
     );
+  });
+
+  it("groups direct delegations by created_at while playbook batches keep their stages and anchors", () => {
+    const batches = groupAgentTeamWorkers(
+      [
+        worker({
+          worker_id: "worker-d3",
+          short_id: "d3",
+          stage_id: undefined,
+          playbook_run_id: null,
+          created_at: 5_000,
+        }),
+        worker({
+          worker_id: "worker-pb-2",
+          short_id: "pb-2",
+          stage_id: "implement",
+          playbook_run_id: "prun-9",
+          created_at: 2_000,
+        }),
+        worker({
+          worker_id: "worker-d2",
+          short_id: "d2",
+          stage_id: undefined,
+          playbook_run_id: null,
+          created_at: 4_000,
+        }),
+        worker({
+          worker_id: "worker-pb-run",
+          short_id: "pb-run",
+          stage_id: undefined,
+          playbook_run_id: "prun-9",
+          created_at: 3_000,
+        }),
+        worker({
+          worker_id: "worker-d1",
+          short_id: "d1",
+          stage_id: undefined,
+          playbook_run_id: null,
+          created_at: 4_000,
+        }),
+        worker({
+          worker_id: "worker-pb-1",
+          short_id: "pb-1",
+          stage_id: "implement",
+          playbook_run_id: "prun-9",
+          created_at: 1_000,
+        }),
+      ],
+      undefined,
+      (source) => source,
+    );
+    expect(batches.map((batch) => batch.id)).toEqual([
+      "implement",
+      "prun-9",
+      "workers:4000",
+      "workers:5000",
+    ]);
+    expect(batches[0]?.workers.map((entry) => entry.worker_id)).toEqual([
+      "worker-pb-1",
+      "worker-pb-2",
+    ]);
+    expect(batches[1]?.workers.map((entry) => entry.worker_id)).toEqual([
+      "worker-pb-run",
+    ]);
+    expect(batches[2]?.title).toBe("Agent Workers");
+    expect(batches[2]?.workers.map((entry) => entry.worker_id)).toEqual([
+      "worker-d1",
+      "worker-d2",
+    ]);
+    expect(batches[3]?.workers.map((entry) => entry.worker_id)).toEqual([
+      "worker-d3",
+    ]);
+  });
+
+  it("anchors each direct delegation batch at its own delegation turn", () => {
+    render(
+      <VirtualTimeline
+        threadId={THREAD_ID}
+        turns={[
+          mainTurn({
+            turn_id: "turn-1",
+            origin: "delegation_record",
+            created_at: 1_000,
+            user_message: {
+              text: "[Agent Team delegation] @implementer First task | @reviewer Second task",
+              attachments: [],
+            },
+            assistant_message:
+              "Delegated to Agent Worker(s):\n- @worker:a-1 First task (implementer)\n- @worker:b-2 Second task (reviewer)",
+          }),
+          mainTurn({
+            turn_id: "turn-2",
+            ordinal: 2,
+            origin: "delegation_record",
+            created_at: 5_000,
+            user_message: {
+              text: "[Agent Team delegation] @implementer Later task",
+              attachments: [],
+            },
+            assistant_message:
+              "Delegated to Agent Worker(s):\n- @worker:c-3 Later task (implementer)",
+          }),
+        ]}
+        agentTeamWorkers={[
+          worker({
+            worker_id: "worker-a",
+            short_id: "a-1",
+            stage_id: undefined,
+            playbook_run_id: null,
+            created_at: 1_000,
+          }),
+          worker({
+            worker_id: "worker-b",
+            short_id: "b-2",
+            stage_id: undefined,
+            playbook_run_id: null,
+            created_at: 1_000,
+          }),
+          worker({
+            worker_id: "worker-c",
+            short_id: "c-3",
+            stage_id: undefined,
+            playbook_run_id: null,
+            created_at: 5_000,
+          }),
+        ]}
+      />,
+    );
+    const firstCard = document.querySelector(
+      '[data-agent-team-batch="workers:1000"]',
+    ) as HTMLElement;
+    const secondCard = document.querySelector(
+      '[data-agent-team-batch="workers:5000"]',
+    ) as HTMLElement;
+    expect(firstCard).not.toBeNull();
+    expect(secondCard).not.toBeNull();
+    expect(firstCard).toHaveTextContent("2 directions");
+    expect(secondCard).toHaveTextContent("1 direction");
+    const turn1 = document.querySelector(
+      '[data-turn-id="turn-1"]',
+    ) as HTMLElement;
+    const turn2 = document.querySelector(
+      '[data-turn-id="turn-2"]',
+    ) as HTMLElement;
+    const comesBefore = (first: HTMLElement, second: HTMLElement) =>
+      expect(
+        first.compareDocumentPosition(second) &
+          Node.DOCUMENT_POSITION_FOLLOWING,
+      ).toBeTruthy();
+    comesBefore(turn1, firstCard);
+    comesBefore(firstCard, turn2);
+    comesBefore(turn2, secondCard);
   });
 
   it("shows completed delivery subtitle without fabricated merged directions", () => {
