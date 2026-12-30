@@ -12,9 +12,9 @@ use braid_core::runtime::agent_team_agents::{
     BUILTIN_AGENT_SCOUT, DEFAULT_CUSTOM_AGENT_PROMPT, DEFAULT_IMPLEMENTER_PROMPT,
     DEFAULT_ORCHESTRATOR_PROMPT, DEFAULT_REVIEWER_PROMPT, DEFAULT_SCOUT_PROMPT,
     compose_effective_prompt, compose_effective_prompt_at_depth, host_guardrail_block,
-    host_guardrail_block_at_depth, is_builtin_agent, load_legacy_agent_profile,
-    preview_agent_prompt, public_agent_profile, resolve_effective_agent, resolve_effective_agents,
-    select_heterogeneous_provider, validate_agent_id,
+    host_guardrail_block_at_depth, host_guardrail_block_with_nonce_at_depth, is_builtin_agent,
+    load_legacy_agent_profile, preview_agent_prompt, public_agent_profile, resolve_effective_agent,
+    resolve_effective_agents, select_heterogeneous_provider, validate_agent_id,
 };
 use braid_core::runtime::{Runtime, RuntimeConfig, RuntimeHandle};
 use braid_core::storage::{AgentTeamAgentProfileRecord, Storage, StorageConfig};
@@ -524,6 +524,37 @@ fn heterogeneous_provider_selection_prefers_the_configured_default_model() {
     );
     assert_eq!(resolved.provider, "codex");
     assert_eq!(resolved.model, "gpt-6-luna");
+}
+
+#[test]
+fn prompts_and_guardrails_define_open_items_and_implementer_communication_tools() {
+    for prompt in [
+        DEFAULT_SCOUT_PROMPT,
+        DEFAULT_IMPLEMENTER_PROMPT,
+        DEFAULT_REVIEWER_PROMPT,
+        DEFAULT_ORCHESTRATOR_PROMPT,
+    ] {
+        assert!(prompt.contains("**Open items**"), "prompt: {prompt}");
+        assert!(prompt.contains("Summary"), "prompt: {prompt}");
+        assert!(prompt.contains("none"), "prompt: {prompt}");
+    }
+    assert!(DEFAULT_IMPLEMENTER_PROMPT.contains("agent_team_report_progress(worker_nonce"));
+    assert!(DEFAULT_IMPLEMENTER_PROMPT.contains("agent_team_request_decision(worker_nonce"));
+
+    let guardrails = host_guardrail_block_with_nonce_at_depth(
+        BUILTIN_AGENT_IMPLEMENTER,
+        AgentTeamPermissionPolicy::IsolatedWrite,
+        AgentTeamIsolationMode::IsolatedWorktree,
+        false,
+        0,
+        0,
+        Some("nonce-123"),
+    );
+    assert!(guardrails.contains("Report fields"));
+    assert!(guardrails.contains("Open items"));
+    assert!(guardrails.contains("none"));
+    assert!(guardrails.contains("agent_team_report_progress"));
+    assert!(guardrails.contains("agent_team_request_decision"));
 }
 
 #[test]

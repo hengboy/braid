@@ -555,6 +555,16 @@ fn status_indicates_gap_or_blocked(value: &str) -> bool {
     normalized.contains("gap") || normalized.contains("block")
 }
 
+/// Whether a worker report's `Open items` field still lists a real unresolved blocker or
+/// unverified gap.
+///
+/// Empty values and explicit `none`/`n/a`/`无` clear the field. When every item is explicitly
+/// marked as non-blocking (`out of scope`, `non-blocking`, `optional follow-up only`, `范围外`,
+/// `非阻塞`, `可选` and similar) and no real blocking or unverified keyword remains, the items do
+/// not downgrade a done or approved verdict. Non-blocking markers are stripped first so that
+/// `non-blocking` itself does not trigger the `blocking` keyword, while any remaining
+/// `blocker`/`blocking`/`blocked`/`missing`/`failed`/`unresolved`/`未运行`/`未验证` keyword still
+/// keeps the items unresolved even when a non-blocking marker is present.
 fn open_items_are_unresolved(value: &str) -> bool {
     let normalized = strip_inline_markdown(value)
         .trim()
@@ -579,6 +589,75 @@ fn open_items_are_unresolved(value: &str) -> bool {
         || normalized.starts_with("n/a")
         || normalized.starts_with('无')
     {
+        return false;
+    }
+
+    const NO_BLOCKER_PHRASES: &[&str] = &[
+        "no blocking items",
+        "no blocking item",
+        "no blockers",
+        "no blocker",
+        "no blocking",
+        "无阻塞",
+        "没有阻塞",
+    ];
+    const NON_BLOCKING_MARKERS: &[&str] = &[
+        "out of scope",
+        "out-of-scope",
+        "nonblocking",
+        "non-blocking",
+        "non blocking",
+        "not blocking",
+        "follow-up only",
+        "follow up only",
+        "followup only",
+        "optional",
+        "范围外",
+        "非阻塞",
+        "不阻塞",
+        "可选",
+        "非必需",
+    ];
+    const BLOCKING_KEYWORDS: &[&str] = &[
+        "blocker",
+        "blocking",
+        "blocked",
+        "missing",
+        "failed",
+        "fail",
+        "unresolved",
+        "unverified",
+        "not run",
+        "not tested",
+        "not verified",
+        "阻塞",
+        "缺失",
+        "失败",
+        "未验证",
+        "未运行",
+        "未测试",
+        "未完成",
+    ];
+
+    let mut stripped = normalized.clone();
+    for phrase in NO_BLOCKER_PHRASES {
+        stripped = stripped.replace(phrase, " ");
+    }
+    let had_no_blocker_phrase = stripped != normalized;
+    for marker in NON_BLOCKING_MARKERS {
+        stripped = stripped.replace(marker, " ");
+    }
+    if BLOCKING_KEYWORDS
+        .iter()
+        .any(|keyword| stripped.contains(keyword))
+    {
+        return true;
+    }
+    let had_non_blocking_marker = had_no_blocker_phrase
+        || NON_BLOCKING_MARKERS
+            .iter()
+            .any(|marker| normalized.contains(marker));
+    if had_non_blocking_marker {
         return false;
     }
     true
@@ -984,6 +1063,56 @@ mod tests {
             effective_agent_team_verdict(AgentTeamVerdict::Done, &[], alt, &tool_execution(0, 0),),
             AgentTeamVerdict::Done
         );
+    }
+
+    #[test]
+    fn non_blocking_open_items_keep_done_or_approved_verdict() {
+        for (verdict, status) in [
+            (AgentTeamVerdict::Done, "done"),
+            (AgentTeamVerdict::Approved, "approved"),
+        ] {
+            for open_items in [
+                "README not updated (out of scope, non-blocking)",
+                "Docs untouched (out-of-scope; optional follow-up only)",
+                "文档未更新（范围外，非阻塞）",
+                "no blocking items",
+                "no blockers",
+                "optional follow-up only",
+            ] {
+                let report = report(status, open_items);
+                assert_eq!(
+                    effective_agent_team_verdict(verdict, &[], &report, &tool_execution(0, 0)),
+                    verdict,
+                    "status `{status}` open items `{open_items}`"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn blocking_or_unverified_open_items_downgrade_even_with_non_blocking_marker() {
+        for open_items in [
+            "unit tests not run",
+            "missing migration",
+            "blocked by missing API key",
+            "missing migration (out of scope, non-blocking)",
+            "unit tests not run (optional)",
+            "no blockers; missing migration",
+            "未运行单元测试（可选）",
+            "缺失迁移（范围外，非阻塞）",
+        ] {
+            let report = report("done", open_items);
+            assert_eq!(
+                effective_agent_team_verdict(
+                    AgentTeamVerdict::Done,
+                    &[],
+                    &report,
+                    &tool_execution(0, 0),
+                ),
+                AgentTeamVerdict::Gap,
+                "open items `{open_items}`"
+            );
+        }
     }
 
     #[test]

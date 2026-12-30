@@ -343,6 +343,11 @@ export type ThreadWorkspaceProps = {
   agentTeamWorkerHotSnapshots?: Record<string, AgentTeamWorkerHotSnapshot>;
   /** Persisted thread artifacts of this thread. */
   threadArtifacts?: ThreadArtifact[];
+  /** Reads one persisted thread artifact's Markdown body for inline preview. */
+  onReadThreadArtifact?: (
+    threadId: string,
+    artifactId: string,
+  ) => Promise<string>;
   /** Persisted Agent Team playbook runs of this thread. */
   playbookRuns?: AgentTeamPlaybookRun[];
   /** Effective Agent Team agent profiles offered by the composer. */
@@ -721,6 +726,7 @@ export function ThreadWorkspace({
   agentTeamWorkerTurns = {},
   agentTeamWorkerHotSnapshots = {},
   threadArtifacts = [],
+  onReadThreadArtifact,
   playbookRuns = [],
   agentTeamAgents = [],
   agentTeamPlaybooks = [],
@@ -1390,7 +1396,7 @@ export function ThreadWorkspace({
     thread?.promoted_to_orchestrator_after_turn_id,
     thread?.promoted_discussion_rounds,
   ]);
-  const planArtifactName = useMemo(() => {
+  const planArtifact = useMemo(() => {
     const run =
       activePlaybookRun(playbookRuns) ??
       [...playbookRuns].sort(
@@ -1410,8 +1416,13 @@ export function ThreadWorkspace({
     const artifact = threadArtifacts.find(
       (entry) => entry.artifact_id === artifactId,
     );
-    return artifact ? artifactBaseName(artifact.path) : artifactId;
+    return {
+      name: artifact ? artifactBaseName(artifact.path) : artifactId,
+      path: artifact?.path ?? null,
+    };
   }, [playbookRuns, threadArtifacts]);
+  const planArtifactName = planArtifact?.name ?? null;
+  const planArtifactPath = planArtifact?.path ?? null;
 
   const orchestratorAgent =
     visibleAgentTeamAgents.find((agent) => agent.agent_id === "orchestrator") ??
@@ -1997,6 +2008,8 @@ export function ThreadWorkspace({
     playbooks: visibleAgentTeamPlaybooks,
     agentTeamPolicy: visibleAgentTeamPolicy,
     planArtifactName,
+    planArtifactPath,
+    onReadThreadArtifact,
     orchestratorHandoff,
     onRequestPlanRevision: requestPlanRevision,
     onFocusPendingQuestion: focusPendingQuestionPanel,

@@ -193,7 +193,7 @@ pub fn builtin_playbook_definitions() -> Vec<AgentTeamPlaybookDefinition> {
                 stage(
                     "implement",
                     "Implement",
-                    "Worker Feature/Delegate stage: dispatch parallel 1..N implementer directions, each in an isolated worktree with a frozen write_scope, host verify_commands and a structured done verdict.",
+                    "Worker Feature/Delegate stage: dispatch parallel 1..N implementer directions, each in an isolated worktree with a frozen write_scope, host verify_commands and a structured done verdict. Implementers call `agent_team_report_progress(worker_nonce, summary, percent?)` to report milestones and `agent_team_request_decision(worker_nonce, question, ...)` for business ambiguity or conflicting requirements instead of guessing.",
                     AgentTeamPlaybookGateKind::Automatic,
                     Some("implementer"),
                     Some("done"),

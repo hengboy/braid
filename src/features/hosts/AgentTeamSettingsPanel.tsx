@@ -164,6 +164,69 @@ function capitalize(value: string): string {
     : value;
 }
 
+type EffortMetadata = { supported: string[]; defaultEffort: string };
+
+function resolveEffortMetadata(
+  providers: readonly ProviderSummary[],
+  providerId: string,
+  modelId: string,
+): EffortMetadata | null {
+  const provider = providers.find(
+    (candidate) => candidate.provider_id === providerId.trim(),
+  );
+  if (!provider) {
+    return null;
+  }
+  const descriptor = provider.models.find(
+    (model) => model.model_id === modelId.trim(),
+  );
+  if (!descriptor) {
+    return null;
+  }
+  if (provider.capabilities.supports_reasoning_effort === false) {
+    return { supported: [], defaultEffort: "" };
+  }
+  const supported = descriptor.reasoning_efforts
+    .map((effort) => effort.trim())
+    .filter((effort) => effort.length > 0);
+  const rawDefault = descriptor.default_reasoning_effort?.trim() ?? "";
+  const defaultEffort =
+    rawDefault === ""
+      ? ""
+      : (supported.find(
+          (effort) => effort.toLowerCase() === rawDefault.toLowerCase(),
+        ) ?? "");
+  return { supported, defaultEffort };
+}
+
+function matchSupportedEffort(
+  metadata: EffortMetadata,
+  value: string,
+): string | null {
+  const trimmed = value.trim();
+  if (trimmed === "") {
+    return null;
+  }
+  const lowered = trimmed.toLowerCase();
+  return (
+    metadata.supported.find((effort) => effort.toLowerCase() === lowered) ??
+    null
+  );
+}
+
+function normalizeReasoningEffort(
+  providers: readonly ProviderSummary[],
+  providerId: string,
+  modelId: string,
+  current: string,
+): string {
+  const metadata = resolveEffortMetadata(providers, providerId, modelId);
+  if (!metadata) {
+    return current;
+  }
+  return matchSupportedEffort(metadata, current) ?? metadata.defaultEffort;
+}
+
 function gateLabel(gate: AgentTeamPlaybookGateKind): string {
   switch (gate) {
     case "automatic":
@@ -354,10 +417,22 @@ export function AgentTeamSettingsPanel({
   };
 
   const toggleRoleEditor = (agent: AgentTeamAgentProfile) => {
+    const baseDraft = draftFromAgent(agent);
     setEditor((current) =>
       current?.agent.agent_id === agent.agent_id
         ? null
-        : { agent, draft: draftFromAgent(agent) },
+        : {
+            agent,
+            draft: {
+              ...baseDraft,
+              reasoning_effort: normalizeReasoningEffort(
+                availableProviders,
+                baseDraft.provider,
+                baseDraft.model,
+                baseDraft.reasoning_effort,
+              ),
+            },
+          },
     );
   };
 
@@ -385,11 +460,17 @@ export function AgentTeamSettingsPanel({
       return;
     }
     const draft = current.draft;
+    const effectiveEffort = normalizeReasoningEffort(
+      availableProviders,
+      draft.provider,
+      draft.model,
+      draft.reasoning_effort,
+    );
     const input: AgentTeamAgentUpsertInput = {
       agent_id: agentId,
       provider: draft.provider.trim() || null,
       model: draft.model.trim() || null,
-      reasoning_effort: draft.reasoning_effort.trim() || null,
+      reasoning_effort: effectiveEffort.trim() || null,
       prefer_heterogeneous: draft.prefer_heterogeneous,
     };
     void mutate(async () => {
@@ -455,13 +536,25 @@ export function AgentTeamSettingsPanel({
       return null;
     }
     const draft = editor.draft;
-    const effortOptions: string[] = [...EFFORT_OPTIONS];
+    const effortMetadata = resolveEffortMetadata(
+      availableProviders,
+      draft.provider,
+      draft.model,
+    );
+    const effortOptions: string[] = effortMetadata
+      ? [...effortMetadata.supported]
+      : [...EFFORT_OPTIONS];
     if (
+      !effortMetadata &&
       draft.reasoning_effort &&
       !effortOptions.includes(draft.reasoning_effort)
     ) {
       effortOptions.unshift(draft.reasoning_effort);
     }
+    const displayedEffort = effortMetadata
+      ? (matchSupportedEffort(effortMetadata, draft.reasoning_effort) ??
+        effortMetadata.defaultEffort)
+      : draft.reasoning_effort;
     return (
       <section
         aria-label={t("Edit @{id}", { id: agent.agent_id })}
@@ -481,12 +574,16 @@ export function AgentTeamSettingsPanel({
                   (candidate) => candidate.provider_id === providerId,
                 );
                 const firstModel = provider?.models[0];
+                const modelId = firstModel?.model_id ?? draft.model;
                 updateDraft({
                   provider: providerId,
-                  model: firstModel?.model_id ?? draft.model,
-                  reasoning_effort:
-                    firstModel?.default_reasoning_effort ??
+                  model: modelId,
+                  reasoning_effort: normalizeReasoningEffort(
+                    availableProviders,
+                    providerId,
+                    modelId,
                     draft.reasoning_effort,
+                  ),
                 });
               }}
             >
@@ -505,14 +602,14 @@ export function AgentTeamSettingsPanel({
               value={draft.model}
               onChange={(event) => {
                 const modelId = event.target.value;
-                const descriptor = availableProviders
-                  .find((candidate) => candidate.provider_id === draft.provider)
-                  ?.models.find((model) => model.model_id === modelId);
                 updateDraft({
                   model: modelId,
-                  reasoning_effort:
-                    descriptor?.default_reasoning_effort ??
+                  reasoning_effort: normalizeReasoningEffort(
+                    availableProviders,
+                    draft.provider,
+                    modelId,
                     draft.reasoning_effort,
+                  ),
                 });
               }}
             >
@@ -528,12 +625,12 @@ export function AgentTeamSettingsPanel({
             <select
               aria-label={t("Reasoning effort")}
               className={SELECT_CLASS}
-              value={draft.reasoning_effort}
+              value={displayedEffort}
               onChange={(event) =>
                 updateDraft({ reasoning_effort: event.target.value })
               }
             >
-              {draft.reasoning_effort === "" ? (
+              {displayedEffort === "" ? (
                 <option value="">{t("Default")}</option>
               ) : null}
               {effortOptions.map((effort) => (

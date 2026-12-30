@@ -59,12 +59,19 @@ function provider(
   };
 }
 
-function model(modelId: string, label: string) {
+function model(
+  modelId: string,
+  label: string,
+  overrides: Partial<
+    HostDescriptor["available_providers"][number]["models"][number]
+  > = {},
+) {
   return {
     model_id: modelId,
     display_name: label,
     reasoning_efforts: ["low", "medium", "high", "xhigh"],
     default_reasoning_effort: "medium",
+    ...overrides,
   };
 }
 
@@ -248,6 +255,7 @@ function renderComposer(
   overrides: {
     teamMode?: ThreadTeamMode;
     thread?: Thread;
+    descriptor?: HostDescriptor;
     agentTeamAgents?: readonly AgentTeamAgentProfile[];
     agentTeamWorkers?: readonly AgentTeamWorkerSummary[];
     onTeamModeChange?: (
@@ -267,7 +275,7 @@ function renderComposer(
       thread={
         overrides.thread ?? threadFixture({ team_mode: overrides.teamMode })
       }
-      descriptor={descriptor()}
+      descriptor={overrides.descriptor ?? descriptor()}
       running={false}
       onSubmit={onSubmit}
       workspace={workspaceFixture()}
@@ -486,6 +494,111 @@ describe("Composer Agent Team model picker", () => {
     );
     expect(onOpenAgentTeamSettings).toHaveBeenCalledTimes(1);
     expect(screen.queryByTestId("agent-team-overview")).toBeNull();
+  });
+
+  it("shows only the selected role model's supported thinking efforts", async () => {
+    const user = userEvent.setup();
+    const highMaxDescriptor = makeHostDescriptor({
+      host_id: "host-1",
+      display_name: "Local",
+      server_version: "1",
+      available_providers: [
+        provider("claude", "Claude", [
+          model("claude-model-1", "Claude Model 1", {
+            reasoning_efforts: ["high", "max"],
+            default_reasoning_effort: "high",
+          }),
+        ]),
+      ],
+      capabilities: {
+        supports_pty: true,
+        supports_paginated_diff: true,
+        supports_attachments: true,
+        max_attachment_bytes: 1_000_000,
+      },
+    });
+    renderComposer({
+      teamMode: "orchestrator",
+      descriptor: highMaxDescriptor,
+    });
+
+    await user.click(screen.getByRole("button", { name: "Models" }));
+    await screen.findByTestId("agent-team-overview");
+    await user.click(screen.getByTestId("agent-team-role-implementer"));
+    const editor = await screen.findByTestId("agent-team-role-editor");
+    expect(within(editor).getByRole("button", { name: "High" })).toBeVisible();
+    expect(within(editor).getByRole("button", { name: "Max" })).toBeVisible();
+    expect(within(editor).queryByRole("button", { name: "Medium" })).toBeNull();
+  });
+
+  it("corrects the role effort when switching to a model without the current effort", async () => {
+    const user = userEvent.setup();
+    const onUpsertAgentTeamAgent = vi.fn(
+      async (input: AgentTeamAgentUpsertInput) => input,
+    );
+    const descriptorWithNarrowModel = makeHostDescriptor({
+      host_id: "host-1",
+      display_name: "Local",
+      server_version: "1",
+      available_providers: [
+        provider("claude", "Claude", [
+          model("claude-model-1", "Claude Model 1"),
+          model("claude-model-2", "Claude Model 2", {
+            reasoning_efforts: ["high", "low"],
+            default_reasoning_effort: "high",
+          }),
+        ]),
+        provider("codex", "Codex", [
+          model("codex-model-1", "Codex Model 1", {
+            reasoning_efforts: ["low"],
+            default_reasoning_effort: "low",
+          }),
+        ]),
+      ],
+      capabilities: {
+        supports_pty: true,
+        supports_paginated_diff: true,
+        supports_attachments: true,
+        max_attachment_bytes: 1_000_000,
+      },
+    });
+    renderComposer({
+      teamMode: "orchestrator",
+      descriptor: descriptorWithNarrowModel,
+      onUpsertAgentTeamAgent,
+    });
+
+    await user.click(screen.getByRole("button", { name: "Models" }));
+    await screen.findByTestId("agent-team-overview");
+    await user.click(screen.getByTestId("agent-team-role-implementer"));
+    const editor = await screen.findByTestId("agent-team-role-editor");
+    await user.click(
+      within(within(editor).getByRole("listbox", { name: "Models" })).getByRole(
+        "button",
+        { name: /Claude Model 2/ },
+      ),
+    );
+    expect(onUpsertAgentTeamAgent).toHaveBeenLastCalledWith({
+      agent_id: "implementer",
+      model: "claude-model-2",
+      reasoning_effort: "high",
+    });
+    expect(onUpsertAgentTeamAgent).not.toHaveBeenCalledWith(
+      expect.objectContaining({ reasoning_effort: "medium" }),
+    );
+
+    await user.click(
+      within(within(editor).getByRole("group", { name: "Provider" })).getByRole(
+        "button",
+        { name: /Codex/ },
+      ),
+    );
+    expect(onUpsertAgentTeamAgent).toHaveBeenLastCalledWith({
+      agent_id: "implementer",
+      provider: "codex",
+      model: "codex-model-1",
+      reasoning_effort: "low",
+    });
   });
 
   it("keeps the minimal composer toolbar without an extra mode or transfer button", () => {

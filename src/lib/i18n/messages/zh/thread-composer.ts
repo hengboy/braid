@@ -158,6 +158,8 @@ export const zhThreadComposer: Record<string, string> = {
   Supervised: "受监督",
   "Switch host: {host}": "切换主机：{host}",
   "Thinking effort": "思考强度",
+  "Only the provider default thinking effort is supported.":
+    "仅支持模型默认思考强度",
   "This agent does not offer {mode}.": "此 Provider 不提供 {mode}。",
   "This agent has no models yet.": "此 Provider 还没有可用模型。",
   "This agent does not support {requested}. Using {active} instead.":

@@ -5,12 +5,16 @@ import type {
   AgentTeamWorkerEvent,
   AgentTeamWorkerSummary,
   Thread,
+  ThreadArtifact,
   Turn,
 } from "@braid/protocol-ts";
 import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
-import { leaderAutonomousEvents } from "../features/thread/AgentTeamBatchCard";
+import {
+  AgentTeamBatchCard,
+  leaderAutonomousEvents,
+} from "../features/thread/AgentTeamBatchCard";
 import { AgentTeamWorkerPanel } from "../features/thread/AgentTeamWorkerPanel";
 import { workerProgressPercent } from "../features/thread/AgentTeamWorkerRow";
 import { PlaybookProgressBar } from "../features/thread/PlaybookProgressBar";
@@ -20,7 +24,9 @@ import {
 } from "../features/thread/playbooks";
 import { SessionContextPanel } from "../features/thread/SessionContextPanel";
 import { ThreadRow } from "../features/thread/ThreadRow";
+import { ThreadWorkspace } from "../features/thread/ThreadWorkspace";
 import { VirtualTimeline } from "../features/thread/VirtualTimeline";
+import { makeHostDescriptor } from "./host-fixtures";
 
 const THREAD_ID = "thread-1";
 
@@ -395,6 +401,74 @@ describe("Agent Team orchestrator UI", () => {
     expect(onCommand).not.toHaveBeenCalledWith(
       playbookSkipCommand(THREAD_ID, "prun-1"),
     );
+  });
+
+  it("renders the plan document body above the direction table from the artifact reader", async () => {
+    const user = userEvent.setup();
+    const artifactPath = "/work/braid/docs/plan.md";
+    const artifact: ThreadArtifact = {
+      artifact_id: "plan-1",
+      thread_id: THREAD_ID,
+      path: artifactPath,
+      title: "plan.md",
+      kind: "plan",
+      source: "main_session",
+      source_worker_id: null,
+      pinned: false,
+      created_at: 1,
+      updated_at: 2,
+    };
+    const onReadThreadArtifact = vi.fn(
+      async () => "# Implementation Plan\n\nDetailed plan body for review.",
+    );
+    const onOpenFile = vi.fn();
+    render(
+      <ThreadWorkspace
+        descriptor={makeHostDescriptor()}
+        thread={sidebarThread()}
+        turns={[mainTurn()]}
+        queuedTurns={[]}
+        approvals={[]}
+        onComposerSubmit={vi.fn()}
+        onCommand={vi.fn()}
+        onGetBlob={vi.fn(async () => new Blob())}
+        reviewOpen={false}
+        onToggleReview={vi.fn()}
+        playbookRuns={[planRun()]}
+        threadArtifacts={[artifact]}
+        onReadThreadArtifact={onReadThreadArtifact}
+        onOpenFile={onOpenFile}
+      />,
+    );
+    const card = await screen.findByTestId("agent-team-plan-card");
+    const content = within(card).getByTestId("agent-team-plan-content");
+    await waitFor(() =>
+      expect(onReadThreadArtifact).toHaveBeenCalledWith(THREAD_ID, "plan-1"),
+    );
+    expect(
+      await within(content).findByRole("heading", {
+        name: "Implementation Plan",
+      }),
+    ).toBeVisible();
+    expect(
+      within(content).getByText("Detailed plan body for review."),
+    ).toBeVisible();
+    const table = within(card).getByRole("table");
+    expect(table).toHaveTextContent("ui-panel");
+    expect(
+      content.compareDocumentPosition(table) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    await user.click(
+      within(content).getByRole("button", { name: "Show full plan" }),
+    );
+    expect(
+      within(content).getByRole("button", { name: "Collapse plan" }),
+    ).toBeVisible();
+    await user.click(
+      within(content).getByRole("button", { name: "Open full artifact" }),
+    );
+    expect(onOpenFile).toHaveBeenCalledWith(artifactPath);
+    expect(card).toHaveTextContent("plan.md");
   });
 
   it("disables plan confirmation until the plan artifact is bound", () => {
@@ -807,7 +881,7 @@ describe("Agent Team orchestrator UI", () => {
     const divider = screen.getByTestId("orchestrator-handoff-divider");
     expect(divider).toBeVisible();
     expect(divider).toHaveTextContent(
-      "Switched to Orchestrator · kept 4 discussion rounds and injected a 16KB handoff brief",
+      "Switched to Orchestrator · kept 4 discussion rounds with structured handoff brief",
     );
     const turn1 = document.querySelector(
       '[data-turn-id="turn-1"]',
@@ -827,6 +901,33 @@ describe("Agent Team orchestrator UI", () => {
     expect(
       turn1.compareDocumentPosition(divider) & Node.DOCUMENT_POSITION_FOLLOWING,
     ).toBeTruthy();
+  });
+
+  it("hides the worker relay action bar while the worker is active and shows it once completed", () => {
+    const renderBatch = (status: AgentTeamWorkerSummary["status"]) =>
+      render(
+        <AgentTeamBatchCard
+          batch={{
+            id: "implement",
+            title: "Implement",
+            cumulativeCost: null,
+            workers: [worker({ status })],
+          }}
+          onPrefillComposer={vi.fn()}
+          onOpenDiff={vi.fn()}
+          onOpenWorker={vi.fn()}
+        />,
+      );
+    for (const status of ["queued", "preparing", "running"] as const) {
+      const { unmount } = renderBatch(status);
+      expect(screen.queryByTestId("agent-worker-relay")).toBeNull();
+      unmount();
+    }
+    const { unmount } = renderBatch("completed");
+    const relay = screen.getByTestId("agent-worker-relay");
+    expect(relay).toBeVisible();
+    expect(relay).toHaveTextContent("Dispatch @reviewer");
+    unmount();
   });
 
   it("hides the orchestrator handoff divider without a matching persisted turn", () => {

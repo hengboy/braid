@@ -281,9 +281,12 @@ pub(crate) async fn preview_absolute(
             )
         })?;
     if canonical.starts_with(&data_dir) {
-        return Err(forbidden(
-            "the requested path is inside the host data directory",
-        ));
+        let plan_root = data_dir.join(braid_core::storage::artifacts::AGENT_TEAM_PLAN_DIRECTORY);
+        if !canonical.starts_with(&plan_root) {
+            return Err(forbidden(
+                "the requested path is inside the host data directory",
+            ));
+        }
     }
     let metadata = tokio::fs::metadata(&canonical)
         .await

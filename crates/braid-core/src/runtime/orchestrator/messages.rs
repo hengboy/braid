@@ -1,7 +1,7 @@
 use super::*;
 
 use crate::runtime::agent_team_playbooks::{is_active_playbook_run, is_orchestrator_delivery};
-use braid_protocol::rpc::AgentTeamPlaybookRunStartParams;
+use braid_protocol::rpc::{AgentTeamPlaybookRunStartParams, AgentTeamPlaybookRunStartResult};
 
 /// Goal of the automatically started `orchestrator-delivery` workflow for one submitted message.
 ///
@@ -17,6 +17,47 @@ fn orchestrator_submit_goal(message_text: &str, title: &str) -> String {
         return title.to_owned();
     }
     "Continue the existing conversation and deliver the requested change.".to_owned()
+}
+
+/// System bootstrap block for the first Orchestrator main-session turn when this submission
+/// auto-started the `orchestrator-delivery` workflow and already dispatched the Stage 1 scout.
+///
+/// The leader waits for that host-dispatched scout instead of racing it with competing work, and
+/// never bypasses the `plan_confirm` human gate. A payload that cannot be decoded yields `None` so
+/// a malformed start result never blocks the submitted message.
+fn orchestrator_delivery_bootstrap_block(start_data: &serde_json::Value) -> Option<String> {
+    let result: AgentTeamPlaybookRunStartResult =
+        serde_json::from_value(start_data.clone()).ok()?;
+    let run = result.run;
+    let research = run.stages.iter().find(|stage| stage.stage_id == "research");
+    let worker_id = research.and_then(|stage| {
+        stage
+            .worker_id
+            .clone()
+            .or_else(|| stage.worker_ids.first().cloned())
+    });
+    let scout_line = match worker_id {
+        Some(worker_id) => format!(
+            "Stage 1 `research` has already auto-dispatched scout worker `{worker_id}` \
+             (stage `research`, direction `research`)."
+        ),
+        None => "Stage 1 `research` has already auto-dispatched the research scout \
+                 (stage `research`, direction `research`)."
+            .to_owned(),
+    };
+    Some(format!(
+        "[Braid Host Workflow Bootstrap] The host has already started the `orchestrator-delivery` \
+         workflow for this thread (playbook_run_id: `{}`). {scout_line} Do not start competing \
+         work: wait for the scout worker to finish (for example with `agent_team_wait` or by \
+         waiting for its automatic report) before calling `agent_team_workflow_submit_plan` with \
+         a plan grounded in the scout's research evidence. Never skip research or directly edit \
+         code yourself, and stop at the `plan_confirm` human confirmation gate before any \
+         implementation begins. After calling `agent_team_workflow_submit_plan`, do not call \
+         the ordinary `question` or `ask_user` tool or ask another plan approval confirmation \
+         question; the host renders the plan confirmation card, so reply with only a brief \
+         summary asking the user to review and approve on that card.",
+        run.playbook_run_id,
+    ))
 }
 
 /// Resolve the model a submitted turn runs on.
@@ -1077,6 +1118,7 @@ impl Actor {
         // any handoff brief is prepended. Running the start before the turn is persisted lets a
         // rejected workflow start abort without a half-submitted turn.
         let mut pending_playbook_start = None;
+        let mut orchestrator_bootstrap = None;
         if thread.team_mode == ThreadTeamMode::Orchestrator {
             let runs = list_playbook_runs_in_tx(transaction, &thread.thread_id).await?;
             let has_active_run = runs.iter().any(|run| {
@@ -1100,6 +1142,7 @@ impl Actor {
                 if start.status != CommandStatus::Accepted {
                     return Ok(super::threads::merge_prior_outcome(outcome, start));
                 }
+                orchestrator_bootstrap = orchestrator_delivery_bootstrap_block(&start.data);
                 pending_playbook_start = Some(start);
             }
         }
@@ -1250,6 +1293,13 @@ impl Actor {
             take_orchestrator_handoff_brief_in_tx(transaction, &params.thread_id).await?
         {
             params.message.text = format!("{brief}\n\n{}", params.message.text);
+        }
+        // A submission that auto-started `orchestrator-delivery` carries a one-shot bootstrap
+        // telling the leader to wait for the host-dispatched Stage 1 scout instead of racing it.
+        // The block is prepended after every branch reads the same `params.message` text, so
+        // immediate, steer, queued and restart dispatches all deliver it exactly once.
+        if let Some(bootstrap) = orchestrator_bootstrap {
+            params.message.text = format!("{bootstrap}\n\n{}", params.message.text);
         }
         let model = if orchestrator_mode {
             match submitted_model.as_deref() {

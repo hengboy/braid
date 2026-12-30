@@ -538,6 +538,43 @@ function sortReasoningEfforts(efforts: string[]): string[] {
     .map((entry) => entry.value);
 }
 
+/** Non-empty reasoning efforts of one model, sorted weakest first. */
+function modelReasoningEfforts(model: AgentModel): string[] {
+  return sortReasoningEfforts(model.efforts.filter((effort) => effort !== ""));
+}
+
+/**
+ * Picks the effort a role should keep on a target model: its current effort
+ * when supported, else the model default when supported, else the weakest
+ * supported effort, else none.
+ */
+function resolveRoleEffort(
+  model: AgentModel,
+  currentEffort: string | null | undefined,
+): string | null {
+  const efforts = modelReasoningEfforts(model);
+  const normalized = (currentEffort ?? "").trim().toLowerCase();
+  if (normalized !== "") {
+    const match = efforts.find(
+      (effort) => effort.trim().toLowerCase() === normalized,
+    );
+    if (match !== undefined) {
+      return match;
+    }
+  }
+  const defaultEffort = model.defaultEffort ?? "";
+  const normalizedDefault = defaultEffort.trim().toLowerCase();
+  if (normalizedDefault !== "") {
+    const match = efforts.find(
+      (effort) => effort.trim().toLowerCase() === normalizedDefault,
+    );
+    if (match !== undefined) {
+      return match;
+    }
+  }
+  return efforts[0] ?? null;
+}
+
 /**
  * Capabilities of the selected provider, absent when the host did not probe.
  */
@@ -583,8 +620,6 @@ const AGENT_TEAM_ROLE_DESCRIPTIONS: Record<string, string> = {
   implementer: "Build · isolated worktree",
   reviewer: "Review · heterogeneous",
 };
-
-const AGENT_TEAM_ROLE_EFFORTS = ["low", "medium", "high", "xhigh"] as const;
 
 const PICKER_HEADING =
   "flex shrink-0 items-center gap-1.5 px-3 pb-1.5 min-h-[26px]";
@@ -2836,9 +2871,7 @@ export function Composer({
     // Weakest first, with the provider's own default annotated on its level
     // instead of a separate Default entry; every row still selects the level
     // it names.
-    const efforts = sortReasoningEfforts(
-      model.efforts.filter((effort) => effort !== ""),
-    );
+    const efforts = modelReasoningEfforts(model);
     const defaultEffort = model.defaultEffort;
     return (
       <div
@@ -3160,6 +3193,10 @@ export function Composer({
         agents[0];
       const editingProvider = providerGroup?.id ?? profile.provider;
       const models = providerGroup?.models ?? [];
+      const selectedModel = models.find((model) => model.id === profile.model);
+      const supportedEfforts = selectedModel
+        ? modelReasoningEfforts(selectedModel)
+        : [];
       const activeEffort = (profile.reasoning_effort ?? "")
         .trim()
         .toLowerCase();
@@ -3195,9 +3232,16 @@ export function Composer({
                       if (!firstModel) {
                         return;
                       }
+                      const corrected = resolveRoleEffort(
+                        firstModel,
+                        profile.reasoning_effort,
+                      );
                       saveAgentTeamRole(role.id, {
                         provider: agent.id,
                         model: firstModel.id,
+                        ...(corrected !== (profile.reasoning_effort ?? null)
+                          ? { reasoning_effort: corrected }
+                          : {}),
                       });
                     }}
                     className={cn(
@@ -3235,9 +3279,18 @@ export function Composer({
                       key={model.id}
                       type="button"
                       aria-pressed={active}
-                      onClick={() =>
-                        saveAgentTeamRole(role.id, { model: model.id })
-                      }
+                      onClick={() => {
+                        const corrected = resolveRoleEffort(
+                          model,
+                          profile.reasoning_effort,
+                        );
+                        saveAgentTeamRole(role.id, {
+                          model: model.id,
+                          ...(corrected !== (profile.reasoning_effort ?? null)
+                            ? { reasoning_effort: corrected }
+                            : {}),
+                        });
+                      }}
                       className={cn(
                         "flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left transition-colors focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-focus",
                         active
@@ -3270,33 +3323,39 @@ export function Composer({
               <div className="px-2 pt-1 pb-1.5 text-[10px] font-semibold tracking-wide text-muted-foreground uppercase">
                 {t("Thinking effort")}
               </div>
-              {AGENT_TEAM_ROLE_EFFORTS.map((effort) => {
-                const active = activeEffort === effort;
-                return (
-                  <button
-                    key={effort}
-                    type="button"
-                    aria-pressed={active}
-                    onClick={() =>
-                      saveAgentTeamRole(role.id, { reasoning_effort: effort })
-                    }
-                    className={cn(
-                      "flex w-full items-center justify-between rounded-[7px] px-2 py-1.5 text-left text-xs transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
-                      active
-                        ? "bg-surface-muted font-medium text-foreground"
-                        : "text-muted-foreground hover:bg-surface-muted hover:text-foreground",
-                    )}
-                  >
-                    <span>{formatAgentLabel(effort)}</span>
-                    {active ? (
-                      <Check
-                        aria-hidden="true"
-                        className="size-3 shrink-0 text-accent"
-                      />
-                    ) : null}
-                  </button>
-                );
-              })}
+              {supportedEfforts.length === 0 ? (
+                <p className="px-2 py-1.5 text-[11px] leading-relaxed text-muted-foreground">
+                  {t("Only the provider default thinking effort is supported.")}
+                </p>
+              ) : (
+                supportedEfforts.map((effort) => {
+                  const active = effort.trim().toLowerCase() === activeEffort;
+                  return (
+                    <button
+                      key={effort}
+                      type="button"
+                      aria-pressed={active}
+                      onClick={() =>
+                        saveAgentTeamRole(role.id, { reasoning_effort: effort })
+                      }
+                      className={cn(
+                        "flex w-full items-center justify-between rounded-[7px] px-2 py-1.5 text-left text-xs transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
+                        active
+                          ? "bg-surface-muted font-medium text-foreground"
+                          : "text-muted-foreground hover:bg-surface-muted hover:text-foreground",
+                      )}
+                    >
+                      <span>{formatReasoningEffortLabel(effort, t)}</span>
+                      {active ? (
+                        <Check
+                          aria-hidden="true"
+                          className="size-3 shrink-0 text-accent"
+                        />
+                      ) : null}
+                    </button>
+                  );
+                })
+              )}
             </div>
           </div>
         </div>

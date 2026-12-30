@@ -36,7 +36,7 @@ use braid_protocol::rpc::{
     AgentTeamPlaybookRunAdvanceResult, AgentTeamPlaybookRunCancelParams,
     AgentTeamPlaybookRunListParams, AgentTeamPlaybookRunListResult,
     AgentTeamPlaybookRunStartParams, AgentTeamPlaybookRunStartResult, AgentTeamPolicyUpdateParams,
-    Command, CommandEnvelope, CommandStatus, ThreadCreateParams,
+    AgentTeamWorktreeMergeParams, Command, CommandEnvelope, CommandStatus, ThreadCreateParams,
 };
 use tempfile::TempDir;
 
@@ -78,6 +78,7 @@ struct FakeGit {
     changed_files: Mutex<Vec<braid_protocol::domain::ToolFileChange>>,
     merges: Mutex<Vec<AgentTeamWorktreeMergeRequest>>,
     conflicts_remaining: Mutex<u32>,
+    reject_next_merge: Mutex<Option<PortError>>,
 }
 
 impl FakeGit {
@@ -91,11 +92,16 @@ impl FakeGit {
             changed_files: Mutex::new(Vec::new()),
             merges: Mutex::new(Vec::new()),
             conflicts_remaining: Mutex::new(0),
+            reject_next_merge: Mutex::new(None),
         }
     }
 
     fn set_conflicts(&self, conflicts: u32) {
         *self.conflicts_remaining.lock().unwrap() = conflicts;
+    }
+
+    fn reject_next_merge(&self, error: PortError) {
+        *self.reject_next_merge.lock().unwrap() = Some(error);
     }
 
     fn merges(&self) -> Vec<AgentTeamWorktreeMergeRequest> {
@@ -169,6 +175,9 @@ impl GitWorkspacePort for FakeGit {
         request: AgentTeamWorktreeMergeRequest,
     ) -> Result<WorktreeMergeOutcome, PortError> {
         self.merges.lock().unwrap().push(request);
+        if let Some(error) = self.reject_next_merge.lock().unwrap().take() {
+            return Err(error);
+        }
         let conflict = {
             let mut remaining = self.conflicts_remaining.lock().unwrap();
             if *remaining > 0 {
@@ -1213,6 +1222,8 @@ async fn orchestrator_delivery_happy_path_rework_and_automatic_delivery() {
     assert_eq!(started.stages[0].worker_ids, vec![scout_id.clone()]);
 
     rig.wait_worker_count(1).await;
+    let scout = worker_by_id(&rig, &scout_id).await;
+    assert_eq!(scout.direction.as_deref(), Some("research"));
     rig.wait_worker_terminal(&scout_id).await;
     let run = rig
         .wait_run(&run_id, |run| {
@@ -1261,6 +1272,16 @@ async fn orchestrator_delivery_happy_path_rework_and_automatic_delivery() {
         Some(run_id.as_str())
     );
     assert_eq!(implementer.stage_id.as_deref(), Some("implement"));
+    let digest = implementer
+        .task_packet
+        .handoff_digest
+        .as_deref()
+        .expect("implementer handoff digest");
+    assert!(
+        digest.contains("Plan Artifact Content (Implementation Plan):")
+            && digest.contains("Ship the change."),
+        "{digest}"
+    );
 
     rig.wait_worker_terminal(&implementer_id).await;
     let run = rig
@@ -1664,14 +1685,64 @@ async fn orchestrator_delivery_plan_submission_writes_file_detects_conflicts_and
     let plan_path = rig
         ._dir
         .path()
-        .join("repo")
-        .join(".braid")
-        .join("plans")
+        .join("agent-team-plans")
+        .join(&rig.thread_id)
         .join(format!("{run_id}.md"));
+    assert_eq!(
+        first["artifact"]["path"].as_str(),
+        Some(plan_path.to_string_lossy().as_ref())
+    );
     assert_eq!(
         std::fs::read_to_string(&plan_path).expect("plan file written"),
         "# Plan v1\n\nFirst revision."
     );
+    assert!(
+        !rig._dir.path().join("repo").join(".braid").exists(),
+        "managed plan must not pollute the project workspace"
+    );
+
+    // Re-submitting by artifact_id alone still validates the requested path before storing it.
+    for escape_path in ["/etc/braid-plan-escape.md", "../../braid-plan-escape.md"] {
+        let rejected = rig
+            .handle
+            .submit_orchestrator_plan(SubmitOrchestratorPlanRequest {
+                thread_id: rig.thread_id.clone(),
+                playbook_run_id: Some(run_id.clone()),
+                artifact_id: Some(first_artifact_id.clone()),
+                title: None,
+                path: Some(escape_path.to_owned()),
+                content: None,
+                directions: Vec::new(),
+            })
+            .await;
+        assert!(
+            rejected.is_err(),
+            "artifact_id-only submission with path `{escape_path}` must be rejected"
+        );
+    }
+    let stored_artifact = rig
+        .storage
+        .list_thread_artifacts(&rig.thread_id)
+        .await
+        .expect("artifacts")
+        .into_iter()
+        .find(|artifact| artifact.artifact_id == first_artifact_id)
+        .expect("plan artifact");
+    assert_eq!(
+        stored_artifact.path,
+        plan_path.to_string_lossy().into_owned(),
+        "rejected artifact_id-only edits must keep the managed plan path"
+    );
+    assert!(
+        !std::path::Path::new("/etc/braid-plan-escape.md").exists(),
+        "rejected absolute path must not create the escape target"
+    );
+    if let Some(parent) = rig._dir.path().parent() {
+        assert!(
+            !parent.join("braid-plan-escape.md").exists(),
+            "rejected relative path must not create the escape target"
+        );
+    }
 
     // Escaping paths are rejected before writing anything outside the workspace.
     let escaped = rig
@@ -1815,19 +1886,143 @@ async fn orchestrator_delivery_directions_only_plan_generates_markdown_checklist
         .as_str()
         .expect("artifact path")
         .to_owned();
-    assert_eq!(artifact_path, format!(".braid/plans/{run_id}.md"));
     let plan_path = rig
         ._dir
         .path()
-        .join("repo")
-        .join(".braid/plans")
+        .join("agent-team-plans")
+        .join(&rig.thread_id)
         .join(format!("{run_id}.md"));
+    assert_eq!(artifact_path, plan_path.to_string_lossy());
     let markdown = std::fs::read_to_string(&plan_path).expect("plan file written");
     assert!(
         markdown.contains("- [ ] **api**: Build the API"),
         "{markdown}"
     );
     assert!(markdown.contains("src/api"), "{markdown}");
+    assert!(
+        !rig._dir.path().join("repo").join(".braid").exists(),
+        "managed plan must not pollute the project workspace"
+    );
+    rig.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn orchestrator_delivery_explicit_plan_path_stays_workspace_relative() {
+    let alpha = provider();
+    alpha.queue_turn(worker_report_turn(SCOUT_DONE_REPORT));
+    alpha.queue_turn(MockTurnScript::default());
+    let rig = Rig::new(alpha, RuntimeConfig::default()).await;
+
+    let started = start_orchestrator_delivery(&rig, "explicit plan path").await;
+    let run_id = started.playbook_run_id.clone();
+    let scout_id = started.stages[0].worker_id.clone().expect("scout");
+    rig.wait_worker_terminal(&scout_id).await;
+    rig.wait_run(&run_id, |run| {
+        run.status == AgentTeamPlaybookRunStatus::WaitingGate && run.current_stage_index == 1
+    })
+    .await;
+    rig.wait_wake_turn("agent_team_workflow_submit_plan").await;
+
+    let submitted = rig
+        .handle
+        .submit_orchestrator_plan(SubmitOrchestratorPlanRequest {
+            thread_id: rig.thread_id.clone(),
+            playbook_run_id: Some(run_id.clone()),
+            artifact_id: None,
+            title: Some("Explicit Plan".to_owned()),
+            path: Some("docs/plan.md".to_owned()),
+            content: Some("# Explicit Plan\n\nKept in the workspace.".to_owned()),
+            directions: Vec::new(),
+        })
+        .await
+        .expect("explicit path submission");
+    assert_eq!(submitted["artifact"]["path"].as_str(), Some("docs/plan.md"));
+    let workspace_plan = rig._dir.path().join("repo").join("docs").join("plan.md");
+    assert_eq!(
+        std::fs::read_to_string(&workspace_plan).expect("workspace plan file written"),
+        "# Explicit Plan\n\nKept in the workspace."
+    );
+    assert!(
+        !rig._dir
+            .path()
+            .join("agent-team-plans")
+            .join(&rig.thread_id)
+            .join(format!("{run_id}.md"))
+            .exists(),
+        "explicit workspace path must not create a managed plan file"
+    );
+    rig.handle.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn orchestrator_delivery_plan_submission_rejects_symlink_escapes() {
+    let alpha = provider();
+    alpha.queue_turn(worker_report_turn(SCOUT_DONE_REPORT));
+    alpha.queue_turn(MockTurnScript::default());
+    let rig = Rig::new(alpha, RuntimeConfig::default()).await;
+
+    let started = start_orchestrator_delivery(&rig, "symlink plan escape").await;
+    let run_id = started.playbook_run_id.clone();
+    let scout_id = started.stages[0].worker_id.clone().expect("scout");
+    rig.wait_worker_terminal(&scout_id).await;
+    rig.wait_run(&run_id, |run| {
+        run.status == AgentTeamPlaybookRunStatus::WaitingGate && run.current_stage_index == 1
+    })
+    .await;
+    rig.wait_wake_turn("agent_team_workflow_submit_plan").await;
+
+    let repo = rig._dir.path().join("repo");
+    let outside_dir = rig._dir.path().join("outside");
+    std::fs::create_dir_all(&outside_dir).expect("outside dir");
+    let linked_target = outside_dir.join("linked-outside.md");
+    std::fs::write(&linked_target, "outside original\n").expect("write outside file");
+    std::os::unix::fs::symlink(&outside_dir, repo.join("escape-dir")).expect("symlink escape dir");
+    std::os::unix::fs::symlink(&linked_target, repo.join("plan-link.md"))
+        .expect("symlink plan link");
+
+    let through_dir = rig
+        .handle
+        .submit_orchestrator_plan(SubmitOrchestratorPlanRequest {
+            thread_id: rig.thread_id.clone(),
+            playbook_run_id: Some(run_id.clone()),
+            artifact_id: None,
+            title: Some("Through dir".to_owned()),
+            path: Some("escape-dir/plan.md".to_owned()),
+            content: Some("escaped".to_owned()),
+            directions: Vec::new(),
+        })
+        .await;
+    assert!(
+        through_dir.is_err(),
+        "a symlinked workspace directory pointing outside must be rejected"
+    );
+    assert!(
+        !outside_dir.join("plan.md").exists(),
+        "symlink escape must not create a plan outside the workspace"
+    );
+
+    let through_file = rig
+        .handle
+        .submit_orchestrator_plan(SubmitOrchestratorPlanRequest {
+            thread_id: rig.thread_id.clone(),
+            playbook_run_id: Some(run_id.clone()),
+            artifact_id: None,
+            title: Some("Through file".to_owned()),
+            path: Some("plan-link.md".to_owned()),
+            content: Some("escaped overwrite".to_owned()),
+            directions: Vec::new(),
+        })
+        .await;
+    assert!(
+        through_file.is_err(),
+        "a symlinked workspace file pointing outside must be rejected"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&linked_target).expect("read outside file"),
+        "outside original\n",
+        "symlink escape must not overwrite an outside file"
+    );
     rig.handle.shutdown().await;
 }
 
@@ -1926,6 +2121,16 @@ async fn orchestrator_delivery_fans_out_three_directions_end_to_end() {
                 .contains(&plan_artifact_id),
             "{:?}",
             implementer.task_packet.artifact_refs
+        );
+        let digest = implementer
+            .task_packet
+            .handoff_digest
+            .as_deref()
+            .expect("implementer handoff digest");
+        assert!(
+            digest.contains("Plan Artifact Content (Implementation Plan):")
+                && digest.contains("Three Direction Plan"),
+            "{digest}"
         );
         assert_eq!(
             implementer.playbook_run_id.as_deref(),
@@ -2173,6 +2378,127 @@ async fn orchestrator_delivery_respects_auto_merge_false_policy_and_merges_after
             .user_message
             .text
             .contains("final delivery report")
+    );
+    rig.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn orchestrator_delivery_deliver_merge_rejection_pauses_and_wakes_leader() {
+    let alpha = provider();
+    alpha.queue_turn(worker_report_turn(SCOUT_DONE_REPORT));
+    alpha.queue_turn(MockTurnScript::default());
+    alpha.queue_turn(worker_report_turn(IMPLEMENT_DONE_REPORT));
+    alpha.queue_turn(worker_report_turn(REVIEW_APPROVED_REPORT));
+    alpha.queue_turn(MockTurnScript::default());
+    let rig = Rig::new(alpha, RuntimeConfig::default()).await;
+
+    let started = start_orchestrator_delivery(&rig, "deliver merge rejection").await;
+    let run_id = started.playbook_run_id.clone();
+    let scout_id = started.stages[0].worker_id.clone().expect("scout");
+    rig.wait_worker_terminal(&scout_id).await;
+    rig.wait_run(&run_id, |run| {
+        run.status == AgentTeamPlaybookRunStatus::WaitingGate && run.current_stage_index == 1
+    })
+    .await;
+    rig.wait_wake_turn("agent_team_workflow_submit_plan").await;
+
+    rig.git.reject_next_merge(PortError::new(
+        ErrorCode::DirtyWorktree,
+        "target worktree is dirty or has an operation in progress",
+    ));
+    let advanced = advance_plan_confirm(&rig, &run_id).await;
+    let implementer_id = advanced.run.stages[2]
+        .worker_id
+        .clone()
+        .expect("implementer");
+    rig.wait_worker_count(2).await;
+    rig.wait_worker_terminal(&implementer_id).await;
+    let run = rig
+        .wait_run(&run_id, |run| {
+            run.current_stage_index == 3 && run.stages[3].worker_id.is_some()
+        })
+        .await;
+    let reviewer_id = run.stages[3].worker_id.clone().expect("reviewer");
+    rig.wait_worker_terminal(&reviewer_id).await;
+
+    let run = rig
+        .wait_run(&run_id, |run| {
+            run.status == AgentTeamPlaybookRunStatus::Paused
+        })
+        .await;
+    assert!(run.completed_at.is_none());
+    assert_eq!(run.current_stage_index, 4);
+    assert_eq!(run.stages[4].status, AgentTeamPlaybookStageStatus::Active);
+    assert_eq!(rig.git.merges().len(), 1);
+    let implementer = worker_by_id(&rig, &implementer_id).await;
+    assert_eq!(
+        implementer.worktree_merge_state,
+        AgentTeamWorktreeMergeState::Pending
+    );
+
+    let wake = rig.wait_wake_turn("dirty_worktree").await;
+    let text = &wake.user_message.text;
+    assert!(text.contains("dirty_worktree"), "{text}");
+    assert!(
+        text.contains("target worktree is dirty or has an operation in progress"),
+        "{text}"
+    );
+    assert!(
+        text.contains("uncommitted changes") && text.contains("retry delivery/merge"),
+        "{text}"
+    );
+
+    // A paused deliver stage cannot be advanced or completed without a retry or an explicit skip.
+    let blocked_advance = advance_playbook(&rig, &run_id, None).await;
+    assert_eq!(blocked_advance.status, CommandStatus::Rejected);
+    let error = blocked_advance.error.expect("invalid-state error");
+    assert_eq!(error.code, ErrorCode::InvalidState);
+    let paused = rig
+        .storage
+        .get_agent_team_playbook_run(&run_id)
+        .await
+        .expect("run lookup")
+        .expect("run");
+    assert_eq!(paused.status, AgentTeamPlaybookRunStatus::Paused);
+    assert_eq!(paused.current_stage_index, 4);
+    assert_eq!(
+        paused.stages[4].status,
+        AgentTeamPlaybookStageStatus::Active
+    );
+
+    // Retrying the pending merge succeeds and resumes the paused deliver stage to completion.
+    let retry = rig
+        .submit(
+            "retry-deliver-merge",
+            Command::AgentTeamWorktreeMerge(AgentTeamWorktreeMergeParams {
+                thread_id: rig.thread_id.clone(),
+                worker_id: implementer_id.clone(),
+            }),
+        )
+        .await;
+    assert_eq!(retry.status, CommandStatus::Accepted, "{:?}", retry.error);
+    let completed = rig
+        .wait_run(&run_id, |run| {
+            run.status == AgentTeamPlaybookRunStatus::Completed
+        })
+        .await;
+    assert_eq!(
+        completed.stages[4].status,
+        AgentTeamPlaybookStageStatus::Completed
+    );
+    let implementer = worker_by_id(&rig, &implementer_id).await;
+    assert_eq!(
+        implementer.worktree_merge_state,
+        AgentTeamWorktreeMergeState::Merged
+    );
+    let final_wake = rig.wait_wake_turn("completed all playbook stages").await;
+    assert!(
+        final_wake
+            .user_message
+            .text
+            .contains("completed all playbook stages"),
+        "{}",
+        final_wake.user_message.text
     );
     rig.handle.shutdown().await;
 }

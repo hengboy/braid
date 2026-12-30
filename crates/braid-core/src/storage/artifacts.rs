@@ -3,6 +3,8 @@
 //! Thread artifacts belong to the generic thread/session model rather than the Agent Team plugin:
 //! they stay available while the plugin is disabled and can be pinned as default handoff context.
 
+use std::path::{Component, Path, PathBuf};
+
 use braid_protocol::agent_team::{ThreadArtifact, ThreadArtifactKind, ThreadArtifactSource};
 use sqlx::sqlite::SqliteRow;
 use sqlx::{AssertSqlSafe, Row, SqliteConnection};
@@ -10,6 +12,172 @@ use uuid::Uuid;
 
 use super::{Storage, decode_wire_enum};
 use crate::error::CoreError;
+
+/// Host-managed directory, below the data dir, that stores Agent Team plan artifacts.
+pub const AGENT_TEAM_PLAN_DIRECTORY: &str = "agent-team-plans";
+
+/// Validate one Agent Team plan path segment (thread id or playbook run id).
+fn validate_managed_plan_segment(label: &str, segment: &str) -> Result<(), CoreError> {
+    if segment.is_empty() || segment == "." || segment == ".." {
+        return Err(CoreError::InvalidInput(format!(
+            "agent team plan {label} `{segment}` is not a valid path segment"
+        )));
+    }
+    if segment
+        .chars()
+        .any(|character| matches!(character, '/' | '\\' | '\0') || character.is_control())
+    {
+        return Err(CoreError::InvalidInput(format!(
+            "agent team plan {label} `{segment}` contains a forbidden path character"
+        )));
+    }
+    Ok(())
+}
+
+/// Host-managed path of the plan artifact for one thread and playbook run.
+///
+/// The path stays under `<data_dir>/agent-team-plans` so plan artifacts never pollute the user's
+/// Git workspace.
+pub fn managed_agent_team_plan_path(
+    data_dir: &Path,
+    thread_id: &str,
+    playbook_run_id: &str,
+) -> Result<PathBuf, CoreError> {
+    validate_managed_plan_segment("thread id", thread_id)?;
+    validate_managed_plan_segment("playbook run id", playbook_run_id)?;
+    Ok(data_dir
+        .join(AGENT_TEAM_PLAN_DIRECTORY)
+        .join(thread_id)
+        .join(format!("{playbook_run_id}.md")))
+}
+
+/// Canonicalize one artifact path, mapping a missing path to [`CoreError::NotFound`].
+fn canonicalize_artifact_path(path: &Path) -> Result<PathBuf, CoreError> {
+    match std::fs::canonicalize(path) {
+        Ok(canonical) => Ok(canonical),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(CoreError::NotFound),
+        Err(error) => Err(CoreError::Io(error)),
+    }
+}
+
+/// Read the bounded UTF-8 content of one thread artifact.
+///
+/// Absolute paths are only allowed inside the host-managed plan directory below `data_dir`;
+/// relative paths are confined to `workspace_root`. Missing files map to [`CoreError::NotFound`],
+/// IO failures to [`CoreError::Io`] and traversal, escape or encoding failures to
+/// [`CoreError::InvalidInput`].
+pub fn read_artifact_content(
+    data_dir: &Path,
+    workspace_root: Option<&Path>,
+    artifact_path: &str,
+    max_bytes: u64,
+) -> Result<String, CoreError> {
+    let trimmed = artifact_path.trim();
+    if trimmed.is_empty() {
+        return Err(CoreError::InvalidInput(
+            "artifact path must not be empty".to_owned(),
+        ));
+    }
+    let candidate = Path::new(trimmed);
+    let canonical = if candidate.is_absolute() {
+        let plan_root = data_dir.join(AGENT_TEAM_PLAN_DIRECTORY);
+        let mut has_normal = false;
+        for component in candidate.components() {
+            match component {
+                Component::Normal(_) => has_normal = true,
+                Component::ParentDir => {
+                    return Err(CoreError::InvalidInput(format!(
+                        "artifact path `{trimmed}` escapes the managed agent-team plan directory (no `..` segments are allowed)"
+                    )));
+                }
+                Component::CurDir | Component::RootDir | Component::Prefix(_) => {}
+            }
+        }
+        if !has_normal || candidate == plan_root || !candidate.starts_with(&plan_root) {
+            return Err(CoreError::InvalidInput(format!(
+                "artifact path `{trimmed}` is outside the host-managed agent-team plan directory"
+            )));
+        }
+        let canonical_plan_root = canonicalize_artifact_path(&plan_root)?;
+        let canonical_file = canonicalize_artifact_path(candidate)?;
+        if canonical_file == canonical_plan_root
+            || !canonical_file.starts_with(&canonical_plan_root)
+        {
+            return Err(CoreError::InvalidInput(format!(
+                "artifact path `{trimmed}` escapes the host-managed agent-team plan directory"
+            )));
+        }
+        canonical_file
+    } else {
+        let Some(workspace_root) = workspace_root else {
+            return Err(CoreError::InvalidInput(format!(
+                "relative artifact path `{trimmed}` escapes the thread workspace because no workspace root is available"
+            )));
+        };
+        let mut normal_parts: Vec<String> = Vec::new();
+        for component in candidate.components() {
+            match component {
+                Component::Normal(part) => normal_parts.push(part.to_string_lossy().into_owned()),
+                Component::CurDir => {}
+                Component::RootDir | Component::Prefix(_) | Component::ParentDir => {
+                    return Err(CoreError::InvalidInput(format!(
+                        "artifact path `{trimmed}` escapes the thread workspace (no `..` or absolute segments)"
+                    )));
+                }
+            }
+        }
+        if normal_parts.is_empty() {
+            return Err(CoreError::InvalidInput(format!(
+                "artifact path `{trimmed}` must name a file inside the thread workspace"
+            )));
+        }
+        let candidate_target = normal_parts
+            .iter()
+            .fold(workspace_root.to_path_buf(), |path, part| path.join(part));
+        let canonical_root = canonicalize_artifact_path(workspace_root)?;
+        let canonical_file = canonicalize_artifact_path(&candidate_target)?;
+        if canonical_file == canonical_root || !canonical_file.starts_with(&canonical_root) {
+            return Err(CoreError::InvalidInput(format!(
+                "artifact path `{trimmed}` escapes the thread workspace"
+            )));
+        }
+        canonical_file
+    };
+    let metadata = std::fs::metadata(&canonical).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            CoreError::NotFound
+        } else {
+            CoreError::Io(error)
+        }
+    })?;
+    if !metadata.is_file() {
+        return Err(CoreError::InvalidInput(format!(
+            "artifact path `{trimmed}` is not a regular file"
+        )));
+    }
+    if metadata.len() > max_bytes {
+        return Err(CoreError::InvalidInput(format!(
+            "artifact `{trimmed}` is too large ({} bytes) to read (limit {max_bytes} bytes)",
+            metadata.len()
+        )));
+    }
+    let bytes = std::fs::read(&canonical).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            CoreError::NotFound
+        } else {
+            CoreError::Io(error)
+        }
+    })?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > max_bytes {
+        return Err(CoreError::InvalidInput(format!(
+            "artifact `{trimmed}` is too large ({} bytes) to read (limit {max_bytes} bytes)",
+            bytes.len()
+        )));
+    }
+    String::from_utf8(bytes).map_err(|_| {
+        CoreError::InvalidInput(format!("artifact `{trimmed}` is not valid UTF-8 text"))
+    })
+}
 
 /// Selected columns of `proj_thread_artifacts`, matching [`thread_artifact_from_row`].
 pub(crate) const THREAD_ARTIFACT_COLUMNS: &str = "artifact_id, thread_id, path, title, kind, \

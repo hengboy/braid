@@ -114,7 +114,7 @@ function playbooks(): AgentTeamPlaybookDefinition[] {
 function providerSummary(
   providerId: string,
   displayName: string,
-  models: Array<{ id: string; effort: string }>,
+  models: Array<{ id: string; effort: string; efforts?: string[] }>,
 ): ProviderSummary {
   return {
     provider_id: providerId,
@@ -140,7 +140,7 @@ function providerSummary(
     models: models.map((model) => ({
       model_id: model.id,
       display_name: model.id,
-      reasoning_efforts: ["low", "medium", "high", "xhigh"],
+      reasoning_efforts: model.efforts ?? ["low", "medium", "high", "xhigh"],
       default_reasoning_effort: model.effort,
     })),
   };
@@ -401,7 +401,11 @@ describe("core Agent Team settings", () => {
         ]),
         providerSummary("codex", "Codex", [
           { id: "gpt-5.4", effort: "high" },
-          { id: "gpt-5.4-mini", effort: "low" },
+          {
+            id: "gpt-5.4-mini",
+            effort: "low",
+            efforts: ["low", "medium"],
+          },
         ]),
       ],
     });
@@ -426,6 +430,311 @@ describe("core Agent Team settings", () => {
         }),
       ),
     );
+  });
+
+  it("lists only the selected model's reported reasoning efforts", async () => {
+    const user = userEvent.setup();
+    const { client } = makeClient();
+    renderDialog(client, {
+      availableProviders: [
+        providerSummary("claude", "Claude", [
+          {
+            id: "claude-model-1",
+            effort: "high",
+            efforts: ["high", "max"],
+          },
+        ]),
+      ],
+    });
+    await screen.findByTestId("agent-team-agent-scout");
+    await user.click(screen.getByRole("button", { name: "Edit @scout" }));
+
+    const effortSelect = screen.getByLabelText("Reasoning effort");
+    const values = Array.from((effortSelect as HTMLSelectElement).options).map(
+      (option) => option.value,
+    );
+    expect(values).toEqual(["high", "max"]);
+    expect(values.map((value) => value.toLowerCase())).not.toContain("medium");
+    expect(
+      within(effortSelect).queryByRole("option", { name: /medium/i }),
+    ).toBeNull();
+    expect(
+      within(effortSelect).getByRole("option", { name: "High" }),
+    ).toBeInTheDocument();
+    expect(
+      within(effortSelect).getByRole("option", { name: "Max" }),
+    ).toBeInTheDocument();
+  });
+
+  it("normalizes an unsupported stored effort when opening the editor and never saves it", async () => {
+    const user = userEvent.setup();
+    const initial = builtinAgents().map((entry) =>
+      entry.agent_id === "scout"
+        ? { ...entry, reasoning_effort: "medium" }
+        : entry,
+    );
+    const { client, upsertAgent } = makeClient(initial);
+    renderDialog(client, {
+      availableProviders: [
+        providerSummary("claude", "Claude", [
+          {
+            id: "claude-model-1",
+            effort: "high",
+            efforts: ["high", "max"],
+          },
+        ]),
+      ],
+    });
+    await screen.findByTestId("agent-team-agent-scout");
+    await user.click(screen.getByRole("button", { name: "Edit @scout" }));
+
+    expect(screen.getByLabelText("Reasoning effort")).toHaveValue("high");
+    expect(
+      within(screen.getByLabelText("Reasoning effort")).queryByRole("option", {
+        name: /medium/i,
+      }),
+    ).toBeNull();
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() =>
+      expect(upsertAgent).toHaveBeenCalledWith(
+        expect.objectContaining({
+          agent_id: "scout",
+          provider: "claude",
+          model: "claude-model-1",
+          reasoning_effort: "high",
+        }),
+      ),
+    );
+    expect(
+      upsertAgent.mock.calls.every(
+        (call) => call[0].reasoning_effort !== "medium",
+      ),
+    ).toBe(true);
+  });
+
+  it("ignores a model default effort that is not in the reported effort list", async () => {
+    const user = userEvent.setup();
+    const initial = builtinAgents().map((entry) =>
+      entry.agent_id === "scout"
+        ? { ...entry, reasoning_effort: "low" }
+        : entry,
+    );
+    const { client, upsertAgent } = makeClient(initial);
+    renderDialog(client, {
+      availableProviders: [
+        providerSummary("claude", "Claude", [
+          {
+            id: "claude-model-1",
+            effort: "medium",
+            efforts: ["high", "max"],
+          },
+        ]),
+      ],
+    });
+    await screen.findByTestId("agent-team-agent-scout");
+    await user.click(screen.getByRole("button", { name: "Edit @scout" }));
+
+    const effortSelect = screen.getByLabelText("Reasoning effort");
+    expect(effortSelect).toHaveValue("");
+    expect(
+      within(effortSelect).getByRole("option", { name: "Default" }),
+    ).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() =>
+      expect(upsertAgent).toHaveBeenCalledWith(
+        expect.objectContaining({
+          agent_id: "scout",
+          provider: "claude",
+          model: "claude-model-1",
+          reasoning_effort: null,
+        }),
+      ),
+    );
+    expect(
+      upsertAgent.mock.calls.every(
+        (call) =>
+          call[0].reasoning_effort !== "medium" &&
+          call[0].reasoning_effort !== "low",
+      ),
+    ).toBe(true);
+  });
+
+  it("normalizes the default effort case to the catalog's canonical value", async () => {
+    const user = userEvent.setup();
+    const initial = builtinAgents().map((entry) =>
+      entry.agent_id === "scout"
+        ? { ...entry, reasoning_effort: "low" }
+        : entry,
+    );
+    const { client, upsertAgent } = makeClient(initial);
+    renderDialog(client, {
+      availableProviders: [
+        providerSummary("claude", "Claude", [
+          {
+            id: "claude-model-1",
+            effort: "HIGH",
+            efforts: ["high", "max"],
+          },
+        ]),
+      ],
+    });
+    await screen.findByTestId("agent-team-agent-scout");
+    await user.click(screen.getByRole("button", { name: "Edit @scout" }));
+
+    expect(screen.getByLabelText("Reasoning effort")).toHaveValue("high");
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() =>
+      expect(upsertAgent).toHaveBeenCalledWith(
+        expect.objectContaining({
+          agent_id: "scout",
+          provider: "claude",
+          model: "claude-model-1",
+          reasoning_effort: "high",
+        }),
+      ),
+    );
+    expect(
+      upsertAgent.mock.calls.every(
+        (call) =>
+          call[0].reasoning_effort !== "HIGH" &&
+          call[0].reasoning_effort !== "low",
+      ),
+    ).toBe(true);
+  });
+
+  it("matches a stored effort case-insensitively to the catalog's canonical value", async () => {
+    const user = userEvent.setup();
+    const initial = builtinAgents().map((entry) =>
+      entry.agent_id === "scout"
+        ? { ...entry, reasoning_effort: "HIGH" }
+        : entry,
+    );
+    const { client, upsertAgent } = makeClient(initial);
+    renderDialog(client, {
+      availableProviders: [
+        providerSummary("claude", "Claude", [
+          {
+            id: "claude-model-1",
+            effort: "max",
+            efforts: ["high", "max"],
+          },
+        ]),
+      ],
+    });
+    await screen.findByTestId("agent-team-agent-scout");
+    await user.click(screen.getByRole("button", { name: "Edit @scout" }));
+
+    expect(screen.getByLabelText("Reasoning effort")).toHaveValue("high");
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() =>
+      expect(upsertAgent).toHaveBeenCalledWith(
+        expect.objectContaining({
+          agent_id: "scout",
+          provider: "claude",
+          model: "claude-model-1",
+          reasoning_effort: "high",
+        }),
+      ),
+    );
+    expect(
+      upsertAgent.mock.calls.every(
+        (call) => call[0].reasoning_effort !== "HIGH",
+      ),
+    ).toBe(true);
+  });
+
+  it("resets reasoning effort when switching to a model that does not support it", async () => {
+    const user = userEvent.setup();
+    const initial = builtinAgents().map((entry) =>
+      entry.agent_id === "scout"
+        ? { ...entry, reasoning_effort: "medium" }
+        : entry,
+    );
+    const { client, upsertAgent } = makeClient(initial);
+    renderDialog(client, {
+      availableProviders: [
+        providerSummary("claude", "Claude", [
+          { id: "claude-model-1", effort: "medium" },
+          {
+            id: "claude-model-2",
+            effort: "high",
+            efforts: ["high", "low"],
+          },
+        ]),
+      ],
+    });
+    await screen.findByTestId("agent-team-agent-scout");
+    await user.click(screen.getByRole("button", { name: "Edit @scout" }));
+    expect(screen.getByLabelText("Reasoning effort")).toHaveValue("medium");
+
+    await user.selectOptions(screen.getByLabelText("Model"), "claude-model-2");
+    expect(screen.getByLabelText("Model")).toHaveValue("claude-model-2");
+    expect(screen.getByLabelText("Reasoning effort")).toHaveValue("high");
+
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() =>
+      expect(upsertAgent).toHaveBeenCalledWith(
+        expect.objectContaining({
+          agent_id: "scout",
+          provider: "claude",
+          model: "claude-model-2",
+          reasoning_effort: "high",
+        }),
+      ),
+    );
+    expect(
+      upsertAgent.mock.calls.every(
+        (call) => call[0].reasoning_effort !== "medium",
+      ),
+    ).toBe(true);
+  });
+
+  it("resets reasoning effort when switching to a provider that does not support it", async () => {
+    const user = userEvent.setup();
+    const initial = builtinAgents().map((entry) =>
+      entry.agent_id === "scout"
+        ? { ...entry, reasoning_effort: "medium" }
+        : entry,
+    );
+    const { client, upsertAgent } = makeClient(initial);
+    renderDialog(client, {
+      availableProviders: [
+        providerSummary("claude", "Claude", [
+          { id: "claude-model-1", effort: "medium" },
+        ]),
+        providerSummary("codex", "Codex", [
+          {
+            id: "gpt-codex",
+            effort: "high",
+            efforts: ["high", "low"],
+          },
+        ]),
+      ],
+    });
+    await screen.findByTestId("agent-team-agent-scout");
+    await user.click(screen.getByRole("button", { name: "Edit @scout" }));
+    expect(screen.getByLabelText("Reasoning effort")).toHaveValue("medium");
+
+    await user.selectOptions(screen.getByLabelText("Provider"), "codex");
+    expect(screen.getByLabelText("Model")).toHaveValue("gpt-codex");
+    expect(screen.getByLabelText("Reasoning effort")).toHaveValue("high");
+
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() =>
+      expect(upsertAgent).toHaveBeenCalledWith(
+        expect.objectContaining({
+          agent_id: "scout",
+          provider: "codex",
+          model: "gpt-codex",
+          reasoning_effort: "high",
+        }),
+      ),
+    );
+    expect(
+      upsertAgent.mock.calls.every(
+        (call) => call[0].reasoning_effort !== "medium",
+      ),
+    ).toBe(true);
   });
 
   it("toggles heterogeneous avoidance inside the expanded editor", async () => {

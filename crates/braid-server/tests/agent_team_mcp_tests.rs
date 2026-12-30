@@ -1718,9 +1718,19 @@ async fn agent_team_workflow_submit_plan_binds_artifact_and_status_reports_gate(
         structured["run"]["stages"][1]["plan_scope_conflicts"],
         json!([])
     );
+    let managed_plan_path = rig
+        ._dir
+        .path()
+        .join("agent-team-plans")
+        .join(&rig.thread_id)
+        .join(format!("{run_id}.md"));
     assert_eq!(
         structured["artifact"]["path"],
-        json!(format!(".braid/plans/{run_id}.md"))
+        json!(managed_plan_path.to_string_lossy())
+    );
+    assert!(
+        !rig._dir.path().join("repo").join(".braid").exists(),
+        "managed plan must not pollute the project workspace"
     );
 
     let invalid = call_tool(

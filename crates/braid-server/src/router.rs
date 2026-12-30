@@ -119,17 +119,15 @@ impl ApiError {
     }
 }
 
-/// Load a visible project or report it missing.
+/// Load a project, including the hidden No Project space, or report it missing.
 pub(crate) async fn require_project(
     state: &ServerState,
     project_id: &str,
 ) -> Result<braid_protocol::domain::Project, ApiError> {
     state
         .storage
-        .list_projects()
+        .get_project(project_id)
         .await?
-        .into_iter()
-        .find(|project| project.project_id == project_id)
         .ok_or_else(|| ApiError::not_found("project not found"))
 }
 
@@ -572,7 +570,9 @@ fn build_router_with_browser(state: Arc<ServerState>) -> (Router, Arc<BrowserGat
         )
         .route(
             "/threads/{thread_id}/artifacts/{artifact_id}",
-            patch(api_thread_artifacts::set_pinned).delete(api_thread_artifacts::delete),
+            get(api_thread_artifacts::content)
+                .patch(api_thread_artifacts::set_pinned)
+                .delete(api_thread_artifacts::delete),
         )
         .route("/plugins", get(api_plugins::list))
         .route("/plugins/refresh", post(api_plugins::refresh))

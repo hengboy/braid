@@ -70,8 +70,18 @@ const PASSWORD_ENV: &str = "OPENCODE_SERVER_PASSWORD";
 /// Argument vector that starts a loopback server on an arbitrary port.
 const MANAGED_ARGS: [&str; 5] = ["serve", "--hostname", "127.0.0.1", "--port", "0"];
 
-/// Key of the single shared managed server in the adapter's server pool.
-const MANAGED_SERVER_KEY: &str = "shared";
+/// Pool key of the no-access server discovery probes and forks talk to.
+const PROBE_SERVER_KEY: &str = "probe";
+
+/// Pool key of the shared Agent Team leaf server.
+const LEAF_SERVER_KEY: &str = "leaf";
+
+/// Maximum number of managed servers kept in the adapter pool before the least recently used
+/// idle entry is terminated.
+const MAX_MANAGED_SERVERS: usize = 8;
+
+/// Rebuild a managed server when its injected scoped browser token is this close to expiry.
+const BROWSER_TOKEN_REFRESH_MARGIN_MS: i64 = 5 * 60 * 1000;
 
 /// Model offered while the server catalog cannot be read.
 const PLACEHOLDER_MODEL_ID: &str = "opencode/default";
@@ -128,13 +138,24 @@ const MAX_WAKE_BUFFER_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum number of live child references one wait event carries.
 const MAX_WAIT_REFERENCES: usize = 64;
 
-/// Epoch milliseconds `duration` after now, used as a wait lease deadline on the wire.
-fn epoch_ms_after(duration: Duration) -> i64 {
-    let now_ms = SystemTime::now()
+/// Epoch milliseconds now.
+fn epoch_ms_now() -> i64 {
+    SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
-        .as_millis() as i64;
-    now_ms.saturating_add(duration.as_millis() as i64)
+        .as_millis() as i64
+}
+
+/// Epoch milliseconds `duration` after now, used as a wait lease deadline on the wire.
+fn epoch_ms_after(duration: Duration) -> i64 {
+    epoch_ms_now().saturating_add(duration.as_millis() as i64)
+}
+
+/// Whether a scoped token expires soon enough that a managed server must be rebuilt.
+fn token_nearing_expiry(expires_at_ms: Option<i64>) -> bool {
+    expires_at_ms.is_some_and(|expires_at| {
+        epoch_ms_now() >= expires_at.saturating_sub(BROWSER_TOKEN_REFRESH_MARGIN_MS)
+    })
 }
 
 /// One active wait published for an OpenCode turn.
@@ -184,6 +205,22 @@ struct ManagedServer {
     process: Arc<ManagedProcess>,
     /// Held so the child keeps its piped stdin open for as long as the server runs.
     _stdin: ChildStdin,
+    /// Expiry of the scoped browser token baked into this server's config, when it carries one.
+    expires_at_ms: Option<i64>,
+    /// Last time a turn or discovery reused this server, for pool LRU eviction.
+    last_used: Mutex<Instant>,
+}
+
+impl ManagedServer {
+    /// Records that this server was just reused.
+    fn touch(&self) {
+        *self.last_used.lock_or_recover() = Instant::now();
+    }
+
+    /// Whether this server must be replaced instead of reused for the next turn.
+    fn needs_rebuild(&self) -> bool {
+        self.process.has_exited() || token_nearing_expiry(self.expires_at_ms)
+    }
 }
 
 /// One child tool result that arrived before its child session (or its follow-up round) was known.
@@ -1555,11 +1592,6 @@ impl OpenCodeAdapter {
         binding
     }
 
-    /// Resolves scoped browser MCP access for the turn context, when the host provides one.
-    async fn browser_access(&self, ctx: Option<&TurnContext>) -> Option<BrowserMcpAccess> {
-        self.browser_access_for_turn(ctx).await.1
-    }
-
     /// Resolves the binding's restriction flag together with its scoped browser access.
     async fn browser_access_for_turn(
         &self,
@@ -1572,6 +1604,27 @@ impl OpenCodeAdapter {
         let binding = self.browser_binding(ctx);
         let restricted = binding.restricted_browser_only;
         (restricted, browser_mcp::resolve_access(&binding).await)
+    }
+
+    /// Pool key of the managed server that serves one non-restricted, non-lightweight turn.
+    ///
+    /// A main session is isolated per thread so its controller token binds exactly that thread, an
+    /// Agent Team leaf worker shares the leaf server, and any other run-scoped child is isolated by
+    /// thread and run id.
+    fn managed_server_key(&self, ctx: &TurnContext) -> String {
+        let binding = self.browser_binding(Some(ctx));
+        if binding.agent_team_leaf {
+            LEAF_SERVER_KEY.to_owned()
+        } else if let Some(run_id) = binding
+            .agent_team_run_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|run_id| !run_id.is_empty())
+        {
+            format!("run:{}:{run_id}", ctx.thread_id)
+        } else {
+            format!("controller:{}", ctx.thread_id)
+        }
     }
 
     /// Resolves the server this turn talks to, keeping restricted subagent turns isolated.
@@ -1612,16 +1665,17 @@ impl OpenCodeAdapter {
         if ctx.lightweight {
             return self.lightweight_managed_endpoint(&ctx.cwd, &ctx.env).await;
         }
-        self.managed_endpoint(&ctx.cwd, &ctx.env, access.as_ref())
+        let key = self.managed_server_key(ctx);
+        self.managed_endpoint(&key, &ctx.cwd, &ctx.env, access.as_ref())
             .await
             .map(|endpoint| (endpoint, None))
     }
 
-    /// Resolves the managed server for a lightweight turn without claiming the shared server slot.
+    /// Resolves the managed server for a lightweight turn without claiming a pool slot.
     ///
-    /// An already running shared child is reused with browser access disabled; otherwise a
-    /// dedicated server starts without browser access and is returned for the turn runtime to own,
-    /// so a later real thread never reuses a server started from lightweight generation.
+    /// An already running managed execution server is reused with browser access disabled;
+    /// otherwise a dedicated server starts without browser access and is returned for the turn
+    /// runtime to own, so lightweight generation never registers its own server in the pool.
     async fn lightweight_managed_endpoint(
         &self,
         cwd: &std::path::Path,
@@ -1629,7 +1683,12 @@ impl OpenCodeAdapter {
     ) -> Result<(Arc<ServerEndpoint>, Option<Arc<ManagedServer>>), AdapterError> {
         {
             let managed = self.managed.lock().await;
-            if let Some(server) = managed.get(MANAGED_SERVER_KEY) {
+            if let Some(server) = managed
+                .values()
+                .filter(|server| !server.process.has_exited())
+                .max_by_key(|server| *server.last_used.lock_or_recover())
+            {
+                server.touch();
                 *self.last_used.lock_or_recover() = Instant::now();
                 return Ok((server.endpoint.clone(), None));
             }
@@ -1661,26 +1720,89 @@ impl OpenCodeAdapter {
         Ok(endpoint)
     }
 
-    /// Resolves the shared managed server, starting it in `cwd` when none runs yet.
+    /// Resolves one pooled managed server, starting or rebuilding it in `cwd` when needed.
     ///
-    /// A managed child is shared by every turn and every later operation of the adapter, so a turn
-    /// that finds a live server reuses it and only marks it as just used.
+    /// A server is reused only while its child is alive and its injected scoped browser token is
+    /// not within the refresh margin of expiry. A stale or exited entry is terminated and rebuilt
+    /// with the access freshly resolved for the current turn. The pool is bounded: the least
+    /// recently used entry that no active turn, background job, or pending wake still occupies is
+    /// terminated before a new server is inserted.
     async fn managed_endpoint(
         &self,
+        key: &str,
         cwd: &std::path::Path,
         env: &[(String, String)],
         access: Option<&BrowserMcpAccess>,
     ) -> Result<Arc<ServerEndpoint>, AdapterError> {
         let mut managed = self.managed.lock().await;
-        if let Some(server) = managed.get(MANAGED_SERVER_KEY) {
+        if let Some(server) = managed.get(key)
+            && !server.needs_rebuild()
+        {
+            server.touch();
             *self.last_used.lock_or_recover() = Instant::now();
             return Ok(server.endpoint.clone());
         }
+        if let Some(stale) = managed.remove(key) {
+            stale.process.terminate().await;
+        }
         let server = self.spawn_managed(cwd, env, access).await?;
         let endpoint = server.endpoint.clone();
-        managed.insert(MANAGED_SERVER_KEY.to_owned(), server);
+        self.evict_managed_servers(&mut managed, key).await;
+        managed.insert(key.to_owned(), server);
+        *self.last_used.lock_or_recover() = Instant::now();
         self.notify_managed_ready();
         Ok(endpoint)
+    }
+
+    /// Terminates the least recently used unoccupied managed servers until the pool has room.
+    async fn evict_managed_servers(
+        &self,
+        managed: &mut HashMap<String, Arc<ManagedServer>>,
+        keep_key: &str,
+    ) {
+        while managed.len() >= MAX_MANAGED_SERVERS {
+            let victim = managed
+                .iter()
+                .filter(|(key, _)| key.as_str() != keep_key)
+                .filter(|(_, server)| !self.endpoint_in_use(&server.endpoint))
+                .map(|(key, server)| (key.clone(), *server.last_used.lock_or_recover()))
+                .min_by_key(|(_, last_used)| *last_used)
+                .map(|(key, _)| key);
+            let Some(victim) = victim else {
+                break;
+            };
+            if let Some(server) = managed.remove(&victim) {
+                server.process.terminate().await;
+            }
+        }
+    }
+
+    /// Whether an active turn, live background job, or pending wake still occupies `endpoint`.
+    fn endpoint_in_use(&self, endpoint: &Arc<ServerEndpoint>) -> bool {
+        {
+            let turns = self.turns.turns.lock_or_recover();
+            if turns.values().any(|entry| {
+                !entry.runtime.monitor.is_finished()
+                    && same_endpoint(&entry.runtime.endpoint, endpoint)
+            }) {
+                return true;
+            }
+        }
+        {
+            let jobs = self.jobs.lock_or_recover();
+            if jobs
+                .values()
+                .any(|tracking| tracking.live && same_endpoint(&tracking.endpoint, endpoint))
+            {
+                return true;
+            }
+        }
+        let wakes = self.wake_pending.lock_or_recover();
+        wakes.values().any(|slot| {
+            slot.source_runtime
+                .upgrade()
+                .is_some_and(|runtime| same_endpoint(&runtime.endpoint, endpoint))
+        })
     }
 
     /// Resolves the server a catalog read talks to, without starting a managed child.
@@ -1698,7 +1820,16 @@ impl OpenCodeAdapter {
             }));
         }
         let managed = self.managed.lock().await;
-        let server = managed.get(MANAGED_SERVER_KEY)?;
+        let server = managed
+            .get(PROBE_SERVER_KEY)
+            .filter(|server| !server.process.has_exited())
+            .or_else(|| {
+                managed
+                    .values()
+                    .filter(|server| !server.process.has_exited())
+                    .max_by_key(|server| *server.last_used.lock_or_recover())
+            })?;
+        server.touch();
         *self.last_used.lock_or_recover() = Instant::now();
         Some(server.endpoint.clone())
     }
@@ -1901,6 +2032,8 @@ impl OpenCodeAdapter {
             }),
             process,
             _stdin: io.stdin,
+            expires_at_ms: access.and_then(|access| access.expires_at_ms),
+            last_used: Mutex::new(Instant::now()),
         }))
     }
 
@@ -2572,9 +2705,10 @@ impl ProviderAdapter for OpenCodeAdapter {
                 if self.executable_program.is_none() {
                     return Ok(vec![fallback_model()]);
                 }
-                let (_, access) = self.browser_access_for_turn(None).await;
+                // A model probe never carries a scoped browser token: it starts or reuses the
+                // no-access pool server so a later execution server is never polluted by it.
                 match self
-                    .managed_endpoint(&std::env::temp_dir(), &[], access.as_ref())
+                    .managed_endpoint(PROBE_SERVER_KEY, &std::env::temp_dir(), &[], None)
                     .await
                 {
                     Ok(endpoint) => (endpoint, true),
@@ -3106,8 +3240,9 @@ impl ProviderAdapter for OpenCodeAdapter {
                 password: self.password.clone(),
             }),
             None => {
-                let access = self.browser_access(None).await;
-                self.managed_endpoint(&std::env::temp_dir(), &[], access.as_ref())
+                // A fork is a bound-free probe, so it uses the no-access pool server and never a
+                // thread-less execution token that could pollute a controller server.
+                self.managed_endpoint(PROBE_SERVER_KEY, &std::env::temp_dir(), &[], None)
                     .await?
             }
         };
@@ -4633,6 +4768,7 @@ mod tests {
                     subagent_id: None,
                     restricted_browser_only: false,
                     session_ids: Vec::new(),
+                    expires_at_ms: None,
                 })
             })
         }

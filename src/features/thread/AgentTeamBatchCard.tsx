@@ -7,8 +7,9 @@ import type {
   AgentTeamWorkerSummary,
   Approval,
 } from "@braid/protocol-ts";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { AgentLogo } from "@/components/agentic/agent-logo";
+import { MarkdownText } from "@/components/agentic/markdown-text";
 import { formatMessageTime } from "@/components/agentic/message-bubble";
 import { Button } from "@/components/ui/button";
 import { describeError, failureOf } from "@/lib/errors";
@@ -439,6 +440,10 @@ function AgentTeamBatchRow({
     ? pending?.question?.trim() || t("Waiting decision")
     : worker.latest_progress?.trim() || worker.title.trim() || t(status.label);
   const mergeTarget = resolveWorkerMergeTarget(worker, relatedWorkers);
+  const running =
+    worker.status === "queued" ||
+    worker.status === "preparing" ||
+    worker.status === "running";
   const relayActions = buildAgentTeamWorkerRelayActions({
     worker,
     relatedWorkers,
@@ -549,7 +554,7 @@ function AgentTeamBatchRow({
           </button>
         ) : null}
       </div>
-      {relayActions.length > 0 ? (
+      {!running && relayActions.length > 0 ? (
         <div
           data-testid="agent-worker-relay"
           className="pointer-events-none absolute top-1/2 right-8 z-10 flex -translate-y-1/2 items-center gap-1 rounded-md border border-border bg-surface-raised/95 px-1.5 py-1 opacity-0 shadow-sm transition-opacity group-hover/row:pointer-events-auto group-hover/row:opacity-100 group-focus-within/row:pointer-events-auto group-focus-within/row:opacity-100"
@@ -606,15 +611,24 @@ export function AgentTeamAutoLog({
 export type AgentTeamPlanCardProps = {
   run: AgentTeamPlaybookRun;
   planArtifactName?: string | null;
+  /** Path of the plan artifact, used by the open-full-artifact action. */
+  planArtifactPath?: string | null;
+  /** Reads the bound plan artifact's Markdown body for inline preview. */
+  onReadPlanArtifact?: (artifactId: string) => Promise<string> | string;
+  /** Opens the full plan artifact in a workspace file tab. */
+  onOpenArtifact?: (path: string) => void;
   onAdvance?: (run: AgentTeamPlaybookRun, note?: string | null) => unknown;
   onRequestPlanRevision?: (run: AgentTeamPlaybookRun) => unknown;
   onCommand?: (command: Record<string, unknown>) => unknown;
 };
 
-/** Focal plan confirmation card with the write scope / verify table. */
+/** Focal plan confirmation card with the plan body and write scope / verify table. */
 export function AgentTeamPlanCard({
   run,
   planArtifactName,
+  planArtifactPath,
+  onReadPlanArtifact,
+  onOpenArtifact,
   onAdvance,
   onRequestPlanRevision,
   onCommand,
@@ -622,6 +636,10 @@ export function AgentTeamPlanCard({
   const t = useT();
   const [busy, setBusy] = useState<"advance" | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [planContent, setPlanContent] = useState<string | null>(null);
+  const [planLoading, setPlanLoading] = useState(false);
+  const [planLoadError, setPlanLoadError] = useState(false);
+  const [planExpanded, setPlanExpanded] = useState(false);
   const stage =
     run.stages.find((entry) => entry.stage_id === "plan_confirm") ??
     currentPlaybookStage(run);
@@ -629,6 +647,35 @@ export function AgentTeamPlanCard({
   const conflicts = stage?.plan_scope_conflicts ?? [];
   const artifactId = stage?.plan_artifact_id?.trim() || null;
   const artifactBound = artifactId !== null;
+  useEffect(() => {
+    let cancelled = false;
+    setPlanContent(null);
+    setPlanLoadError(false);
+    setPlanExpanded(false);
+    if (!artifactId || !onReadPlanArtifact) {
+      setPlanLoading(false);
+      return;
+    }
+    setPlanLoading(true);
+    const load = async () => {
+      try {
+        const text = await onReadPlanArtifact(artifactId);
+        if (!cancelled) {
+          setPlanContent(text);
+          setPlanLoading(false);
+        }
+      } catch {
+        if (!cancelled) {
+          setPlanLoadError(true);
+          setPlanLoading(false);
+        }
+      }
+    };
+    void load();
+    return () => {
+      cancelled = true;
+    };
+  }, [artifactId, onReadPlanArtifact]);
   const count = directions.length;
   const artifactLabel = planArtifactName?.trim() || artifactId;
   const advance = onAdvance
@@ -685,6 +732,57 @@ export function AgentTeamPlanCard({
         ) : null}
       </div>
       <div className="flex flex-col gap-2.5 px-3.5 py-3">
+        {artifactBound ? (
+          <div
+            data-testid="agent-team-plan-content"
+            className="flex flex-col gap-1.5 rounded-md border border-border bg-surface-muted px-2.5 py-2"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-[11px] font-medium text-muted-foreground">
+                {t("Plan document")}
+              </span>
+              <div className="flex items-center gap-1.5">
+                {planContent !== null ? (
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    aria-expanded={planExpanded}
+                    onClick={() => setPlanExpanded((expanded) => !expanded)}
+                  >
+                    {t(planExpanded ? "Collapse plan" : "Show full plan")}
+                  </Button>
+                ) : null}
+                {planArtifactPath && onOpenArtifact ? (
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={() => onOpenArtifact(planArtifactPath)}
+                  >
+                    {t("Open full artifact")}
+                  </Button>
+                ) : null}
+              </div>
+            </div>
+            {planLoading ? (
+              <p className="text-[11.5px] text-muted-foreground">
+                {t("Loading plan…")}
+              </p>
+            ) : planLoadError ? (
+              <p role="alert" className="text-[11.5px] text-danger">
+                {t("The plan content could not be loaded.")}
+              </p>
+            ) : planContent !== null ? (
+              <div
+                className={cn(
+                  "rounded-md border border-border bg-surface px-2.5 py-2 text-xs",
+                  !planExpanded && "max-h-64 overflow-y-auto",
+                )}
+              >
+                <MarkdownText text={planContent} onOpenFile={onOpenArtifact} />
+              </div>
+            ) : null}
+          </div>
+        ) : null}
         <table className="w-full border-collapse text-xs">
           <thead>
             <tr className="text-[11px] text-muted-foreground">
@@ -1078,7 +1176,7 @@ export function AgentTeamHandoffDivider({ rounds }: { rounds: number }) {
       <span aria-hidden="true" className="h-px flex-1 bg-accent/30" />
       <span className="min-w-0 text-center">
         {t(
-          "Switched to Orchestrator · kept {rounds} discussion rounds and injected a 16KB handoff brief",
+          "Switched to Orchestrator · kept {rounds} discussion rounds with structured handoff brief",
           { rounds },
         )}
       </span>

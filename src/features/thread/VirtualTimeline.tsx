@@ -158,6 +158,13 @@ export type VirtualTimelineProps = {
   agentTeamPolicy?: AgentTeamPolicy | null;
   /** Filename of the plan artifact bound to a plan confirmation gate. */
   planArtifactName?: string | null;
+  /** Path of the plan artifact bound to a plan confirmation gate. */
+  planArtifactPath?: string | null;
+  /** Reads one thread artifact's Markdown body for inline plan preview. */
+  onReadThreadArtifact?: (
+    threadId: string,
+    artifactId: string,
+  ) => Promise<string>;
   /** Requests the composer prefill for a plan revision; never advances. */
   onRequestPlanRevision?: (run: AgentTeamPlaybookRun) => unknown;
   /** In-place promotion handoff inserted after the last pre-promotion turn. */
@@ -1059,6 +1066,8 @@ export function VirtualTimeline({
   playbooks = EMPTY_PLAYBOOKS,
   agentTeamPolicy = null,
   planArtifactName = null,
+  planArtifactPath = null,
+  onReadThreadArtifact,
   onRequestPlanRevision,
   orchestratorHandoff = null,
   projectRootPath = null,
@@ -1085,6 +1094,13 @@ export function VirtualTimeline({
   const unavailableBlob = useCallback(
     () => Promise.reject(new Error(t("Tool output is unavailable."))),
     [t],
+  );
+  const readPlanArtifact = useCallback(
+    (artifactId: string) =>
+      onReadThreadArtifact && threadId
+        ? onReadThreadArtifact(threadId, artifactId)
+        : Promise.reject(new Error(t("The plan content could not be loaded."))),
+    [onReadThreadArtifact, threadId, t],
   );
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>(
@@ -2009,6 +2025,11 @@ export function VirtualTimeline({
           <AgentTeamPlanCard
             run={row.run}
             planArtifactName={planArtifactName}
+            planArtifactPath={planArtifactPath}
+            onReadPlanArtifact={
+              onReadThreadArtifact && threadId ? readPlanArtifact : undefined
+            }
+            onOpenArtifact={onOpenFile}
             onRequestPlanRevision={onRequestPlanRevision}
             onCommand={onCommand}
           />

@@ -1,10 +1,12 @@
 //! Behavior tests for the native OpenCode v2 adapter against an offline HTTP+SSE mock server.
 
 use std::collections::{HashMap, VecDeque};
+use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
@@ -15,6 +17,9 @@ use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post};
 use axum::{Json, Router};
+use braid_adapters::acp::browser_mcp::{
+    self, BrowserMcpAccess, BrowserMcpBinding, BrowserMcpProvider,
+};
 use braid_adapters::opencode::OpenCodeAdapter;
 use braid_core::config::OpenCodeMcpPolicy;
 use braid_core::ports::{
@@ -9262,5 +9267,467 @@ async fn lightweight_generation_never_shares_the_managed_server() {
         vec!["gateway/deepseek-v4.1-flash"],
         "the shared server must stay registered after lightweight generation: {still_running:?}"
     );
+    drop(adapter);
+}
+
+const POOL_THREAD_PREFIX: &str = "pool-p0-thread-";
+const POOL_WORKER_PREFIX: &str = "pool-p0-worker-";
+
+#[cfg(unix)]
+fn pool_now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64
+}
+
+/// Grants scoped browser access only for this test's unique thread/worker names so a process-wide
+/// provider installed for one test cannot change the MCP config of any sibling test.
+#[cfg(unix)]
+struct PoolRecordingProvider {
+    calls: Arc<StdMutex<Vec<BrowserMcpBinding>>>,
+}
+
+#[cfg(unix)]
+impl BrowserMcpProvider for PoolRecordingProvider {
+    fn issue_access<'a>(
+        &'a self,
+        binding: &'a BrowserMcpBinding,
+    ) -> Pin<Box<dyn Future<Output = Option<BrowserMcpAccess>> + Send + 'a>> {
+        Box::pin(async move {
+            let thread = binding.thread_id.as_deref().unwrap_or_default();
+            let granted = if binding.agent_team_leaf {
+                binding
+                    .agent_team_run_id
+                    .as_deref()
+                    .is_some_and(|run_id| run_id.starts_with(POOL_WORKER_PREFIX))
+            } else {
+                thread.starts_with(POOL_THREAD_PREFIX)
+            };
+            if !granted {
+                return None;
+            }
+            let token = if binding.agent_team_leaf {
+                format!(
+                    "leaf-token:{}",
+                    binding.agent_team_run_id.as_deref().unwrap_or_default()
+                )
+            } else {
+                format!("controller-token:{thread}")
+            };
+            let expires_at_ms = if thread.ends_with("-expiring") {
+                Some(pool_now_ms() + 60_000)
+            } else {
+                Some(pool_now_ms() + 3_600_000)
+            };
+            self.calls
+                .lock()
+                .expect("record lock")
+                .push(binding.clone());
+            Some(BrowserMcpAccess {
+                base_url: "http://127.0.0.1:7420".to_owned(),
+                token,
+                actor: binding.actor.clone(),
+                project_id: binding.project_id.clone(),
+                thread_id: binding.thread_id.clone(),
+                subagent_id: binding.subagent_id.clone(),
+                restricted_browser_only: binding.restricted_browser_only,
+                session_ids: binding.session_ids.clone(),
+                expires_at_ms,
+            })
+        })
+    }
+}
+
+#[cfg(unix)]
+struct ClearBrowserProvider;
+
+#[cfg(unix)]
+impl Drop for ClearBrowserProvider {
+    fn drop(&mut self) {
+        browser_mcp::clear_provider();
+    }
+}
+
+/// Writes a fake `opencode serve` that appends each spawn's `OPENCODE_CONFIG_CONTENT` as one line
+/// to `config_log` and records a TERM trap in `kill_log`.
+#[cfg(unix)]
+fn write_pool_recording_managed_script(
+    dir: &Path,
+    name: &str,
+    password: &str,
+    url: &str,
+    config_log: &Path,
+    kill_log: &Path,
+) -> PathBuf {
+    let executable = dir.join(name);
+    let script = format!(
+        r#"#!/bin/sh
+trap 'printf "killed\n" >> "{kill_log}"; exit 0' TERM INT
+printf '%s\n' "$OPENCODE_CONFIG_CONTENT" >> "{config_log}"
+printf 'server listening on {url}\n'
+printf 'server password {password}\n'
+while :; do sleep 1; done
+"#,
+        kill_log = kill_log.display(),
+        config_log = config_log.display(),
+        url = url,
+        password = password,
+    );
+    std::fs::write(&executable, script).expect("write pool recording executable");
+    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755))
+        .expect("make pool recording executable runnable");
+    executable
+}
+
+#[cfg(unix)]
+fn recorded_pool_configs(path: &Path) -> Vec<Value> {
+    std::fs::read_to_string(path)
+        .unwrap_or_else(|error| panic!("read config log {}: {error}", path.display()))
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str(line).expect("config log line is JSON"))
+        .collect()
+}
+
+#[cfg(unix)]
+fn pool_config_bearer(config: &Value) -> Option<String> {
+    config
+        .pointer("/mcp/servers/braid-browser/headers/Authorization")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+}
+
+#[cfg(unix)]
+async fn run_pool_turn(
+    adapter: &OpenCodeAdapter,
+    dir: &Path,
+    thread_id: &str,
+    turn_id: &str,
+    leaf: bool,
+    run_id: Option<&str>,
+) {
+    let mut turn = ctx(dir, None);
+    turn.thread_id = thread_id.to_owned();
+    turn.turn_id = turn_id.to_owned();
+    turn.agent_team_leaf = leaf;
+    turn.agent_team_run_id = run_id.map(str::to_owned);
+    let (tx, mut rx) = mpsc::channel(64);
+    adapter.start_turn(turn, tx).await.expect("start pool turn");
+    let events = collect_to_completion(&mut rx).await;
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, NormalizedAgentEvent::TurnCompleted { .. })),
+        "pool turn {turn_id} did not complete: {events:?}"
+    );
+}
+
+/// Proves server pool isolation across probe, controller, leaf, and expiry scopes in one real
+/// sequence: an on-demand model probe never asks for a token, every controller thread gets an
+/// isolated server/token, leaf workers share the leaf server, each thread reuses its own server,
+/// and a controller token near expiry rebuilds its server.
+#[cfg(unix)]
+#[tokio::test]
+async fn managed_pool_is_scoped_by_probe_controller_thread_leaf_and_token_expiry() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let server = start_mock("managed-pass", succeeded_script(), "recovered final").await;
+    server
+        .set_catalog(json!({
+            "data": [
+                catalog_model(
+                    "gateway",
+                    "deepseek-v4.1-flash",
+                    "DeepSeek V4.1 Flash (latest)",
+                    true,
+                    &["high"]
+                )
+            ]
+        }))
+        .await;
+    let config_log = dir.path().join("pool-configs.log");
+    let kill_log = dir.path().join("pool-kills.log");
+    let executable = write_pool_recording_managed_script(
+        dir.path(),
+        "fake-opencode-pool.sh",
+        "managed-pass",
+        &server.url,
+        &config_log,
+        &kill_log,
+    );
+    let adapter = OpenCodeAdapter::new()
+        .with_executable(executable)
+        .with_extension_home(dir.path().join("empty-home"))
+        .with_idle_reap_secs(Duration::from_secs(3600));
+
+    let calls = Arc::new(StdMutex::new(Vec::new()));
+    browser_mcp::install_provider(Arc::new(PoolRecordingProvider {
+        calls: Arc::clone(&calls),
+    }));
+    let _clear = ClearBrowserProvider;
+
+    // 1. An on-demand probe starts the no-access probe server and never asks for a scoped token.
+    let models = tokio::time::timeout(Duration::from_secs(10), adapter.list_models_on_demand())
+        .await
+        .expect("on-demand probe settles")
+        .expect("on-demand discovery");
+    assert_eq!(models[0].model_id, "gateway/deepseek-v4.1-flash");
+    assert!(
+        calls.lock().expect("record lock").is_empty(),
+        "on-demand probe must not call the scoped access provider: {:?}",
+        calls.lock().expect("record lock")
+    );
+    let configs = recorded_pool_configs(&config_log);
+    assert_eq!(configs.len(), 1, "probe spawns exactly one server");
+    assert!(
+        pool_config_bearer(&configs[0]).is_none(),
+        "probe config must not carry braid-browser MCP credentials: {}",
+        configs[0]
+    );
+    assert!(
+        !configs[0].to_string().contains("Bearer "),
+        "probe config must not carry any bearer token: {}",
+        configs[0]
+    );
+
+    // 2. Thread A controller gets its own server with a thread-A controller token.
+    run_pool_turn(
+        &adapter,
+        dir.path(),
+        "pool-p0-thread-a",
+        "pool-p0-turn-a1",
+        false,
+        None,
+    )
+    .await;
+    let recorded = calls.lock().expect("record lock").clone();
+    assert_eq!(
+        recorded.len(),
+        1,
+        "controller turn resolves one binding: {recorded:?}"
+    );
+    assert_eq!(recorded[0].thread_id.as_deref(), Some("pool-p0-thread-a"));
+    assert!(!recorded[0].agent_team_leaf);
+    assert_eq!(recorded[0].agent_team_run_id, None);
+    let configs = recorded_pool_configs(&config_log);
+    assert_eq!(
+        configs.len(),
+        2,
+        "thread-A controller spawns its own server"
+    );
+    assert_eq!(
+        pool_config_bearer(&configs[1]).as_deref(),
+        Some("Bearer controller-token:pool-p0-thread-a"),
+        "controller server must carry its exact thread-A controller token"
+    );
+
+    // 3. Repeating thread A reuses the same controller server without another spawn.
+    run_pool_turn(
+        &adapter,
+        dir.path(),
+        "pool-p0-thread-a",
+        "pool-p0-turn-a2",
+        false,
+        None,
+    )
+    .await;
+    assert_eq!(
+        calls.lock().expect("record lock").len(),
+        2,
+        "thread-A turn resolves access again"
+    );
+    assert_eq!(
+        recorded_pool_configs(&config_log).len(),
+        2,
+        "thread-A controller reuses its pooled server"
+    );
+
+    // 4. A leaf worker lands on the separate leaf server with leaf scope only.
+    run_pool_turn(
+        &adapter,
+        dir.path(),
+        "pool-p0-thread-a",
+        "pool-p0-turn-leaf-1",
+        true,
+        Some("pool-p0-worker-1"),
+    )
+    .await;
+    let recorded = calls.lock().expect("record lock").clone();
+    assert_eq!(recorded.len(), 3);
+    assert!(recorded[2].agent_team_leaf);
+    assert_eq!(
+        recorded[2].agent_team_run_id.as_deref(),
+        Some("pool-p0-worker-1")
+    );
+    let configs = recorded_pool_configs(&config_log);
+    assert_eq!(
+        configs.len(),
+        3,
+        "leaf worker spawns the separate leaf server"
+    );
+    assert_eq!(
+        pool_config_bearer(&configs[2]).as_deref(),
+        Some("Bearer leaf-token:pool-p0-worker-1"),
+        "leaf server must carry the leaf token, never controller identity"
+    );
+
+    // 5. A second leaf worker reuses the leaf server; its binding is still leaf scoped.
+    run_pool_turn(
+        &adapter,
+        dir.path(),
+        "pool-p0-thread-a",
+        "pool-p0-turn-leaf-2",
+        true,
+        Some("pool-p0-worker-2"),
+    )
+    .await;
+    let recorded = calls.lock().expect("record lock").clone();
+    assert_eq!(recorded.len(), 4);
+    assert!(recorded[3].agent_team_leaf);
+    assert_eq!(
+        recorded[3].agent_team_run_id.as_deref(),
+        Some("pool-p0-worker-2")
+    );
+    assert!(
+        !recorded[3]
+            .thread_id
+            .as_deref()
+            .unwrap_or_default()
+            .is_empty()
+    );
+    assert_eq!(
+        recorded_pool_configs(&config_log).len(),
+        3,
+        "leaf workers share the single leaf server"
+    );
+
+    // 6. Thread B controller gets an independent server and token.
+    run_pool_turn(
+        &adapter,
+        dir.path(),
+        "pool-p0-thread-b",
+        "pool-p0-turn-b1",
+        false,
+        None,
+    )
+    .await;
+    let recorded = calls.lock().expect("record lock").clone();
+    assert_eq!(recorded.len(), 5);
+    assert_eq!(recorded[4].thread_id.as_deref(), Some("pool-p0-thread-b"));
+    let configs = recorded_pool_configs(&config_log);
+    assert_eq!(
+        configs.len(),
+        4,
+        "thread-B controller spawns its own server"
+    );
+    assert_eq!(
+        pool_config_bearer(&configs[3]).as_deref(),
+        Some("Bearer controller-token:pool-p0-thread-b")
+    );
+    assert_ne!(
+        pool_config_bearer(&configs[3]),
+        pool_config_bearer(&configs[1])
+    );
+
+    // 7. A controller whose token is within the refresh margin rebuilds on the next same-key turn.
+    run_pool_turn(
+        &adapter,
+        dir.path(),
+        "pool-p0-thread-expiring",
+        "pool-p0-turn-expiring-1",
+        false,
+        None,
+    )
+    .await;
+    let configs = recorded_pool_configs(&config_log);
+    assert_eq!(configs.len(), 5, "expiring controller spawns once");
+    assert_eq!(
+        pool_config_bearer(&configs[4]).as_deref(),
+        Some("Bearer controller-token:pool-p0-thread-expiring")
+    );
+    run_pool_turn(
+        &adapter,
+        dir.path(),
+        "pool-p0-thread-expiring",
+        "pool-p0-turn-expiring-2",
+        false,
+        None,
+    )
+    .await;
+    let configs = recorded_pool_configs(&config_log);
+    assert_eq!(
+        configs.len(),
+        6,
+        "a controller token nearing expiry must rebuild its server on the next same-key turn"
+    );
+    assert_eq!(
+        pool_config_bearer(&configs[5]).as_deref(),
+        Some("Bearer controller-token:pool-p0-thread-expiring")
+    );
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while kill_count(&kill_log) < 1 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the expired controller server must be terminated before it is rebuilt");
+    assert_eq!(
+        kill_count(&kill_log),
+        1,
+        "only the expired controller server may be terminated before the pool overflows"
+    );
+
+    // 8. The pool now holds five keys (probe, controller A, leaf, controller B, rebuilt expiring
+    // controller). Four more controller threads push one insertion past the capacity of eight,
+    // so the least recently used unoccupied server (the probe server) is evicted and terminated.
+    for suffix in ["c", "d", "e", "f"] {
+        run_pool_turn(
+            &adapter,
+            dir.path(),
+            &format!("pool-p0-thread-{suffix}"),
+            &format!("pool-p0-turn-{suffix}"),
+            false,
+            None,
+        )
+        .await;
+    }
+    let recorded = calls.lock().expect("record lock").clone();
+    assert_eq!(
+        recorded.len(),
+        11,
+        "four overflow controller turns resolve four more bindings: {recorded:?}"
+    );
+    for (offset, suffix) in ["c", "d", "e", "f"].into_iter().enumerate() {
+        assert_eq!(
+            recorded[7 + offset].thread_id.as_deref(),
+            Some(format!("pool-p0-thread-{suffix}").as_str())
+        );
+    }
+    let configs = recorded_pool_configs(&config_log);
+    assert_eq!(
+        configs.len(),
+        10,
+        "four overflow controller threads each spawn one managed server"
+    );
+    for (offset, suffix) in ["c", "d", "e", "f"].into_iter().enumerate() {
+        assert_eq!(
+            pool_config_bearer(&configs[6 + offset]).as_deref(),
+            Some(format!("Bearer controller-token:pool-p0-thread-{suffix}").as_str()),
+            "overflow controller {suffix} carries its own thread token"
+        );
+    }
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while kill_count(&kill_log) < 2 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("inserting past the pool capacity must terminate the least recently used idle server");
+    assert!(
+        kill_count(&kill_log) >= 2,
+        "the LRU eviction must terminate one additional server: {}",
+        kill_log.display()
+    );
+
     drop(adapter);
 }

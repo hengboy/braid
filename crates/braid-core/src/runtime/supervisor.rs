@@ -1336,7 +1336,14 @@ impl ActiveRunSupervisor {
             user_message: dispatch_turn.user_message.clone(),
             model: dispatch_turn.model.clone(),
             reasoning_effort: dispatch_turn.reasoning_effort.clone(),
-            permission_mode: thread.permission_mode,
+            // An Orchestrator main session only coordinates the workflow: it never writes business
+            // files itself, so every permission mode is clamped to read-only orchestration
+            // (`Supervised`) on the main turn. The stored thread permission mode stays untouched,
+            // so worker spawns still inherit the operator's chosen session permission.
+            permission_mode: match thread.team_mode {
+                ThreadTeamMode::Orchestrator => PermissionMode::Supervised,
+                ThreadTeamMode::Standard | ThreadTeamMode::Unknown => thread.permission_mode,
+            },
             interaction_mode: thread.interaction_mode,
             cwd,
             env: build_turn_env(

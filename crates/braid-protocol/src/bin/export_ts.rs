@@ -548,6 +548,7 @@ fn http_module(cfg: &Config) -> String {
         chunk::<ThreadSearchResponse>(cfg),
         chunk::<ThreadSearchResult>(cfg),
         chunk::<ThreadArtifactsResponse>(cfg),
+        chunk::<ThreadArtifactContentResponse>(cfg),
         chunk::<ThreadsResponse>(cfg),
         chunk::<TurnsResponse>(cfg),
         chunk::<UpdateProjectRequest>(cfg),

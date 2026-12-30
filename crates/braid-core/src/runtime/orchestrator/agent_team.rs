@@ -1003,14 +1003,29 @@ async fn resolve_review_source_worker_in_tx(
     Ok(())
 }
 
+/// Resolve the thread workspace root used to read relative plan artifacts.
+async fn agent_team_thread_workspace_root_in_tx(
+    transaction: &mut Transaction<'_, Sqlite>,
+    thread: &Thread,
+) -> Result<Option<PathBuf>, CoreError> {
+    let root = match load_workspace(transaction, &thread.workspace_id).await? {
+        Some(workspace) if !workspace.worktree_path.trim().is_empty() => {
+            PathBuf::from(workspace.worktree_path)
+        }
+        Some(workspace) => project_root(transaction, &workspace.project_id).await?,
+        None => project_root(transaction, &thread.project_id).await?,
+    };
+    Ok((!root.as_os_str().is_empty()).then_some(root))
+}
+
 async fn enrich_task_packet_context_in_tx(
     transaction: &mut Transaction<'_, Sqlite>,
     thread: &Thread,
+    data_dir: &Path,
     task_packet: &mut AgentTeamTaskPacket,
     parent_turn_id: Option<&str>,
     direct_main_session: bool,
     upstream_summaries: &[UpstreamWorkerSummary],
-    now: i64,
 ) -> Result<(), CoreError> {
     if matches!(
         task_packet.parent_context_mode,
@@ -1116,8 +1131,9 @@ async fn enrich_task_packet_context_in_tx(
         }
         if !task_packet.artifact_refs.is_empty() {
             let mut entries = Vec::new();
+            let mut plan_contents = Vec::new();
             for artifact_id in &task_packet.artifact_refs {
-                let query = "SELECT title, path FROM proj_thread_artifacts \
+                let query = "SELECT title, path, kind FROM proj_thread_artifacts \
                              WHERE thread_id = ? AND artifact_id = ?";
                 let row = sqlx::query(query)
                     .bind(&thread.thread_id)
@@ -1127,12 +1143,34 @@ async fn enrich_task_packet_context_in_tx(
                 if let Some(row) = row {
                     let title: String = row.try_get("title")?;
                     let path: String = row.try_get("path")?;
+                    let kind: String = row.try_get("kind")?;
                     entries.push(format!("- {title} ({path})"));
+                    if kind == braid_protocol::agent_team::ThreadArtifactKind::Plan.as_str() {
+                        let content =
+                            match agent_team_thread_workspace_root_in_tx(transaction, thread).await
+                            {
+                                Ok(root) => crate::storage::artifacts::read_artifact_content(
+                                    data_dir,
+                                    root.as_deref(),
+                                    &path,
+                                    64 * 1024,
+                                )
+                                .ok(),
+                                Err(_) => None,
+                            };
+                        if let Some(content) = content {
+                            plan_contents
+                                .push(format!("Plan Artifact Content ({title}):\n{content}"));
+                        }
+                    }
                 } else {
                     entries.push(format!("- {artifact_id}"));
                 }
             }
             lines.push("Pinned Artifacts:\n".to_owned() + &entries.join("\n"));
+            for content in plan_contents {
+                lines.push(content);
+            }
         }
         if !upstream_summaries.is_empty() {
             let entries: Vec<String> = upstream_summaries
@@ -1178,7 +1216,6 @@ async fn enrich_task_packet_context_in_tx(
             task_packet.handoff_digest = Some(truncate_chars(&lines.join("\n\n"), 6000));
         }
     }
-    let _ = now;
     Ok(())
 }
 
@@ -3646,11 +3683,11 @@ impl Actor {
             enrich_task_packet_context_in_tx(
                 transaction,
                 &thread,
+                self.storage.data_dir(),
                 &mut task_packet,
                 params.parent_turn_id.as_deref(),
                 caller_parent.is_none(),
                 &upstream_summaries,
-                now,
             )
             .await?;
             resolved.push(ResolvedAgentTeamTarget {
@@ -4988,6 +5025,7 @@ impl Actor {
         command_id: String,
         params: AgentTeamWorktreeMergeParams,
         caller_run_id: Option<String>,
+        automatic: bool,
         reply: oneshot::Sender<Result<CommandResponse, CoreError>>,
     ) {
         let now = crate::now_ms();
@@ -5013,13 +5051,56 @@ impl Actor {
             }
         };
         match preflight {
-            Preflight::Complete(outcome) => {
+            Preflight::Complete(mut outcome) => {
+                if outcome.status != CommandStatus::Accepted
+                    && automatic
+                    && let Some((code, message)) = outcome
+                        .error
+                        .as_ref()
+                        .map(|error| (error.code, error.message.clone()))
+                {
+                    match load_agent_team_worker_in_tx(&mut transaction, &params.worker_id).await {
+                        Ok(Some(worker)) => {
+                            match self
+                                .pause_playbook_after_deliver_merge_failure_in_tx(
+                                    &mut transaction,
+                                    &worker,
+                                    code,
+                                    &message,
+                                    now,
+                                )
+                                .await
+                            {
+                                Ok(progression) => {
+                                    outcome.events.extend(progression.events);
+                                    outcome.actions.extend(progression.actions);
+                                }
+                                Err(error) => {
+                                    tracing::warn!(
+                                        %error,
+                                        worker_id = %params.worker_id,
+                                        "pausing playbook after rejected worktree merge failed"
+                                    );
+                                }
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            tracing::warn!(
+                                %error,
+                                worker_id = %params.worker_id,
+                                "loading worker after rejected worktree merge failed"
+                            );
+                        }
+                    }
+                }
                 let response = self
                     .commit_command_outcome(&command_id, transaction, *outcome, now)
                     .await;
                 let _ = reply.send(response);
             }
-            Preflight::External(plan) => {
+            Preflight::External(mut plan) => {
+                plan.automatic = automatic;
                 if let Err(error) = transaction.rollback().await {
                     let _ = reply.send(Err(CoreError::Storage(error)));
                     return;
@@ -5029,15 +5110,32 @@ impl Actor {
                     Self::agent_team_merge_operation_key(&plan.run.worker_id),
                 ];
                 if !self.reserve_operation(&command_id, &keys) {
+                    let message =
+                        "a workspace operation is already running for this project".to_owned();
                     let response = self
                         .reject_command(
                             &command_id,
                             &plan.thread.thread_id,
                             ErrorCode::InvalidState,
-                            "a workspace operation is already running for this project".to_owned(),
+                            message.clone(),
                             now,
                         )
                         .await;
+                    if automatic
+                        && let Err(error) = self
+                            .pause_playbook_after_deliver_merge_failure(
+                                &plan.run.worker_id,
+                                ErrorCode::InvalidState,
+                                &message,
+                            )
+                            .await
+                    {
+                        tracing::warn!(
+                            %error,
+                            worker_id = %plan.run.worker_id,
+                            "pausing playbook after merge reservation rejection failed"
+                        );
+                    }
                     let _ = reply.send(response);
                     return;
                 }
@@ -5172,6 +5270,7 @@ impl Actor {
             checkpoint_id: uuid::Uuid::now_v7().to_string(),
             max_file_bytes: self.checkpoint_max_file_bytes,
             max_untracked: self.checkpoint_max_untracked,
+            automatic: false,
             now,
         }))
     }
@@ -5189,11 +5288,24 @@ impl Actor {
         let worker_id = plan.run.worker_id.clone();
         let Some(current) = load_agent_team_worker_in_tx(&mut transaction, &worker_id).await?
         else {
-            let outcome = Outcome::rejected_with(
+            let message = format!("agent_team run `{worker_id}` no longer exists");
+            let mut outcome = Outcome::rejected_with(
                 &plan.thread.thread_id,
                 ErrorCode::NotFound,
-                format!("agent_team run `{worker_id}` no longer exists"),
+                message.clone(),
             );
+            if plan.automatic {
+                let progression = Box::pin(self.pause_playbook_after_deliver_merge_failure_in_tx(
+                    &mut transaction,
+                    &plan.run,
+                    ErrorCode::NotFound,
+                    &message,
+                    plan.now,
+                ))
+                .await?;
+                outcome.events.extend(progression.events);
+                outcome.actions.extend(progression.actions);
+            }
             return self
                 .commit_command_outcome(&command_id, transaction, outcome, plan.now)
                 .await;
@@ -5205,11 +5317,25 @@ impl Actor {
                 AgentTeamWorktreeMergeState::Merged | AgentTeamWorktreeMergeState::Discarded
             );
         if !still_mergeable {
-            let outcome = Outcome::rejected_with(
+            let message =
+                format!("agent_team run `{worker_id}` is no longer in a mergeable completed state");
+            let mut outcome = Outcome::rejected_with(
                 &plan.thread.thread_id,
                 ErrorCode::InvalidState,
-                format!("agent_team run `{worker_id}` is no longer in a mergeable completed state"),
+                message.clone(),
             );
+            if plan.automatic {
+                let progression = Box::pin(self.pause_playbook_after_deliver_merge_failure_in_tx(
+                    &mut transaction,
+                    &current,
+                    ErrorCode::InvalidState,
+                    &message,
+                    plan.now,
+                ))
+                .await?;
+                outcome.events.extend(progression.events);
+                outcome.actions.extend(progression.actions);
+            }
             return self
                 .commit_command_outcome(&command_id, transaction, outcome, plan.now)
                 .await;
@@ -5220,7 +5346,24 @@ impl Actor {
                     persist_merge_checkpoint_in_tx(&mut transaction, &plan, &snapshot, plan.now)
                         .await?;
                 }
-                Outcome::rejected_with(&plan.thread.thread_id, error.code, error.message)
+                if plan.automatic {
+                    let progression =
+                        Box::pin(self.pause_playbook_after_deliver_merge_failure_in_tx(
+                            &mut transaction,
+                            &current,
+                            error.code,
+                            &error.message,
+                            plan.now,
+                        ))
+                        .await?;
+                    let mut outcome =
+                        Outcome::rejected_with(&plan.thread.thread_id, error.code, error.message);
+                    outcome.events.extend(progression.events);
+                    outcome.actions.extend(progression.actions);
+                    outcome
+                } else {
+                    Outcome::rejected_with(&plan.thread.thread_id, error.code, error.message)
+                }
             }
             AgentTeamWorktreeMergeExecution::Merged {
                 snapshot,
@@ -7237,6 +7380,7 @@ pub(super) struct AgentTeamWorktreeMergePlan {
     pub(super) checkpoint_id: String,
     pub(super) max_file_bytes: u64,
     pub(super) max_untracked: u64,
+    pub(super) automatic: bool,
     pub(super) now: i64,
 }
 

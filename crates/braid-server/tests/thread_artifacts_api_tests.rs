@@ -1,6 +1,7 @@
 //! HTTP coverage for generic persisted thread artifact endpoints and their plugin boundary.
 
 use std::net::SocketAddr;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -267,4 +268,107 @@ async fn thread_artifact_and_core_agent_team_routes_round_trip() {
     let missing_thread = "/api/threads/missing-thread/artifacts";
     let (status, body) = rig.request(Method::GET, missing_thread, None).await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+}
+
+fn encode_path(path: &Path) -> String {
+    path.to_string_lossy()
+        .bytes()
+        .map(|byte| match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => {
+                (byte as char).to_string()
+            }
+            _ => format!("%{byte:02X}"),
+        })
+        .collect()
+}
+
+async fn upsert_artifact(rig: &Rig, path: &str) -> String {
+    let artifacts_path = format!("/api/threads/{}/artifacts", rig.thread_id);
+    let (status, created) = rig
+        .request(
+            Method::POST,
+            &artifacts_path,
+            Some(json!({
+                "path": path,
+                "title": path,
+                "kind": "doc",
+                "source": "workspace",
+                "pinned": false
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    created["artifact_id"]
+        .as_str()
+        .expect("artifact id")
+        .to_owned()
+}
+
+#[tokio::test]
+async fn thread_artifact_content_reads_confined_and_managed_plan_files_only() {
+    let rig = Rig::new().await;
+    let data_dir = rig._dir.path();
+    let repo = data_dir.join("repo");
+
+    // A workspace-relative regular file is served with its artifact metadata.
+    std::fs::create_dir_all(repo.join("docs")).expect("docs dir");
+    std::fs::write(repo.join("docs/spec.md"), "# Spec body").expect("write spec");
+    let artifact_id = upsert_artifact(&rig, "docs/spec.md").await;
+    let content_path = format!("/api/threads/{}/artifacts/{artifact_id}", rig.thread_id);
+    let (status, body) = rig.request(Method::GET, &content_path, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["artifact"]["artifact_id"], json!(artifact_id));
+    assert_eq!(body["content"], json!("# Spec body"));
+
+    // A missing artifact id is a 404.
+    let missing_path = format!("/api/threads/{}/artifacts/missing-artifact", rig.thread_id);
+    let (status, body) = rig.request(Method::GET, &missing_path, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+
+    // A workspace-relative path escaping the workspace is refused without leaking content.
+    std::fs::write(data_dir.join("secret.md"), "TOP SECRET").expect("write secret");
+    let escape_id = upsert_artifact(&rig, "../secret.md").await;
+    let escape_path = format!("/api/threads/{}/artifacts/{escape_id}", rig.thread_id);
+    let (status, body) = rig.request(Method::GET, &escape_path, None).await;
+    assert!(
+        status == StatusCode::BAD_REQUEST || status == StatusCode::FORBIDDEN,
+        "{status} {body}"
+    );
+    assert!(!body.to_string().contains("TOP SECRET"), "{body}");
+
+    // An absolute path outside the managed plan directory is refused without leaking content.
+    let outside_dir = tempfile::tempdir().expect("outside tempdir");
+    let outside = outside_dir.path().join("outside.md");
+    std::fs::write(&outside, "OUTSIDE SECRET").expect("write outside file");
+    let outside_id = upsert_artifact(&rig, outside.to_str().expect("utf8")).await;
+    let outside_path = format!("/api/threads/{}/artifacts/{outside_id}", rig.thread_id);
+    let (status, body) = rig.request(Method::GET, &outside_path, None).await;
+    assert!(
+        status == StatusCode::BAD_REQUEST || status == StatusCode::FORBIDDEN,
+        "{status} {body}"
+    );
+    assert!(!body.to_string().contains("OUTSIDE SECRET"), "{body}");
+
+    // A host-managed Agent Team plan file is readable through both routes.
+    let plan_file = data_dir
+        .join(braid_core::storage::artifacts::AGENT_TEAM_PLAN_DIRECTORY)
+        .join(&rig.thread_id)
+        .join("run-1.md");
+    std::fs::create_dir_all(plan_file.parent().expect("plan parent")).expect("plan dir");
+    std::fs::write(&plan_file, "# Plan body").expect("write plan");
+    let plan_id = upsert_artifact(&rig, plan_file.to_str().expect("utf8")).await;
+    let plan_path = format!("/api/threads/{}/artifacts/{plan_id}", rig.thread_id);
+    let (status, body) = rig.request(Method::GET, &plan_path, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["content"], json!("# Plan body"));
+
+    let fs_query = format!("/api/fs/file?path={}", encode_path(&plan_file));
+    let (status, body) = rig.request(Method::GET, &fs_query, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // Other host data directory files stay unreadable through `/api/fs/file`.
+    let secret_file = data_dir.join("secret.md");
+    let secret_query = format!("/api/fs/file?path={}", encode_path(&secret_file));
+    let (status, body) = rig.request(Method::GET, &secret_query, None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
 }

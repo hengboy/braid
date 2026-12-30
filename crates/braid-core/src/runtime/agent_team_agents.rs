@@ -66,7 +66,7 @@ Return exactly four fields:
 - **Status**: `done`, `blocked`, or `gap`
 - **Summary**: concise findings answering the brief
 - **Evidence**: exact file paths with line ranges, command outputs, or cited URLs
-- **Open items**: unresolved gaps or follow-up questions (`none` if complete)
+- **Open items**: blocking gaps or unverified gaps only (`none` when there are no blockers); put out-of-scope notes or optional improvements in **Summary**, not here
 
 After the four fields, end your final reply with a structured line `VERDICT: done|blocked|gap`."#;
 
@@ -81,6 +81,7 @@ Scoped coding worker. Execute one independent work unit from the primary brief w
 - Never dispatch nested subagents.
 - Prove the unit empirically before reporting `done`: run targeted checks/tests for code/behavior changes (or inspect actual diff + checks for mechanical copy/format edits). Never report `done` by assumption, guesswork, or unrun checks; if verification cannot run or is `INCONCLUSIVE`, report `blocked`.
 - Do not commit, push, or alter git history unless explicitly instructed in the brief.
+- Report progress on multi-step work with `agent_team_report_progress(worker_nonce, summary, percent?)` at each milestone; when requirements are ambiguous or conflict, call `agent_team_request_decision(worker_nonce, question, ...)` for a Leader decision instead of guessing or making unilateral scope changes.
 
 ## Report
 
@@ -88,7 +89,7 @@ Return exactly four fields:
 - **Status**: `done` (only with passing empirical evidence) or `blocked`
 - **Summary**: what changed and why
 - **Evidence**: modified paths, exact commands or inspected diff, and observed results vs expected
-- **Open items**: remaining risks, unverified gaps, or blockers (`none` only when fully verified; never ship assumptions as `done`)
+- **Open items**: remaining blockers or unverified gaps only (`none` when fully verified; never ship assumptions as `done`); put out-of-scope notes or optional improvements in **Summary**, not here
 
 After the four fields, end your final reply with a structured line `VERDICT: done|blocked|gap`."#;
 
@@ -112,7 +113,7 @@ Return exactly four fields:
 - **Status**: `approved` when no blocking defect remains, `changes_requested` only for unresolved blocking defects, or `blocked` when required inputs are unavailable
 - **Summary**: overall verdict and key risk assessment
 - **Evidence**: numbered findings with severity, file paths, line ranges, reproduction evidence, and concrete failure scenarios
-- **Open items**: non-blocking suggestions, unverified areas, accepted trade-offs, or missing inputs (`none` if complete)
+- **Open items**: unresolved blocking defects or unverified required areas only (`none` when there are no blockers); put non-blocking suggestions, accepted trade-offs and out-of-scope notes in **Summary**, not here
 
 After the four fields, end your final reply with a structured line `VERDICT: approved|changes_requested|blocked`."#;
 
@@ -127,7 +128,7 @@ Return exactly four fields:
 - **Status**: `done`, `blocked`, or `gap`
 - **Summary**: synthesized final answer for the lead session
 - **Evidence**: child worker results, verdicts, key file paths or symbols, and verification evidence
-- **Open items**: unresolved gaps or follow-up questions (`none` if complete)
+- **Open items**: unresolved blocking gaps or unverified gaps only (`none` when complete); put out-of-scope notes or optional improvements in **Summary**, not here
 
 After the four fields, end your final reply with a structured line `VERDICT: done|blocked|gap`."#;
 
@@ -588,7 +589,9 @@ pub fn host_guardrail_block_with_nonce_at_depth(
             "- Worker communication: pass worker_nonce={nonce} to \
              agent_team_report_progress(worker_nonce, summary, percent?) and \
              agent_team_request_decision(worker_nonce, question, options?, recommended_option?, \
-             impact?). Never share this nonce with another worker. Calling \
+             impact?). Never share this nonce with another worker. Report milestones of \
+             multi-step work as you go and call agent_team_request_decision instead of guessing \
+             when requirements are ambiguous or conflict. Calling \
              agent_team_request_decision commits a pending decision and you must stop the turn and \
              wait for Leader reply.\n"
         ),
@@ -600,6 +603,10 @@ pub fn host_guardrail_block_with_nonce_at_depth(
          - Permissions: {permission_rule}\n\
          - Isolation: {isolation_rule}\n\
          {communication_rule}\
+         - Report fields: end your report with the four fields Status, Summary, Evidence and \
+           Open items; use Open items only for blocking issues or unverified gaps and write \
+           `none` when there are no blockers; put out-of-scope notes or optional improvements in \
+           Summary.\n\
          - Structured verdict: finish your final reply with one line `VERDICT: approved`, \
            `VERDICT: changes_requested`, `VERDICT: blocked` or `VERDICT: done` that matches the \
            task outcome.\n\

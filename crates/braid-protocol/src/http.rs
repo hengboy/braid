@@ -1063,6 +1063,15 @@ pub struct ThreadArtifactsResponse {
     pub artifacts: Vec<ThreadArtifact>,
 }
 
+/// Response body carrying one persisted thread artifact and its file content.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
+#[serde(default)]
+#[ts(export_to = "../../packages/protocol-ts/src/http.d.ts")]
+pub struct ThreadArtifactContentResponse {
+    pub artifact: ThreadArtifact,
+    pub content: String,
+}
+
 /// Request body to create or update one persisted thread artifact.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default, TS)]
 #[serde(default)]

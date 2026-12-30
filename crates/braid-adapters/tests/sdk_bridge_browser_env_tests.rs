@@ -39,6 +39,7 @@ impl BrowserMcpProvider for StaticBrowserProvider {
                 subagent_id: binding.subagent_id.clone(),
                 restricted_browser_only: binding.restricted_browser_only,
                 session_ids: binding.session_ids.clone(),
+                expires_at_ms: None,
             })
         })
     }

@@ -529,7 +529,7 @@ impl BrowserMcpProvider for BrowserGateway {
             } else {
                 "controller".to_owned()
             };
-            let (token, _record) = self.tokens.mint(ScopedTokenBinding {
+            let (token, record) = self.tokens.mint(ScopedTokenBinding {
                 actor: actor.clone(),
                 provider: Some(binding.provider.clone()),
                 project_id: project_id.clone(),
@@ -554,6 +554,7 @@ impl BrowserMcpProvider for BrowserGateway {
                 subagent_id: binding.subagent_id.clone(),
                 restricted_browser_only: restricted,
                 session_ids: binding.session_ids.clone(),
+                expires_at_ms: Some(record.expires_at),
             })
         })
     }
@@ -3721,14 +3722,14 @@ pub fn agent_team_tool_definitions() -> Vec<Value> {
         ),
         tool(
             "agent_team_workflow_submit_plan",
-            "Submit the structured Plan Artifact for the active orchestrator-delivery workflow, write it into the thread workspace, bind it to plan_confirm (`plan_artifact_id`) and keep the run at the plan_confirm HumanConfirm waiting gate. Accepts the plan text under `plan`/`content`, an existing `artifact_id`, and structured `directions` (each with `direction`, `goal`, `write_scope`, `verify_commands`) that fan out one parallel implementer per direction after confirmation. Repeated calls revise the same plan artifact. Use `agent_team_advance_playbook` afterwards to confirm the plan.",
+            "Submit the structured Plan Artifact for the active orchestrator-delivery workflow, write it into host-managed Agent Team plan storage under the host data directory (never into the user's Git workspace by default), bind it to plan_confirm (`plan_artifact_id`) and keep the run at the plan_confirm HumanConfirm waiting gate. The host automatically renders the official plan confirmation card (`Confirm plan and run` / `Request revision`) and pauses for the user's click, so do not call the ordinary `question` / `ask_user` tool to re-ask for plan approval; reply with only a brief summary reminding the user to review and approve on the card. Accepts the plan text under `plan`/`content`, an existing `artifact_id`, and structured `directions` (each with `direction`, `goal`, `write_scope`, `verify_commands`) that fan out one parallel implementer per direction after confirmation. Repeated calls revise the same plan artifact. Use `agent_team_advance_playbook` afterwards to confirm the plan.",
             json!({
                 "type": "object",
                 "properties": {
                     "playbook_run_id": { "type": "string" },
                     "artifact_id": { "type": "string" },
                     "title": { "type": "string" },
-                    "path": { "type": "string", "description": "Workspace-relative plan file path; defaults to .braid/plans/<playbook_run_id>.md." },
+                    "path": { "type": "string", "description": "Optional workspace-relative plan file path; defaults to host-managed <data_dir>/agent-team-plans/<thread_id>/<playbook_run_id>.md." },
                     "plan": { "type": "string", "description": "Structured plan markdown content." },
                     "content": { "type": "string", "description": "Alias for `plan`." },
                     "directions": {

@@ -409,18 +409,216 @@ async fn resolve_plan_workspace_path_in_tx(
             "thread workspace has no checkout path to write the plan into",
         )));
     }
-    let absolute = normal_parts
-        .iter()
-        .fold(root.clone(), |path, part| path.join(part));
-    if !absolute.starts_with(&root) {
-        return Ok(Err(Outcome::rejected_with(
-            &thread.thread_id,
-            ErrorCode::ValidationFailed,
-            format!("plan path `{trimmed}` escapes the thread workspace"),
-        )));
-    }
+    let absolute = match resolve_confined_write_path(&root, &normal_parts) {
+        Ok(absolute) => absolute,
+        Err(message) => {
+            return Ok(Err(Outcome::rejected_with(
+                &thread.thread_id,
+                ErrorCode::ValidationFailed,
+                format!(
+                    "plan path `{trimmed}` is not writable inside the thread workspace: {message}"
+                ),
+            )));
+        }
+    };
     let normalized_relative = normal_parts.join("/");
     Ok(Ok((absolute, normalized_relative)))
+}
+
+/// Resolve a write path inside one confined root, rejecting symlinks that escape it.
+///
+/// Existing components are canonicalized and must stay strictly inside the canonical root; a
+/// missing tail is appended lexically only after every existing ancestor was verified, so a
+/// dangling symlink or a symlink pointing outside the root is rejected before any write.
+fn resolve_confined_write_path(
+    root: &std::path::Path,
+    parts: &[String],
+) -> Result<std::path::PathBuf, String> {
+    let canonical_root = std::fs::canonicalize(root)
+        .map_err(|error| format!("cannot resolve root `{}`: {error}", root.display()))?;
+    if !canonical_root.is_dir() {
+        return Err(format!("root `{}` is not a directory", root.display()));
+    }
+    let mut current = canonical_root.clone();
+    for (index, part) in parts.iter().enumerate() {
+        let next = current.join(part);
+        match std::fs::canonicalize(&next) {
+            Ok(canonical) => {
+                if canonical == canonical_root || !canonical.starts_with(&canonical_root) {
+                    return Err(format!(
+                        "path component `{part}` escapes the confined root `{}`",
+                        canonical_root.display()
+                    ));
+                }
+                current = canonical;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                match std::fs::symlink_metadata(&next) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        return Err(format!(
+                            "path component `{part}` is a dangling symlink escaping the confined root `{}`",
+                            canonical_root.display()
+                        ));
+                    }
+                    Ok(_) => current = next,
+                    Err(inspection_error)
+                        if inspection_error.kind() == std::io::ErrorKind::NotFound =>
+                    {
+                        current = next;
+                        for rest in &parts[index + 1..] {
+                            current = current.join(rest);
+                        }
+                        break;
+                    }
+                    Err(inspection_error) => {
+                        return Err(format!(
+                            "cannot inspect path component `{part}`: {inspection_error}"
+                        ));
+                    }
+                }
+            }
+            Err(error) => {
+                return Err(format!("cannot resolve path component `{part}`: {error}"));
+            }
+        }
+    }
+    if current == canonical_root || !current.starts_with(&canonical_root) {
+        return Err(format!(
+            "target path escapes the confined root `{}`",
+            canonical_root.display()
+        ));
+    }
+    Ok(current)
+}
+
+/// Validate and resolve an absolute plan path inside the host-managed plan directory.
+///
+/// The lexical path must stay under `<data_dir>/agent-team-plans` without `..` segments, and every
+/// existing component is canonicalized and confined to the canonical plan root so a symlink inside
+/// the managed directory cannot redirect a plan write outside it. The original trimmed path text
+/// is returned as the stored artifact path.
+fn resolve_managed_plan_write_path(
+    data_dir: &std::path::Path,
+    requested_path: &str,
+) -> Result<(std::path::PathBuf, String), String> {
+    use std::path::Component;
+    let trimmed = requested_path.trim();
+    let path = std::path::Path::new(trimmed);
+    if !path.is_absolute() {
+        return Err(format!(
+            "plan path `{trimmed}` is not an absolute host-managed plan path"
+        ));
+    }
+    let plan_root = data_dir.join(crate::storage::artifacts::AGENT_TEAM_PLAN_DIRECTORY);
+    if !path.starts_with(&plan_root) {
+        return Err(format!(
+            "plan path `{trimmed}` escapes the host-managed agent-team plan directory"
+        ));
+    }
+    let relative = path.strip_prefix(&plan_root).map_err(|_| {
+        format!("plan path `{trimmed}` escapes the host-managed agent-team plan directory")
+    })?;
+    let mut relative_parts: Vec<String> = Vec::new();
+    for component in relative.components() {
+        match component {
+            Component::Normal(part) => {
+                relative_parts.push(part.to_string_lossy().into_owned());
+            }
+            Component::CurDir
+            | Component::ParentDir
+            | Component::RootDir
+            | Component::Prefix(_) => {
+                return Err(format!(
+                    "plan path `{trimmed}` escapes the host-managed agent-team plan directory"
+                ));
+            }
+        }
+    }
+    if relative_parts.is_empty() {
+        return Err(format!(
+            "plan path `{trimmed}` does not name a file in the host-managed agent-team plan directory"
+        ));
+    }
+    std::fs::create_dir_all(&plan_root).map_err(|error| {
+        format!(
+            "cannot create the host-managed agent-team plan directory `{}`: {error}",
+            plan_root.display()
+        )
+    })?;
+    let canonical_data_dir = std::fs::canonicalize(data_dir).map_err(|error| {
+        format!(
+            "cannot resolve data directory `{}`: {error}",
+            data_dir.display()
+        )
+    })?;
+    let canonical_plan_root = std::fs::canonicalize(&plan_root).map_err(|error| {
+        format!(
+            "cannot resolve the host-managed agent-team plan directory `{}`: {error}",
+            plan_root.display()
+        )
+    })?;
+    if canonical_plan_root == canonical_data_dir
+        || !canonical_plan_root.starts_with(&canonical_data_dir)
+    {
+        return Err(format!(
+            "plan path `{trimmed}` escapes the host-managed agent-team plan directory"
+        ));
+    }
+    let absolute = resolve_confined_write_path(&canonical_plan_root, &relative_parts)?;
+    Ok((absolute, trimmed.to_owned()))
+}
+
+/// Resolve the write target and stored artifact path of a plan submission.
+///
+/// Explicit paths keep the workspace-relative compatibility; a retained absolute path stays inside
+/// the host-managed plan directory; with neither, the default is the managed plan path.
+async fn resolve_plan_write_target_in_tx(
+    transaction: &mut Transaction<'_, Sqlite>,
+    thread: &super::Thread,
+    data_dir: &std::path::Path,
+    playbook_run_id: &str,
+    requested_path: Option<&str>,
+    existing_path: Option<&str>,
+) -> Result<Result<(std::path::PathBuf, String), Outcome>, CoreError> {
+    if let Some(requested) = requested_path {
+        return resolve_plan_workspace_path_in_tx(transaction, thread, requested).await;
+    }
+    if let Some(existing) = existing_path.map(str::trim).filter(|path| !path.is_empty()) {
+        if std::path::Path::new(existing).is_absolute() {
+            return match resolve_managed_plan_write_path(data_dir, existing) {
+                Ok((absolute, normalized)) => Ok(Ok((absolute, normalized))),
+                Err(message) => Ok(Err(Outcome::rejected_with(
+                    &thread.thread_id,
+                    ErrorCode::ValidationFailed,
+                    message,
+                ))),
+            };
+        }
+        return resolve_plan_workspace_path_in_tx(transaction, thread, existing).await;
+    }
+    match crate::storage::artifacts::managed_agent_team_plan_path(
+        data_dir,
+        &thread.thread_id,
+        playbook_run_id,
+    ) {
+        Ok(managed) => {
+            let stored = managed.to_string_lossy().into_owned();
+            match resolve_managed_plan_write_path(data_dir, &stored) {
+                Ok(resolved) => Ok(Ok(resolved)),
+                Err(message) => Ok(Err(Outcome::rejected_with(
+                    &thread.thread_id,
+                    ErrorCode::ValidationFailed,
+                    message,
+                ))),
+            }
+        }
+        Err(CoreError::InvalidInput(message)) => Ok(Err(Outcome::rejected_with(
+            &thread.thread_id,
+            ErrorCode::ValidationFailed,
+            message,
+        ))),
+        Err(error) => Err(error),
+    }
 }
 
 /// Write the plan file, creating its parent directories first.
@@ -965,7 +1163,10 @@ impl Actor {
                             stage: stage_definition,
                             run,
                             goal,
-                            options: vec![StageWorkerOptions::default()],
+                            options: vec![StageWorkerOptions {
+                                direction: Some("research".to_owned()),
+                                ..StageWorkerOptions::default()
+                            }],
                         },
                         now,
                     )
@@ -2451,6 +2652,23 @@ impl Actor {
             .as_deref()
             .map(str::trim)
             .is_some_and(|note| note.eq_ignore_ascii_case("skip"));
+        if stage_definition.stage_id == ORCH_STAGE_DELIVER
+            && is_orchestrator_delivery(&run.playbook_id)
+            && run.status == AgentTeamPlaybookRunStatus::Paused
+            && !skip
+        {
+            return Ok(Outcome::rejected_with(
+                &params.thread_id,
+                ErrorCode::InvalidState,
+                format!(
+                    "playbook stage `deliver` for run `{}` is paused after a delivery merge failure: \
+                     resolve the Git precondition and retry the pending merge with \
+                     `agent_team_merge_worktree`; a successful merge resumes delivery automatically; \
+                     or use a `skip` note to cancel the stage",
+                    run.playbook_run_id
+                ),
+            ));
+        }
         if stage_definition.stage_id == ORCH_STAGE_PLAN_CONFIRM
             && is_orchestrator_delivery(&run.playbook_id)
             && (skip
@@ -2987,7 +3205,6 @@ impl Actor {
             .map(str::to_owned)
             .or_else(|| (!directions.is_empty()).then(|| plan_directions_markdown(&directions)));
         let plan_scope_conflicts = plan_direction_scope_conflicts(&directions);
-        let default_path = format!(".braid/plans/{}.md", run.playbook_run_id);
         let requested_path = path
             .map(str::trim)
             .filter(|path| !path.is_empty())
@@ -3029,26 +3246,28 @@ impl Actor {
                 ));
             };
             let existing = crate::storage::artifacts::thread_artifact_from_row(&row)?;
-            let mut resolved_path = requested_path.unwrap_or_else(|| existing.path.clone());
             let resolved_title = requested_title.unwrap_or_else(|| existing.title.clone());
-            if let Some(content) = file_content.as_deref() {
-                match resolve_plan_workspace_path_in_tx(transaction, &thread, &resolved_path)
-                    .await?
-                {
-                    Ok((absolute, normalized_relative)) => {
-                        if let Err(error) = write_plan_file(&absolute, content) {
-                            return Ok(Outcome::rejected_with(
-                                thread_id,
-                                ErrorCode::Internal,
-                                format!(
-                                    "failed to write plan file `{normalized_relative}`: {error}"
-                                ),
-                            ));
-                        }
-                        resolved_path = normalized_relative;
-                    }
-                    Err(outcome) => return Ok(outcome),
-                }
+            let (absolute, resolved_path) = match resolve_plan_write_target_in_tx(
+                transaction,
+                &thread,
+                self.storage.data_dir(),
+                &run.playbook_run_id,
+                requested_path.as_deref(),
+                Some(&existing.path),
+            )
+            .await?
+            {
+                Ok(resolved) => resolved,
+                Err(outcome) => return Ok(outcome),
+            };
+            if let Some(content) = file_content.as_deref()
+                && let Err(error) = write_plan_file(&absolute, content)
+            {
+                return Ok(Outcome::rejected_with(
+                    thread_id,
+                    ErrorCode::Internal,
+                    format!("failed to write plan file `{resolved_path}`: {error}"),
+                ));
             }
             crate::storage::artifacts::upsert_thread_artifact_on(
                 transaction,
@@ -3066,8 +3285,7 @@ impl Actor {
             )
             .await?
         } else {
-            let path = requested_path.unwrap_or_else(|| default_path.clone());
-            let existing_title = match existing_plan_artifact_id.as_deref() {
+            let existing_plan = match existing_plan_artifact_id.as_deref() {
                 Some(existing_id) => {
                     let sql = format!(
                         "SELECT {} FROM proj_thread_artifacts WHERE artifact_id = ? AND thread_id = ?",
@@ -3081,15 +3299,24 @@ impl Actor {
                     row.as_ref()
                         .map(crate::storage::artifacts::thread_artifact_from_row)
                         .transpose()?
-                        .map(|artifact| artifact.title)
                 }
                 None => None,
             };
-            let (absolute, normalized_path) =
-                match resolve_plan_workspace_path_in_tx(transaction, &thread, &path).await? {
-                    Ok(resolved) => resolved,
-                    Err(outcome) => return Ok(outcome),
-                };
+            let (absolute, normalized_path) = match resolve_plan_write_target_in_tx(
+                transaction,
+                &thread,
+                self.storage.data_dir(),
+                &run.playbook_run_id,
+                requested_path.as_deref(),
+                existing_plan
+                    .as_ref()
+                    .map(|artifact| artifact.path.as_str()),
+            )
+            .await?
+            {
+                Ok(resolved) => resolved,
+                Err(outcome) => return Ok(outcome),
+            };
             if let Some(content) = file_content.as_deref()
                 && let Err(error) = write_plan_file(&absolute, content)
             {
@@ -3099,7 +3326,13 @@ impl Actor {
                     format!("failed to write plan file `{normalized_path}`: {error}"),
                 ));
             }
-            let title = requested_title.or(existing_title).unwrap_or(default_title);
+            let title = requested_title
+                .or_else(|| {
+                    existing_plan
+                        .as_ref()
+                        .map(|artifact| artifact.title.clone())
+                })
+                .unwrap_or(default_title);
             crate::storage::artifacts::upsert_thread_artifact_on(
                 transaction,
                 thread_id,
@@ -3161,7 +3394,164 @@ impl Actor {
         Ok(outcome)
     }
 
+    /// Pause an orchestrator-delivery run when an automatic delivery merge is rejected.
+    ///
+    /// Returns an empty progression unless the run is a running orchestrator-delivery run at an
+    /// active deliver stage. The deliver stage stays active while the run pauses and the Leader is
+    /// woken to resolve the Git precondition before retrying; a rejected merge never claims the
+    /// worktree was merged.
+    pub(super) async fn pause_playbook_after_deliver_merge_failure_in_tx(
+        &self,
+        transaction: &mut Transaction<'_, Sqlite>,
+        worker: &AgentTeamWorkerSummary,
+        error_code: ErrorCode,
+        error_message: &str,
+        now: i64,
+    ) -> Result<PlaybookProgression, CoreError> {
+        let mut progression = PlaybookProgression::default();
+        let Some(playbook_run_id) = worker.playbook_run_id.as_deref() else {
+            return Ok(progression);
+        };
+        let Some(mut run) = load_playbook_run_in_tx(transaction, playbook_run_id).await? else {
+            return Ok(progression);
+        };
+        if !is_orchestrator_delivery(&run.playbook_id)
+            || !matches!(
+                run.status,
+                AgentTeamPlaybookRunStatus::Running | AgentTeamPlaybookRunStatus::Paused
+            )
+        {
+            return Ok(progression);
+        }
+        let Some(deliver_index) = stage_index_by_id(&run, ORCH_STAGE_DELIVER) else {
+            return Ok(progression);
+        };
+        let deliver_active = run.current_stage_index as usize == deliver_index
+            && run
+                .stages
+                .get(deliver_index)
+                .is_some_and(|stage| stage.status == AgentTeamPlaybookStageStatus::Active);
+        if !deliver_active {
+            return Ok(progression);
+        }
+        let previous_updated_at = run.updated_at;
+        let updated_worker =
+            super::agent_team::load_agent_team_worker_in_tx(transaction, &worker.worker_id)
+                .await?
+                .unwrap_or_else(|| worker.clone());
+        let mut target_branch: Option<String> = None;
+        if let Some(thread) = load_thread(transaction, &run.thread_id).await?
+            && let Some(workspace) = load_workspace(transaction, &thread.workspace_id).await?
+        {
+            let branch = workspace.branch_name.trim();
+            if !branch.is_empty() {
+                target_branch = Some(branch.to_owned());
+            }
+        }
+        if target_branch.is_none()
+            && let Some(workspace) =
+                load_workspace(transaction, &updated_worker.workspace_id).await?
+        {
+            let branch = workspace.branch_name.trim();
+            if !branch.is_empty() {
+                target_branch = Some(branch.to_owned());
+            }
+        }
+        let target_branch = target_branch.unwrap_or_else(|| "unknown".to_owned());
+        let error_message = truncate_message_text(error_message, 500);
+        run.status = AgentTeamPlaybookRunStatus::Paused;
+        run.updated_at = now;
+        let details = format!(
+            "Automatic merge failed: error_code={} error_message={}\ntarget_branch={target_branch}\n{}",
+            error_code.as_str(),
+            error_message,
+            worker_brief(&updated_worker),
+        );
+        let instruction = if error_code == ErrorCode::DirtyWorktree {
+            "The main/target worktree is dirty or has a Git operation in progress, so the automatic merge did not merge anything. Report this failure to the user and instruct the user to commit, stash or clean the uncommitted changes and resolve any in-progress Git operation, then retry delivery/merge by retrying the pending merge with `agent_team_merge_worktree`; a successful merge resumes the deliver stage automatically. Do not advance or skip the deliver stage while the run is paused. Never claim the work was merged."
+        } else {
+            "The automatic merge was rejected before merging anything. Report the exact failure code and message to the user, resolve the Git precondition (for example a missing branch, branch mismatch, or inactive workspace), then retry delivery/merge by retrying the pending merge with `agent_team_merge_worktree`; a successful merge resumes the deliver stage automatically. Do not advance or skip the deliver stage while the run is paused. Never claim the work was merged."
+        };
+        self.wake_orchestrator_paused_in_tx(
+            transaction,
+            &run,
+            OrchestratorPauseWake {
+                stage_id: ORCH_STAGE_DELIVER,
+                status_line: &format!(
+                    "Playbook run `{}` paused because the automatic merge for worker `{}` failed with `{}`: {}",
+                    run.playbook_run_id,
+                    updated_worker.worker_id,
+                    error_code.as_str(),
+                    error_message
+                ),
+                details: &details,
+                instruction,
+                wake_key: &format!(
+                    "agent-team-playbook-deliver-merge-failed:{}:{}:{}:{}",
+                    run.playbook_run_id,
+                    updated_worker.worker_id,
+                    error_code.as_str(),
+                    previous_updated_at
+                ),
+                wake_of_turn_id: None,
+                now,
+            },
+            &mut progression,
+        )
+        .await?;
+        persist_playbook_run_and_event_in_tx(transaction, &run, &mut progression).await?;
+        Ok(progression)
+    }
+
+    /// Pause an orchestrator-delivery run after a merge rejection outside a caller transaction.
+    ///
+    /// Opens its own write transaction, loads the worker and only commits finalize events and
+    /// progression actions when the pause produced a progression.
+    pub(super) async fn pause_playbook_after_deliver_merge_failure(
+        &self,
+        worker_id: &str,
+        error_code: ErrorCode,
+        error_message: &str,
+    ) -> Result<(), CoreError> {
+        let now = crate::now_ms();
+        let mut transaction = self.storage.begin_write().await?;
+        let Some(worker) =
+            super::agent_team::load_agent_team_worker_in_tx(&mut transaction, worker_id).await?
+        else {
+            transaction.rollback().await?;
+            return Ok(());
+        };
+        let progression = self
+            .pause_playbook_after_deliver_merge_failure_in_tx(
+                &mut transaction,
+                &worker,
+                error_code,
+                error_message,
+                now,
+            )
+            .await?;
+        if progression.events.is_empty() && progression.actions.is_empty() {
+            transaction.rollback().await?;
+            return Ok(());
+        }
+        self.finalize(
+            transaction,
+            &worker.parent_thread_id,
+            &progression.events,
+            None,
+            now,
+        )
+        .await?;
+        if !progression.actions.is_empty() {
+            self.execute(progression.actions).await;
+        }
+        Ok(())
+    }
+
     /// Advance delivery after one isolated worktree merge attempt finished.
+    ///
+    /// Successful merges and conflicts stay here; rejected merges flow through
+    /// [`Self::pause_playbook_after_deliver_merge_failure_in_tx`] instead.
     pub(super) async fn advance_playbook_after_worktree_merge_in_tx(
         &self,
         transaction: &mut Transaction<'_, Sqlite>,
@@ -3177,7 +3567,10 @@ impl Actor {
             return Ok(progression);
         };
         if !is_orchestrator_delivery(&run.playbook_id)
-            || run.status != AgentTeamPlaybookRunStatus::Running
+            || !matches!(
+                run.status,
+                AgentTeamPlaybookRunStatus::Running | AgentTeamPlaybookRunStatus::Paused
+            )
         {
             return Ok(progression);
         }
@@ -3191,6 +3584,10 @@ impl Actor {
                 .is_some_and(|stage| stage.status == AgentTeamPlaybookStageStatus::Active);
         if !deliver_active {
             return Ok(progression);
+        }
+        if run.status == AgentTeamPlaybookRunStatus::Paused {
+            run.status = AgentTeamPlaybookRunStatus::Running;
+            run.updated_at = now;
         }
         let updated_worker =
             super::agent_team::load_agent_team_worker_in_tx(transaction, &worker.worker_id)

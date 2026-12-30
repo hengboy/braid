@@ -2249,6 +2249,7 @@ impl Actor {
                                 command_id,
                                 params,
                                 caller_run_id,
+                                false,
                                 reply,
                             ))
                             .await;
@@ -4760,6 +4761,8 @@ impl Actor {
                     thread_id,
                     worker_id,
                 } => {
+                    // Non-blocking: external merges run in a spawned task and need the actor free to
+                    // settle their reply, so this dispatch must never await the response oneshot.
                     let (reply, _response) = oneshot::channel();
                     Box::pin(self.handle_agent_team_worktree_merge_command(
                         uuid::Uuid::now_v7().to_string(),
@@ -4768,6 +4771,7 @@ impl Actor {
                             worker_id,
                         },
                         None,
+                        true,
                         reply,
                     ))
                     .await;

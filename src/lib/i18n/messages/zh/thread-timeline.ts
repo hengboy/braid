@@ -390,6 +390,12 @@ export const zhThreadTimeline: Record<string, string> = {
   "Request revision": "提出修订",
   "Please revise the current plan: ": "请修订当前方案：",
   "Confirm plan and run": "确认方案并全自动执行",
+  "Plan document": "方案文档",
+  "Loading plan…": "正在加载方案…",
+  "The plan content could not be loaded.": "无法加载方案内容。",
+  "Show full plan": "展开完整方案",
+  "Collapse plan": "收起方案",
+  "Open full artifact": "打开完整 Artifact",
   "Waiting for Orchestrator to submit a structured plan…":
     "等待 Orchestrator 提交结构化方案…",
   "write_scope static check detected {count} conflicts":
@@ -413,8 +419,8 @@ export const zhThreadTimeline: Record<string, string> = {
   "Rework R{current}/{limit}": "返工 R{current}/{limit}",
   "Rework {current}/{limit}": "返工 {current}/{limit}",
   "Parallel {active}/{capacity}": "并发 {active}/{capacity}",
-  "Switched to Orchestrator · kept {rounds} discussion rounds and injected a 16KB handoff brief":
-    "已切换至 Orchestrator · 原地保留 {rounds} 轮讨论并注入 16KB 交接包",
+  "Switched to Orchestrator · kept {rounds} discussion rounds with structured handoff brief":
+    "已切换至 Orchestrator · 保留 {rounds} 轮讨论并注入结构化交接包",
   Orchestrator: "Orchestrator",
   Standard: "Standard",
   "Progress & decisions": "进度与决策",

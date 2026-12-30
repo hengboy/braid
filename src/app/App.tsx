@@ -452,6 +452,8 @@ export type AppHttp = {
   listThreadArtifacts?: HttpClient["listThreadArtifacts"];
   upsertThreadArtifact?: HttpClient["upsertThreadArtifact"];
   setThreadArtifactPinned?: HttpClient["setThreadArtifactPinned"];
+  /** Reads one persisted thread artifact's content for inline preview. */
+  readThreadArtifact?: HttpClient["readThreadArtifact"];
   deleteThreadArtifact?: HttpClient["deleteThreadArtifact"];
   /** Plugin marketplace and plugin-panel HTTP surface. */
   listPlugins?: HttpClient["listPlugins"];
@@ -5870,6 +5872,7 @@ function AppContent({
         agentTeamWorkerTurns={workerTurnsByWorker}
         agentTeamWorkerHotSnapshots={workerHotSnapshotsByWorker}
         threadArtifacts={threadArtifacts}
+        onReadThreadArtifact={client.http.readThreadArtifact}
         playbookRuns={playbookRuns}
         agentTeamAgents={agentTeamAgents}
         agentTeamPlaybooks={agentTeamPlaybooks}

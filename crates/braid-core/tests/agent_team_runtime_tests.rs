@@ -4201,6 +4201,24 @@ fn delegation_prompts_require_user_confirmation_before_follow_up_workers() {
             && instructions.contains("verify_exit_codes"),
         "TURN_INSTRUCTIONS must document spawn preflight options"
     );
+    let leader = braid_core::ports::ORCHESTRATOR_LEADER_INSTRUCTIONS;
+    assert!(
+        leader.contains("never edit, create or delete business source or test files yourself")
+            && leader.contains("must not execute any code modification before the `plan_confirm`")
+            && leader.contains("Never skip research")
+            && leader.contains("all code research is performed by `scout` workers")
+            && leader.contains("all code implementation by `implementer` workers"),
+        "ORCHESTRATOR_LEADER_INSTRUCTIONS must forbid direct edits before plan_confirm"
+    );
+    assert!(
+        leader.contains("question")
+            && leader.contains("ask_user")
+            && leader.contains("plan confirmation card")
+            && leader.contains("Confirm plan and run")
+            && leader.contains("Request revision")
+            && leader.contains("agent_team_workflow_submit_plan"),
+        "ORCHESTRATOR_LEADER_INSTRUCTIONS must forbid re-asking plan approval via question tools"
+    );
 }
 
 #[tokio::test]
@@ -5273,6 +5291,63 @@ async fn orchestrator_first_message_starts_workflow_once_and_spawns_research_sco
         workers[0].task_packet.goal
     );
 
+    let run_id = runs[0].playbook_run_id.as_str();
+    let scout_worker_id = workers[0].worker_id.as_str();
+    assert!(
+        wait_until(|| {
+            let alpha = alpha.clone();
+            async move {
+                alpha
+                    .contexts()
+                    .iter()
+                    .any(|context| !context.agent_team_leaf)
+            }
+        })
+        .await,
+        "orchestrator main-session turn should start"
+    );
+    let main_context = alpha
+        .contexts()
+        .into_iter()
+        .find(|context| !context.agent_team_leaf)
+        .expect("orchestrator main-session context");
+    let bootstrap = &main_context.user_message.text;
+    assert!(
+        bootstrap.contains("[Braid Host Workflow Bootstrap]"),
+        "first main-session turn must carry the host workflow bootstrap: {bootstrap}"
+    );
+    assert!(
+        bootstrap.contains(run_id),
+        "bootstrap must name the started playbook run id `{run_id}`: {bootstrap}"
+    );
+    assert!(
+        bootstrap.contains(scout_worker_id),
+        "bootstrap must name the Stage 1 scout worker id `{scout_worker_id}`: {bootstrap}"
+    );
+    for needle in [
+        "agent_team_wait",
+        "agent_team_workflow_submit_plan",
+        "plan_confirm",
+        "Never skip research",
+        "directly edit code",
+        "direction `research`",
+        "question",
+        "ask_user",
+        "plan confirmation card",
+    ] {
+        assert!(
+            bootstrap.contains(needle),
+            "bootstrap must contain `{needle}`: {bootstrap}"
+        );
+    }
+    assert!(
+        alpha
+            .contexts()
+            .iter()
+            .any(|context| context.agent_team_leaf && context.turn_id == scout_worker_id),
+        "Stage 1 scout worker turn should start"
+    );
+
     let second = rig
         .submit(
             "second-message-while-workflow-active",
@@ -5293,6 +5368,31 @@ async fn orchestrator_first_message_starts_workflow_once_and_spawns_research_sco
         )
         .await;
     assert_eq!(second.status, CommandStatus::Accepted, "{second:?}");
+    let queued_turn_id = second.data["queued_turn_id"]
+        .as_str()
+        .expect("second message queues behind the active first turn")
+        .to_owned();
+    let queued_turn = rig
+        .storage
+        .get_turn(&queued_turn_id)
+        .await
+        .expect("queued turn read")
+        .expect("queued turn exists");
+    assert!(
+        queued_turn
+            .user_message
+            .text
+            .contains("Keep going while the workflow is active")
+    );
+    assert!(
+        !queued_turn
+            .user_message
+            .text
+            .contains("[Braid Host Workflow Bootstrap]")
+            && !queued_turn.user_message.text.contains(run_id),
+        "a follow-up message must not repeat the one-shot bootstrap: {}",
+        queued_turn.user_message.text
+    );
     let runs_after = rig
         .storage
         .list_agent_team_playbook_runs(&rig.thread_id)
@@ -5303,6 +5403,161 @@ async fn orchestrator_first_message_starts_workflow_once_and_spawns_research_sco
         1,
         "an active orchestrator-delivery run must never be duplicated by another message"
     );
+    rig.handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn orchestrator_main_turn_is_permission_clamped_without_clamping_dispatched_implementer() {
+    let alpha = provider();
+    for _ in 0..3 {
+        alpha.queue_turn(MockTurnScript {
+            hold_until_cancel: true,
+            ..Default::default()
+        });
+    }
+    let rig = Rig::new(tempfile::tempdir().expect("tempdir"), vec![alpha.clone()]).await;
+
+    let mode = rig
+        .submit(
+            "set-orchestrator-full-access",
+            Command::ThreadSetTeamMode(ThreadSetTeamModeParams {
+                thread_id: rig.thread_id.clone(),
+                mode: ThreadTeamMode::Orchestrator,
+            }),
+        )
+        .await;
+    assert_eq!(mode.status, CommandStatus::Accepted, "{mode:?}");
+
+    let submitted = rig
+        .submit(
+            "full-access-orchestrator-message",
+            Command::MessageSubmit(MessageSubmitParams {
+                thread_id: rig.thread_id.clone(),
+                message: UserMessage {
+                    text: "Coordinate the orchestrator delivery in crates/braid-core/src/lib.rs"
+                        .to_owned(),
+                    attachments: Vec::new(),
+                },
+                dispatch_mode: DispatchMode::StartImmediately,
+                delivery_intent: DeliveryIntent::Auto,
+                provider: None,
+                model: None,
+                reasoning_effort: None,
+                permission_mode: Some(PermissionMode::FullAccess),
+                interaction_mode: None,
+            }),
+        )
+        .await;
+    assert_eq!(submitted.status, CommandStatus::Accepted, "{submitted:?}");
+    let main_turn_id = submitted.data["turn_id"]
+        .as_str()
+        .expect("main turn id")
+        .to_owned();
+    assert!(
+        wait_until(|| {
+            let alpha = alpha.clone();
+            let main_turn_id = main_turn_id.clone();
+            async move {
+                alpha
+                    .contexts()
+                    .iter()
+                    .any(|context| context.turn_id == main_turn_id)
+            }
+        })
+        .await,
+        "orchestrator main-session turn should start"
+    );
+    let main_context = alpha
+        .contexts()
+        .into_iter()
+        .find(|context| context.turn_id == main_turn_id)
+        .expect("orchestrator main-session context");
+    assert_eq!(
+        main_context.permission_mode,
+        PermissionMode::Supervised,
+        "a full-access orchestrator main turn must still be clamped to read-only orchestration"
+    );
+    assert_eq!(main_context.thread_id, rig.thread_id);
+    assert!(!main_context.agent_team_leaf);
+    assert_eq!(main_context.agent_team_run_id, None);
+    assert_eq!(main_context.agent_team_depth, 0);
+    assert!(!main_context.agent_team_can_delegate);
+    assert_eq!(main_context.agent_team_max_child_depth, 0);
+    assert!(
+        !main_context
+            .env
+            .iter()
+            .any(|(key, _)| key == "BRAID_AGENT_TEAM_LEAF")
+    );
+    assert!(
+        main_context
+            .session_instructions
+            .as_deref()
+            .is_some_and(|instructions| {
+                instructions.contains(braid_core::ports::ORCHESTRATOR_LEADER_INSTRUCTIONS)
+            }),
+        "clamping the main turn must not drop the Orchestrator Leader instructions"
+    );
+
+    let stored_thread = rig
+        .storage
+        .get_thread(&rig.thread_id)
+        .await
+        .expect("thread lookup")
+        .expect("thread exists");
+    assert_eq!(
+        stored_thread.permission_mode,
+        PermissionMode::FullAccess,
+        "clamping the main turn must not rewrite the stored thread permission mode"
+    );
+
+    let spawned = rig
+        .submit(
+            "spawn-full-access-implementer",
+            spawn_command(
+                &rig.thread_id,
+                vec![target(
+                    Some("implementer"),
+                    Some("alpha"),
+                    Some("m"),
+                    None,
+                    "implement the approved change in an isolated worktree",
+                )],
+            ),
+        )
+        .await;
+    assert_eq!(spawned.status, CommandStatus::Accepted, "{spawned:?}");
+    let implementer = spawn_result(&spawned).workers.remove(0);
+    assert_eq!(
+        implementer.permission_policy,
+        AgentTeamPermissionPolicy::FullAccess,
+        "implementer workers must inherit full_access from the full-access session thread"
+    );
+    assert!(
+        wait_until(|| {
+            let alpha = alpha.clone();
+            let worker_id = implementer.worker_id.clone();
+            async move {
+                alpha
+                    .contexts()
+                    .iter()
+                    .any(|context| context.turn_id == worker_id)
+            }
+        })
+        .await,
+        "dispatched implementer turn should start"
+    );
+    let implementer_context = alpha
+        .contexts()
+        .into_iter()
+        .find(|context| context.turn_id == implementer.worker_id)
+        .expect("implementer context");
+    assert_eq!(
+        implementer_context.permission_mode,
+        PermissionMode::FullAccess,
+        "worker permission mapping must not inherit the orchestrator main-session clamp"
+    );
+    assert!(implementer_context.agent_team_leaf);
     rig.handle.shutdown().await;
 }
 

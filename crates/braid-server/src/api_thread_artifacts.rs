@@ -4,6 +4,7 @@
 //! Reads list persisted rows, upserts merge by explicit id or path, PATCH toggles the pinned flag
 //! and DELETE removes one row.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::Json;
@@ -11,7 +12,8 @@ use axum::extract::{Path as UrlPath, State};
 use axum::http::StatusCode;
 use braid_protocol::error::ErrorCode;
 use braid_protocol::http::{
-    ErrorBody, SetThreadArtifactPinnedRequest, ThreadArtifactsResponse, UpsertThreadArtifactRequest,
+    ErrorBody, SetThreadArtifactPinnedRequest, ThreadArtifactContentResponse,
+    ThreadArtifactsResponse, UpsertThreadArtifactRequest,
 };
 use braid_protocol::rpc::{
     Command, CommandEnvelope, CommandStatus, ThreadArtifactDeleteParams,
@@ -33,6 +35,67 @@ pub(crate) async fn list(
     }
     let artifacts = state.storage.list_thread_artifacts(&thread_id).await?;
     Ok(Json(ThreadArtifactsResponse { artifacts }))
+}
+
+/// Read one persisted artifact together with its file content.
+///
+/// Only a relative path inside the thread's workspace or an absolute path inside the host-managed
+/// Agent Team plan directory is readable; any other path is refused by the core reader.
+pub(crate) async fn content(
+    State(state): State<Arc<ServerState>>,
+    UrlPath((thread_id, artifact_id)): UrlPath<(String, String)>,
+) -> Result<Json<ThreadArtifactContentResponse>, ApiError> {
+    let thread = state
+        .storage
+        .get_thread(&thread_id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("thread not found"))?;
+    let artifact = state
+        .storage
+        .get_thread_artifact(&artifact_id)
+        .await?
+        .filter(|artifact| artifact.thread_id == thread_id)
+        .ok_or_else(|| ApiError::not_found("artifact not found"))?;
+    let workspace = state.storage.get_workspace(&thread.workspace_id).await?;
+    let root: Option<PathBuf> = match &workspace {
+        Some(workspace) if !workspace.worktree_path.trim().is_empty() => {
+            Some(PathBuf::from(&workspace.worktree_path))
+        }
+        _ => {
+            let project_id = workspace
+                .as_ref()
+                .map(|workspace| workspace.project_id.as_str())
+                .unwrap_or(thread.project_id.as_str());
+            state
+                .storage
+                .get_project(project_id)
+                .await?
+                .map(|project| PathBuf::from(project.root_path))
+        }
+    };
+    let data_dir = state.data_dir.clone();
+    let artifact_path = artifact.path.clone();
+    let content = tokio::task::spawn_blocking(move || {
+        braid_core::storage::artifacts::read_artifact_content(
+            &data_dir,
+            root.as_deref(),
+            &artifact_path,
+            2 * 1024 * 1024,
+        )
+    })
+    .await
+    .map_err(|_| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            ErrorCode::Internal,
+            "artifact content could not be read",
+        )
+    })?
+    .map_err(|error| match error {
+        braid_core::error::CoreError::NotFound => ApiError::not_found("artifact file not found"),
+        other => ApiError::from(other),
+    })?;
+    Ok(Json(ThreadArtifactContentResponse { artifact, content }))
 }
 
 /// Create or update one persisted artifact of a generic thread.
