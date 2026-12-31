@@ -103,6 +103,7 @@ Read this file first: it is the map. Layer ownership, boundaries, commands, conv
 ## Verification
 
 - `pnpm verify` is the single verification entry and `pnpm verify:fast` the fast tier. `scripts/verify.js`, `checks/registry.json` and `checks/README.md` are the authority for tiers, flags, exit codes, diff scope, freeze semantics, blind spots and output; do not restate their fields here.
+- The project-local behavior verification skill lives at `.agents/skills/verify-braid/SKILL.md` (with a Claude Code discovery stub at `.claude/skills/verify-braid/SKILL.md`); its feature map under `.agents/skills/verify-braid/references/features/` points at the fixed `S01`–`S16` and Electron suites, and the isolated driver is `node scripts/verify-braid/control-braid.mjs --help`. Structural drift is checked by the `check-verify-braid` fast check; evidence lands under the gitignored `target/verify-braid/`.
 - `checks/required.json` locks every required check, and `scripts/check-registry.js` enforces that manifest, the entry schema, canonical scripts and the required hook and workflow shape.
 - `scripts/check-suite.js` replays the fixtures under `checks/fixtures/` and the incidents under `checks/incidents/` in both directions, so every rule is proven against a real failure and a clean case.
 - `pnpm hooks:install` sets `core.hooksPath` to `.githooks`; hooks are opt-in and `git push --no-verify` bypasses them, so CI stays authoritative and `.github/workflows/` is the authority for the job steps.

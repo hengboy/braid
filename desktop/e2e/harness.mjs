@@ -178,13 +178,18 @@ export function appEnvironment(sandbox, sidecar) {
   };
 }
 
-export async function launchElectron(sandbox, artifacts) {
+export async function launchElectron(
+  sandbox,
+  artifacts,
+  extraLaunchOptions = {},
+) {
   const env = appEnvironment(sandbox, artifacts.sidecar);
   const app = await electron.launch({
     executablePath: artifacts.electronBinary,
     args: [artifacts.appMain],
     env,
     timeout: 45_000,
+    ...extraLaunchOptions,
   });
   const page = await app.firstWindow({ timeout: 45_000 });
   const pageErrors = [];

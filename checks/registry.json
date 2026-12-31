@@ -89,6 +89,17 @@
       "review_by": "2027-11-26"
     },
     {
+      "id": "check-verify-braid",
+      "kind": "command",
+      "tier": "fast",
+      "command": ["node", "scripts/verify-braid/check-skill.mjs"],
+      "covers": "The project-local verify-braid skill frontmatter, feature-map README links, four-H2 entry contract, suite-id references and Claude Code discovery stub",
+      "blind": "Does not launch the driver, a host or a browser, and does not judge whether a feature file's prose matches runtime behavior beyond the declared suite-id references.",
+      "owner": "documentation",
+      "invariant": "The canonical verify-braid skill, its linked feature map with four required H2 sections on every feature file, the Claude Code stub and the driver entry exist and stay consistent with the registered S01-S16 suites.",
+      "review_by": "2027-12-30"
+    },
+    {
       "id": "commit-message",
       "kind": "command",
       "tier": "fast",

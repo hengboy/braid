@@ -64,6 +64,12 @@
       "command": ["node", "scripts/check-docs.js"]
     },
     {
+      "id": "check-verify-braid",
+      "kind": "command",
+      "tier": "fast",
+      "command": ["node", "scripts/verify-braid/check-skill.mjs"]
+    },
+    {
       "id": "commit-message",
       "kind": "command",
       "tier": "fast",
