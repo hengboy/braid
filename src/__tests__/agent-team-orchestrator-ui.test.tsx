@@ -275,9 +275,24 @@ describe("Agent Team orchestrator UI", () => {
     expect(within(uiRow).getByText("implementer/ui-panel")).toBeVisible();
     expect(within(uiRow).getByText("72%")).toBeVisible();
     expect(uiRow.querySelector("svg[data-agent-logo]")).not.toBeNull();
+    expect(
+      within(uiRow).getByRole("button", {
+        name: /@implementer\/ui-panel.*Running/,
+      }),
+    ).toBeVisible();
     const authRow = screen.getByTestId("agent-team-worker-worker-2");
     expect(within(authRow).getByText("implementer/auth-api")).toBeVisible();
     expect(within(authRow).getByText("Waiting decision")).toBeVisible();
+    expect(
+      within(authRow).getByRole("button", {
+        name: /@implementer\/auth-api.*Waiting decision/,
+      }),
+    ).toBeVisible();
+    expect(
+      within(researchCard).getByRole("button", {
+        name: /@scout\/backend.*Completed/,
+      }),
+    ).toBeVisible();
     expect(authRow).toHaveTextContent(
       "Switch mode in place or open a new thread?",
     );
@@ -804,6 +819,19 @@ describe("Agent Team orchestrator UI", () => {
     expect(waitingRow).toHaveTextContent("implementer/ui-panel");
     expect(waitingRow).toHaveTextContent("Waiting decision");
     expect(waitingRow.querySelector("svg[data-agent-logo]")).not.toBeNull();
+    expect(
+      screen.getByRole("button", {
+        name: /@implementer\/ui-panel.*Waiting decision/,
+      }),
+    ).toBe(waitingRow);
+    const scoutRow = document.querySelector(
+      '[data-session-context-agent-worker="worker-scout"]',
+    ) as HTMLElement;
+    expect(scoutRow).toHaveTextContent("scout/backend");
+    expect(scoutRow).toHaveAttribute(
+      "aria-label",
+      "@scout/backend · Completed",
+    );
     const reviewGroup = document.querySelector(
       '[data-session-context-agent-group="implement_review"]',
     ) as HTMLElement;

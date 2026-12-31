@@ -9,6 +9,7 @@ import type {
   ThreadArtifact,
 } from "@braid/protocol-ts";
 import { ChevronDown } from "lucide-react";
+import type { RefObject } from "react";
 import { useEscapeDismiss } from "@/components/ui/escape-layer";
 import { useT } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
@@ -117,6 +118,8 @@ export type ComposerTaskPacketDrawerProps = {
   /** Whether the drawer is expanded; collapsed by default in Composer. */
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  /** Root element ref, used by the composer to guard implicit Enter submit. */
+  containerRef?: RefObject<HTMLDivElement | null>;
   value: ComposerTaskPacketValue;
   onChange: (next: ComposerTaskPacketValue) => void;
   pinnedArtifacts?: readonly ThreadArtifact[];
@@ -177,6 +180,7 @@ export function ComposerTaskPacketDrawer({
   targetTokens,
   open,
   onOpenChange,
+  containerRef,
   value,
   onChange,
   pinnedArtifacts = [],
@@ -242,7 +246,11 @@ export function ComposerTaskPacketDrawer({
   ].filter((part) => part.length > 0);
 
   return (
-    <div className="relative" data-testid="composer-task-packet">
+    <div
+      ref={containerRef}
+      className="relative"
+      data-testid="composer-task-packet"
+    >
       <div className="flex flex-wrap items-center justify-between gap-2">
         <button
           type="button"

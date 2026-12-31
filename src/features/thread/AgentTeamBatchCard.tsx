@@ -511,6 +511,7 @@ function AgentTeamBatchRow({
       <div className="flex w-full items-center gap-2">
         <button
           type="button"
+          aria-label={`${workerAtHandle(worker)} · ${t(status.label)} · ${description}`}
           onClick={() => onOpenWorker?.(worker.worker_id, title)}
           className="flex min-w-0 flex-1 items-center gap-3 px-3.5 py-2.5 text-left transition-colors hover:bg-foreground/[0.028] focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-focus"
         >

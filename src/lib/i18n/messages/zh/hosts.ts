@@ -548,9 +548,21 @@ export const zhHosts: Record<string, string> = {
   "Plugin panels are unavailable on this host.": "此主机不支持插件面板。",
 
   "Team Agents, collaboration policies and Playbooks.":
-    "团队 Agent、协作策略与 Playbooks。",
+    "团队 Agent、协作策略与协作剧本。",
   "Manage Team Agents, model overrides, collaboration policies and Playbooks.":
-    "管理团队 Agent、模型覆盖、协作策略与 Playbooks。",
+    "管理团队 Agent、模型覆盖、协作策略与协作剧本。",
+  "Feature Flow": "特性交付流程",
+  "Review Gate": "评审门禁",
+  "Parallel Implement": "并行实施",
+  "Orchestrator Delivery": "全自动交付",
+  "Scout, confirm the plan, implement, review and merge.":
+    "调研、确认方案、实施、评审并合并。",
+  "Independent read-only review followed by a human merge gate.":
+    "独立只读评审，随后进入人工合并门禁。",
+  "Scout, implement and review one change with a human merge gate.":
+    "调研、实施并评审单个变更，最后进入人工合并门禁。",
+  "Research, confirm plan, implement in isolated worktrees, independent review with automatic rework, then automatic merge and delivery.":
+    "调研、确认方案、在隔离 worktree 中实施、独立评审并自动返工，然后自动合并与交付。",
   "Heterogeneous avoidance (Upstream + Main)":
     "异构路由避让（Upstream + Main）",
   "Team Agents inherit the Main Session permission mode; @scout and @reviewer default to read-only under Supervised, while @implementer defaults to Supervised → isolated_worktree.":
@@ -590,8 +602,8 @@ export const zhHosts: Record<string, string> = {
   "Save policy": "保存策略",
   "Loading Team Agents…": "正在加载团队 Agent…",
   "No Team Agents configured.": "尚未配置团队 Agent。",
-  "Loading Playbooks…": "正在加载 Playbooks…",
-  "No Playbooks available.": "暂无可用 Playbooks。",
+  "Loading Playbooks…": "正在加载协作剧本…",
+  "No Playbooks available.": "暂无可用协作剧本。",
   "Could not load Agent Team settings.": "无法加载 Agent Team 设置。",
   "The Agent Team change could not be saved.": "无法保存 Agent Team 更改。",
   "Agent Team settings are unavailable on this host.":

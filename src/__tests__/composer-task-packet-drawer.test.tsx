@@ -596,6 +596,86 @@ describe("ComposerTaskPacketDrawer", () => {
     expect(screen.queryByTestId("task-packet-drawer")).toBeNull();
     expect(screen.getByTestId("task-packet-capsule")).toBeVisible();
   });
+
+  it("does not submit from Enter inside the Task Packet drawer while keeping Escape and Enter send", async () => {
+    const user = userEvent.setup();
+    const { onSubmit } = renderDrawerComposer({
+      text: "@reviewer review @worker:impl-2",
+    });
+
+    await user.click(await screen.findByTestId("task-packet-capsule"));
+    const drawer = await screen.findByRole("dialog", { name: "Task Packet" });
+    const provider = within(drawer).getByLabelText("Provider");
+    await user.selectOptions(provider, "codex");
+    provider.focus();
+    await user.keyboard("{Enter}");
+    expect(provider).toHaveValue("codex");
+    expect(onSubmit).not.toHaveBeenCalled();
+    expect(screen.getByTestId("task-packet-drawer")).toBeVisible();
+
+    const writeScope = within(drawer).getByLabelText("Write scope");
+    await user.type(writeScope, "tests/export/**{Enter}");
+    expect(writeScope).toHaveValue("tests/export/**");
+    expect(onSubmit).not.toHaveBeenCalled();
+    expect(screen.getByTestId("task-packet-drawer")).toBeVisible();
+
+    const verify = within(drawer).getByLabelText("Verify commands");
+    await user.type(verify, "pnpm typecheck{Enter}cargo test -p order-export");
+    expect(verify).toHaveValue("pnpm typecheck\ncargo test -p order-export");
+    expect(onSubmit).not.toHaveBeenCalled();
+    expect(screen.getByTestId("task-packet-drawer")).toBeVisible();
+
+    await user.keyboard("{Escape}");
+    await waitFor(() =>
+      expect(screen.queryByTestId("task-packet-drawer")).toBeNull(),
+    );
+    const composer = screen.getByLabelText("Message");
+    await user.click(composer);
+    await user.keyboard("{Escape}{Enter}");
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1));
+    const draft = onSubmit.mock.calls[0]?.[0] as ComposerDraft;
+    expect(draft.agentTeamDispatch).toMatchObject({
+      kind: "spawn",
+      targets: [
+        expect.objectContaining({
+          agent_id: "reviewer",
+          provider: "codex",
+          task_packet: expect.objectContaining({
+            write_scope: ["tests/export/**"],
+            verify_commands: ["pnpm typecheck", "cargo test -p order-export"],
+          }),
+        }),
+      ],
+    });
+  });
+
+  it("keeps the Send button sending with the current packet while the drawer is open", async () => {
+    const user = userEvent.setup();
+    const { onSubmit } = renderDrawerComposer({
+      text: "@reviewer review @worker:impl-2",
+    });
+
+    await user.click(await screen.findByTestId("task-packet-capsule"));
+    const drawer = await screen.findByRole("dialog", { name: "Task Packet" });
+    await user.type(
+      within(drawer).getByLabelText("Write scope"),
+      "tests/export/**",
+    );
+    await user.click(screen.getByRole("button", { name: "Send" }));
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1));
+    const draft = onSubmit.mock.calls[0]?.[0] as ComposerDraft;
+    expect(draft.agentTeamDispatch).toMatchObject({
+      kind: "spawn",
+      targets: [
+        expect.objectContaining({
+          agent_id: "reviewer",
+          task_packet: expect.objectContaining({
+            write_scope: ["tests/export/**"],
+          }),
+        }),
+      ],
+    });
+  });
 });
 
 describe("Agent Team dual-semantic routing in useProjectActions", () => {

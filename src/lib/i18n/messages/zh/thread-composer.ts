@@ -255,7 +255,7 @@ export const zhThreadComposer: Record<string, string> = {
   "The Agent Team plugin is disabled.": "Agent Team 插件已停用。",
   "Agent Team concurrency slots": "Agent Team 并发槽位",
   "Team Agents": "团队 Agent",
-  Playbooks: "Playbooks",
+  Playbooks: "协作剧本",
   "Agent Workers": "Agent Workers",
   "Artifacts & Files": "产物与文件",
   "Plugin Mentions": "插件提及",

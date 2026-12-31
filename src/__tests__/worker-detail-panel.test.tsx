@@ -431,6 +431,81 @@ describe("AgentTeamWorkerPanel route B", () => {
     expect(screen.getAllByText(/order_query\.rs/).length).toBeGreaterThan(0);
   });
 
+  it("renders passed verification gate results from the worker summary", () => {
+    renderPanel();
+    const gate = screen.getByTestId("agent-worker-verification");
+    expect(gate).toBeVisible();
+    expect(gate).toHaveAttribute("data-verification-passed", "true");
+    expect(gate).toHaveTextContent("Verification Gate passed");
+    const command = gate.querySelector(
+      '[data-agent-worker-verification-command="cargo test -p order-export"]',
+    ) as HTMLElement | null;
+    expect(command).not.toBeNull();
+    expect(command).toHaveTextContent("cargo test -p order-export ✓");
+    expect(command).toHaveTextContent("3.4s");
+    expect(command).toHaveAttribute("title", "test result: ok");
+    const output = command?.querySelector(
+      "[data-agent-worker-verification-output]",
+    ) as HTMLElement | null;
+    expect(output).toBeVisible();
+    expect(output).toHaveTextContent("test result: ok");
+  });
+
+  it("renders failed, exit-code and timed-out verification results in the worker panel", () => {
+    renderPanel({
+      worker: worker({
+        verification_results: [
+          {
+            command: "pnpm lint",
+            exit_code: 2,
+            passed: false,
+            timed_out: false,
+            duration_ms: 1250,
+            output_preview: "lint failed\nERROR no-unused-vars",
+            log_blob_sha256: null,
+          },
+          {
+            command: "pnpm test",
+            exit_code: null,
+            passed: false,
+            timed_out: true,
+            duration_ms: 30000,
+            output_preview: "test command timed out",
+            log_blob_sha256: null,
+          },
+        ],
+      }),
+    });
+    const gate = screen.getByTestId("agent-worker-verification");
+    expect(gate).toBeVisible();
+    expect(gate).toHaveAttribute("data-verification-passed", "false");
+    expect(gate).toHaveTextContent("Verification Gate failed");
+    const commands = gate.querySelectorAll(
+      "[data-agent-worker-verification-command]",
+    );
+    expect(commands).toHaveLength(2);
+    const lint = gate.querySelector(
+      '[data-agent-worker-verification-command="pnpm lint"]',
+    ) as HTMLElement | null;
+    expect(lint).not.toBeNull();
+    expect(lint).toHaveTextContent("pnpm lint ✗");
+    expect(lint).toHaveTextContent("1.3s");
+    expect(lint).toHaveTextContent("exit 2");
+    expect(
+      lint?.querySelector("[data-agent-worker-verification-output]"),
+    ).toHaveTextContent("lint failed");
+    const test = gate.querySelector(
+      '[data-agent-worker-verification-command="pnpm test"]',
+    ) as HTMLElement | null;
+    expect(test).not.toBeNull();
+    expect(test).toHaveTextContent("pnpm test ✗");
+    expect(test).toHaveTextContent("30.0s");
+    expect(test).toHaveTextContent("Timed out");
+    expect(
+      test?.querySelector("[data-agent-worker-verification-output]"),
+    ).toHaveTextContent("test command timed out");
+  });
+
   it("renders the live hot snapshot as a streaming incremental turn", () => {
     const hot: AgentTeamWorkerHotSnapshot = {
       worker_id: WORKER_ID,

@@ -100,9 +100,39 @@ async function openAgentTeamSettings(page) {
   const tabs = dialog.getByRole("tablist", { name: "Agent Team" });
   await tabs.waitFor({ state: "visible", timeout: LONG_TIMEOUT });
   await tabs
-    .getByRole("tab", { name: /^Team Agents \(4\)$/ })
+    .getByRole("tab", { name: "Built-in Roles", exact: true })
     .waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
   return { dialog, tabs };
+}
+
+/** Quotes one attribute value for a CSS selector. */
+function attrSelector(name, value) {
+  return `[${name}="${String(value).replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"]`;
+}
+
+/** Polls the persisted thread artifact projection until a matching row appears. */
+async function waitForThreadArtifact(page, threadId, predicate, label) {
+  const deadline = Date.now() + LONG_TIMEOUT;
+  while (Date.now() < deadline) {
+    const listed = await apiJson(page, `/api/threads/${threadId}/artifacts`);
+    const artifacts = Array.isArray(listed) ? listed : (listed.artifacts ?? []);
+    const found = artifacts.find(predicate);
+    if (found) return found;
+    await delay(200);
+  }
+  throw new Error(`No thread artifact matched ${label}`);
+}
+
+/** Reads every Agent Team worker of the host through the authenticated HTTP projection. */
+async function hostAgentTeamWorkers(page) {
+  const listed = await apiJson(page, "/api/agent-team-workers");
+  return Array.isArray(listed) ? listed : (listed.workers ?? []);
+}
+
+/** Reads every persisted thread artifact through the authenticated HTTP projection. */
+async function hostThreadArtifacts(page, threadId) {
+  const listed = await apiJson(page, `/api/threads/${threadId}/artifacts`);
+  return Array.isArray(listed) ? listed : (listed.artifacts ?? []);
 }
 
 /** Completes the Settings dialog and closes it. */
@@ -168,7 +198,7 @@ async function submitComposer(page) {
     .click();
 }
 
-/** Waits for a new Agent Team worker card and returns its worker id. */
+/** Waits for a new Agent Team worker row on the Main Session timeline and returns its worker id. */
 async function waitForNewWorkerCard(page, knownIds, predicate = "any") {
   const deadline = Date.now() + LONG_TIMEOUT;
   while (Date.now() < deadline) {
@@ -184,7 +214,7 @@ async function waitForNewWorkerCard(page, knownIds, predicate = "any") {
     }
     await delay(100);
   }
-  throw new Error(`No new Agent Team worker card matched ${predicate}`);
+  throw new Error(`No new Agent Team worker row matched ${predicate}`);
 }
 
 /** Current worker ids rendered on the main timeline. */
@@ -197,7 +227,7 @@ async function workerIdsOnTimeline(page) {
   return new Set(ids.filter(Boolean));
 }
 
-/** Waits until one timeline worker card reaches its requested status. */
+/** Waits until one timeline worker row reaches its requested status. */
 async function waitForWorkerStatus(
   page,
   workerId,
@@ -212,6 +242,16 @@ async function waitForWorkerStatus(
     { id: workerId, wanted: status },
     { timeout },
   );
+}
+
+/** Opens one worker's route-B panel through its compact timeline row action. */
+async function openWorkerFromTimeline(page, workerId) {
+  const row = page.locator(`[data-agent-team-worker="${workerId}"]`);
+  await row.waitFor({ state: "visible", timeout: LONG_TIMEOUT });
+  await row.getByTestId(`agent-team-worker-open-${workerId}`).click();
+  const panel = page.getByTestId("agent-team-worker-panel");
+  await panel.waitFor({ state: "visible", timeout: LONG_TIMEOUT });
+  return panel;
 }
 
 /**
@@ -379,7 +419,7 @@ export default defineSuite({
 
         await ctx.step(
           "S16-C01-S01",
-          "English Agent Team settings renders three tabs, four built-ins, policy notes and no legacy role copy",
+          "English Agent Team settings renders the three tabs, four built-ins and collapsible role editors",
           async ({ check }) => {
             const { dialog, tabs } = await openAgentTeamSettings(page);
             const tabNames = await tabs
@@ -392,17 +432,27 @@ export default defineSuite({
               `Agent Team settings must render 3 tabs, saw ${JSON.stringify(tabNames)}.`,
             );
             check(
-              tabNames[0] === "Team Agents (4)",
-              `The first tab must count all 4 built-in Team Agents, saw ${tabNames[0]}.`,
+              tabNames[0] === "Built-in Roles",
+              `The first tab must be Built-in Roles, saw ${tabNames[0]}.`,
             );
             check(
               tabNames[1] === "Collaboration Policy",
               `The second tab must be Collaboration Policy, saw ${tabNames[1]}.`,
             );
             check(
-              tabNames[2] === "Playbooks (3)",
-              `The third tab must count 3 built-in Playbooks, saw ${tabNames[2]}.`,
+              tabNames[2] === "Automatic Workflow",
+              `The third tab must be Automatic Workflow, saw ${tabNames[2]}.`,
             );
+            for (const agentId of [
+              "scout",
+              "implementer",
+              "reviewer",
+              "orchestrator",
+            ]) {
+              await dialog
+                .getByTestId(`agent-team-agent-${agentId}`)
+                .waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+            }
             const text = (await dialog.textContent()) ?? "";
             for (const agentId of [
               "scout",
@@ -412,39 +462,57 @@ export default defineSuite({
             ]) {
               check(
                 text.includes(`@${agentId}`),
-                `The Team Agents tab must list built-in @${agentId}.`,
+                `The Built-in Roles tab must list @${agentId}.`,
               );
             }
-            for (const display of [
-              "Scout",
-              "Implementer",
-              "Reviewer",
-              "Orchestrator",
+            for (const description of [
+              "Leader · orchestration & decisions",
+              "Research · read-only parallel",
+              "Implement · isolated worktree",
+              "Review · heterogeneous first",
             ]) {
               check(
-                text.includes(display),
-                `The Team Agents tab must name ${display}.`,
+                text.includes(description),
+                `The Built-in Roles tab must describe ${description}.`,
               );
             }
             check(
-              text.includes("Heterogeneous avoidance (Upstream + Main)"),
-              "The Team Agents tab must expose the heterogeneous avoidance switch.",
+              (await dialog
+                .locator("[data-testid^='agent-team-agent-editor']")
+                .count()) === 0,
+              "Built-in role rows must start collapsed with no open editor.",
             );
+            const editButtons = await dialog
+              .getByRole("button", { name: /^Edit @/ })
+              .count();
             check(
-              text.includes("Supervised → isolated_worktree"),
-              "The Team Agents tab must explain Supervised → isolated_worktree.",
+              editButtons === 4,
+              `Every built-in role must expose an Edit action, saw ${editButtons}.`,
             );
-            const switches = await dialog
+            await dialog
+              .getByRole("button", { name: "Edit @implementer" })
+              .click();
+            const editor = dialog.getByTestId("agent-team-agent-editor");
+            await editor.waitFor({
+              state: "visible",
+              timeout: DEFAULT_TIMEOUT,
+            });
+            const editorText = (await editor.textContent()) ?? "";
+            check(
+              editorText.includes("Heterogeneous avoidance (Upstream + Main)"),
+              "The role editor must expose the heterogeneous avoidance switch.",
+            );
+            const switches = await editor
               .getByRole("switch", {
                 name: "Heterogeneous avoidance (Upstream + Main)",
               })
               .count();
             check(
-              switches === 4,
-              `Every built-in Team Agent card must carry its heterogeneous switch, saw ${switches}.`,
+              switches === 1,
+              `Editing one role must render exactly its own avoidance switch, saw ${switches}.`,
             );
             check(
-              !text.includes("@role:") && !/\bOld Roles\b|\bRoles\b/.test(text),
+              !text.includes("@role:") && !/\bOld Roles\b/.test(text),
               "The Agent Team settings DOM must not render @role: or the legacy Roles label.",
             );
           },
@@ -453,43 +521,101 @@ export default defineSuite({
 
         await ctx.step(
           "S16-C01-S02",
-          "Collaboration Policy and Playbooks tabs show their sidecar content",
+          "Collaboration Policy renders the default policy fields and Automatic Workflow lists the built-in workflow without a Playbooks tab",
           async ({ check }) => {
             const { dialog, tabs } = await openAgentTeamSettings(page);
             await tabs
-              .getByRole("tab", { name: "Collaboration Policy" })
+              .getByRole("tab", { name: "Collaboration Policy", exact: true })
               .click();
-            await dialog
-              .getByText("Save policy", { exact: true })
-              .waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
-            const policyText = (await dialog.textContent()) ?? "";
+            const concurrency = dialog.getByLabel(
+              "Max concurrent workers per thread",
+              { exact: true },
+            );
+            await concurrency.waitFor({
+              state: "visible",
+              timeout: DEFAULT_TIMEOUT,
+            });
             check(
-              policyText.includes("Max concurrency 4"),
-              "The Collaboration Policy tab must show the default concurrency.",
+              (await concurrency.inputValue()) === "4",
+              `The Collaboration Policy tab must default max concurrency to 4, saw ${await concurrency.inputValue()}.`,
+            );
+            const rounds = dialog.getByLabel(
+              "Max review rework rounds per direction",
+              { exact: true },
             );
             check(
-              policyText.includes("Review rounds limit 2"),
-              "The Collaboration Policy tab must show the default review-round limit.",
+              (await rounds.inputValue()) === "2",
+              `The Collaboration Policy tab must default the review-round limit to 2, saw ${await rounds.inputValue()}.`,
             );
-            await tabs.getByRole("tab", { name: /^Playbooks \(3\)$/ }).click();
-            await dialog
-              .getByText("@feature-flow", { exact: true })
-              .waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
-            const playbooksText = (await dialog.textContent()) ?? "";
-            for (const token of [
-              "@feature-flow",
-              "@review-gate",
-              "@parallel-implement",
+            for (const label of [
+              "Auto-merge after review passes",
+              "Prefer heterogeneous Provider for review",
+              "Auto-feedback results to lead session",
             ]) {
               check(
-                playbooksText.includes(token),
-                `The Playbooks tab must list ${token}.`,
+                (await dialog.getByRole("switch", { name: label }).count()) ===
+                  1,
+                `The Collaboration Policy tab must expose the ${label} switch.`,
+              );
+            }
+            await dialog
+              .getByRole("button", { name: "Save policy", exact: true })
+              .waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+            await tabs
+              .getByRole("tab", { name: "Automatic Workflow", exact: true })
+              .click();
+            const workflow = dialog.getByTestId(
+              "agent-team-workflow-orchestrator-delivery",
+            );
+            await workflow.waitFor({
+              state: "visible",
+              timeout: LONG_TIMEOUT,
+            });
+            check(
+              (await workflow.textContent())?.includes(
+                "orchestrator-delivery",
+              ) === true,
+              "The Automatic Workflow tab must show the built-in orchestrator-delivery workflow.",
+            );
+            for (const step of [
+              "1. Parallel research",
+              "2. Plan confirm (human gate)",
+              "3. Parallel implement",
+              "4. Heterogeneous review ↔ auto rework",
+              "5. Automatic delivery",
+            ]) {
+              check(
+                ((await workflow.textContent()) ?? "").includes(step),
+                `The built-in workflow must show the ${step} step.`,
               );
             }
             check(
-              !playbooksText.includes("@role:") &&
-                !/\bRoles\b/.test(playbooksText),
-              "The Playbooks tab must not leak legacy role vocabulary.",
+              (await dialog
+                .locator(
+                  '[data-testid="agent-team-playbook-orchestrator-delivery"]',
+                )
+                .count()) === 0,
+              "The built-in workflow must not also render as a playbook list row.",
+            );
+            for (const playbookId of [
+              "feature-flow",
+              "review-gate",
+              "parallel-implement",
+            ]) {
+              const row = dialog.getByTestId(
+                `agent-team-playbook-${playbookId}`,
+              );
+              await row.waitFor({ state: "visible", timeout: LONG_TIMEOUT });
+              check(
+                ((await row.textContent()) ?? "").includes(`@${playbookId}`),
+                `The Automatic Workflow tab must list @${playbookId}.`,
+              );
+            }
+            const workflowText = (await dialog.textContent()) ?? "";
+            check(
+              !workflowText.includes("@role:") &&
+                !workflowText.includes("Old Roles"),
+              "The Automatic Workflow tab must not leak legacy role vocabulary.",
             );
           },
           { page },
@@ -497,7 +623,7 @@ export default defineSuite({
 
         await ctx.step(
           "S16-C01-S03",
-          "Switching the interface to Chinese localizes the sidecar settings tabs and copy",
+          "Switching the interface to Chinese localizes the settings tabs and the Automatic Workflow copy",
           async ({ check }) => {
             const { dialog } = await openAgentTeamSettings(page);
             const nav = dialog.getByRole("navigation", {
@@ -524,7 +650,7 @@ export default defineSuite({
             });
             await tabs.waitFor({ state: "visible", timeout: LONG_TIMEOUT });
             await tabs
-              .getByRole("tab", { name: /^团队 Agent \(4\)$/ })
+              .getByRole("tab", { name: "内置角色", exact: true })
               .waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
             const tabNames = await tabs
               .getByRole("tab")
@@ -532,28 +658,23 @@ export default defineSuite({
                 nodes.map((node) => (node.textContent ?? "").trim()),
               );
             check(
-              tabNames[0] === "团队 Agent (4)",
-              `Chinese first tab must read 团队 Agent (4), saw ${tabNames[0]}.`,
+              tabNames.length === 3 &&
+                tabNames[0] === "内置角色" &&
+                tabNames[1] === "协作策略" &&
+                tabNames[2] === "全自动工作流",
+              `Chinese Agent Team tabs must read 内置角色 / 协作策略 / 全自动工作流, saw ${JSON.stringify(tabNames)}.`,
             );
-            check(
-              tabNames[1] === "协作策略",
-              `Chinese second tab must read 协作策略, saw ${tabNames[1]}.`,
-            );
-            check(
-              tabNames[2] === "Playbooks (3)",
-              `Chinese third tab must keep Playbooks (3), saw ${tabNames[2]}.`,
-            );
+            for (const agentId of [
+              "scout",
+              "implementer",
+              "reviewer",
+              "orchestrator",
+            ]) {
+              await chineseDialog
+                .getByTestId(`agent-team-agent-${agentId}`)
+                .waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+            }
             const zhText = (await chineseDialog.textContent()) ?? "";
-            check(
-              zhText.includes("异构路由避让（Upstream + Main）"),
-              "Chinese settings must localize the heterogeneous avoidance switch.",
-            );
-            check(
-              zhText.includes("Supervised") &&
-                zhText.includes("isolated_worktree") &&
-                zhText.includes("隔离工作树"),
-              "Chinese settings must retain the Supervised → isolated_worktree policy explanation.",
-            );
             for (const agentId of [
               "scout",
               "implementer",
@@ -565,22 +686,63 @@ export default defineSuite({
                 `Chinese settings must still list @${agentId}.`,
               );
             }
-            await tabs.getByRole("tab", { name: /^Playbooks \(3\)$/ }).click();
-            const zhPlaybooks = (await chineseDialog.textContent()) ?? "";
-            for (const token of [
-              "@feature-flow",
-              "@review-gate",
-              "@parallel-implement",
-            ]) {
-              check(
-                zhPlaybooks.includes(token),
-                `Chinese Playbooks must list ${token}.`,
-              );
-            }
+            const scoutRow = chineseDialog.getByTestId(
+              "agent-team-agent-scout",
+            );
+            await scoutRow
+              .getByRole("button", { name: "编辑 @scout", exact: true })
+              .click();
+            const zhEditor = chineseDialog.getByTestId(
+              "agent-team-agent-editor",
+            );
+            await zhEditor.waitFor({
+              state: "visible",
+              timeout: DEFAULT_TIMEOUT,
+            });
+            check(
+              ((await zhEditor.textContent()) ?? "").includes(
+                "异构路由避让（Upstream + Main）",
+              ),
+              "Chinese settings must localize the heterogeneous avoidance switch.",
+            );
+            await tabs
+              .getByRole("tab", { name: "全自动工作流", exact: true })
+              .click();
+            const workflow = chineseDialog.getByTestId(
+              "agent-team-workflow-orchestrator-delivery",
+            );
+            await workflow.waitFor({
+              state: "visible",
+              timeout: LONG_TIMEOUT,
+            });
+            const zhWorkflow = (await chineseDialog.textContent()) ?? "";
+            check(
+              zhWorkflow.includes("默认全自动工作流") &&
+                zhWorkflow.includes("2. 方案确认（人工门）") &&
+                zhWorkflow.includes("5. 全自动交付"),
+              "Chinese Automatic Workflow must localize the built-in workflow steps.",
+            );
+            const featureFlow = chineseDialog.getByTestId(
+              "agent-team-playbook-feature-flow",
+            );
+            await featureFlow.waitFor({
+              state: "visible",
+              timeout: LONG_TIMEOUT,
+            });
+            const featureFlowText = (await featureFlow.textContent()) ?? "";
+            check(
+              featureFlowText.includes("特性交付流程") &&
+                featureFlowText.includes(
+                  "调研、确认方案、实施、评审并合并。",
+                ) &&
+                featureFlowText.includes("人工确认") &&
+                featureFlowText.includes("人工合并"),
+              `Chinese Automatic Workflow must localize the playbook name, description, stage titles and gates, saw ${featureFlowText}.`,
+            );
             check(
               !zhText.includes("@role:") &&
-                !zhPlaybooks.includes("@role:") &&
-                !/\bOld Roles\b/.test(zhText + zhPlaybooks),
+                !zhWorkflow.includes("@role:") &&
+                !/\bOld Roles\b/.test(zhText + zhWorkflow),
               "Chinese settings must never render @role: or legacy Roles copy.",
             );
             await closeSettings(page);
@@ -672,13 +834,12 @@ export default defineSuite({
                 `The @ menu must offer ${token}.`,
               );
             }
-            const playbooksGroup = menu.locator(
-              'fieldset[data-mention-group="playbooks"]',
+            check(
+              (await menu
+                .locator('fieldset[data-mention-group="playbooks"]')
+                .count()) === 0,
+              "The @ menu must not render a Playbooks group; Playbooks live in Settings → Automatic Workflow.",
             );
-            await playbooksGroup.waitFor({
-              state: "visible",
-              timeout: DEFAULT_TIMEOUT,
-            });
             for (const token of [
               "@feature-flow",
               "@review-gate",
@@ -688,10 +849,24 @@ export default defineSuite({
                 (await menu
                   .locator('[role="option"]')
                   .filter({ hasText: token })
-                  .count()) >= 1,
-                `The @ menu must offer ${token}.`,
+                  .count()) === 0,
+                `The @ menu must not offer the Playbooks-only ${token} option.`,
               );
             }
+            const artifactsGroup = menu.locator(
+              'fieldset[data-mention-group="artifacts-files"]',
+            );
+            await artifactsGroup.waitFor({
+              state: "visible",
+              timeout: LONG_TIMEOUT,
+            });
+            check(
+              (await artifactsGroup
+                .locator('[role="option"]')
+                .filter({ hasText: "@docs/acceptance-plan.md" })
+                .count()) >= 1,
+              "The Artifacts & Files group must offer the pinned Plan artifact.",
+            );
             const menuText = (await menu.textContent()) ?? "";
             check(
               !menuText.includes("@role:"),
@@ -831,7 +1006,7 @@ export default defineSuite({
     defineCase({
       id: "S16-C03",
       title:
-        "Real worker collaboration closed loop: cards, feedback banner, Artifacts pin and route-B worker panel",
+        "Real worker collaboration closed loop: compact rows, feedback banner, card-document Artifacts pin and route-B worker panel",
       tags: ["agent-team", "workers", "artifacts"],
       timeout: 300_000,
       async run(ctx) {
@@ -873,52 +1048,75 @@ export default defineSuite({
             workerId = await waitForNewWorkerCard(page, known, "any");
             await waitForWorkerStatus(page, workerId, "completed");
             await waitForThreadIdle(page);
-            const card = page.locator(`[data-agent-team-worker="${workerId}"]`);
-            const cardText = (await card.textContent()) ?? "";
+            const row = page.locator(`[data-agent-team-worker="${workerId}"]`);
+            const rowText = (await row.textContent()) ?? "";
             check(
-              cardText.includes("@implementer"),
-              `The Main Session worker card must belong to @implementer, saw ${cardText.slice(0, 200)}.`,
+              rowText.includes("implementer/"),
+              `The compact worker row must show the implementer/ direction handle, saw ${rowText.slice(0, 200)}.`,
             );
             check(
-              cardText.includes("Completed"),
-              "The worker card must report completion.",
+              (await row.getAttribute("data-agent-team-worker-status")) ===
+                "completed",
+              "The compact worker row must report the completed status data attribute.",
             );
-            const expand = card.getByRole("button", {
-              name: "Expand Agent Worker details",
-            });
-            if ((await expand.count()) > 0) {
-              await expand.click();
-            }
-            const verification = card.getByTestId("agent-worker-verification");
-            await verification.waitFor({
-              state: "visible",
-              timeout: DEFAULT_TIMEOUT,
-            });
-            check(
-              (await verification.textContent())?.includes(
-                "Verification Gate passed",
-              ) === true,
-              "The worker card must report a passed Verification Gate.",
+            const workers = await hostAgentTeamWorkers(page);
+            const summary = workers.find(
+              (worker) => worker.worker_id === workerId,
             );
             check(
-              (await card
-                .locator(
-                  '[data-agent-worker-verification-command="echo verification-gate-ok"]',
-                )
-                .count()) === 1,
-              "The Verification Gate must show the real executed command.",
+              Boolean(summary),
+              "The host agent-team-workers projection must include the new worker.",
             );
-            const changed = card.getByTestId("agent-worker-changed-files");
-            await changed.waitFor({
-              state: "visible",
-              timeout: DEFAULT_TIMEOUT,
-            });
+            check(
+              (summary.verification_results ?? []).some(
+                (result) =>
+                  result.command === "echo verification-gate-ok" &&
+                  result.passed === true,
+              ),
+              `The host must persist the passed verification result, saw ${JSON.stringify(summary.verification_results)}.`,
+            );
+            check(
+              (summary.changed_files ?? []).some((file) =>
+                String(file.path).endsWith("docs/agent-team-report.md"),
+              ),
+              `The host must persist the worker changed_files, saw ${JSON.stringify(summary.changed_files)}.`,
+            );
+            const panel = await openWorkerFromTimeline(page, workerId);
+            const gate = panel.getByTestId("agent-worker-verification");
+            await gate.waitFor({ state: "visible", timeout: LONG_TIMEOUT });
+            check(
+              (await gate.getAttribute("data-verification-passed")) === "true",
+              "The route-B panel must show a passed Verification Gate.",
+            );
+            check(
+              ((await gate.textContent()) ?? "").includes(
+                "echo verification-gate-ok",
+              ),
+              "The route-B Verification Gate must show the real executed command.",
+            );
+            const changed = panel.locator("[data-changed-files-summary]");
+            await changed.waitFor({ state: "visible", timeout: LONG_TIMEOUT });
+            await changed
+              .getByRole("button", { name: /Changed files/ })
+              .first()
+              .click();
+            await panel.waitForFunction(
+              () =>
+                (
+                  document.querySelector(
+                    '[data-testid="agent-team-worker-panel"] [data-changed-files-summary]',
+                  )?.textContent ?? ""
+                ).includes("agent-team-report.md"),
+              undefined,
+              { timeout: DEFAULT_TIMEOUT },
+            );
             check(
               ((await changed.textContent()) ?? "").includes(
-                "docs/agent-team-report.md",
+                "agent-team-report.md",
               ),
-              `The worker card must report real changed_files, saw ${(await changed.textContent()) ?? ""}.`,
+              "The route-B panel changed-files summary must list the real changed file.",
             );
+            await closeReview(page);
           },
           { page },
         );
@@ -946,9 +1144,10 @@ export default defineSuite({
             );
             check(
               (await page
-                .locator('[data-testid^="agent-team-worker-"]')
-                .count()) >= 1,
-              "The main timeline must keep the Agent Worker card.",
+                .locator('[data-testid="agent-team-batch-card"]')
+                .count()) >= 1 &&
+                (await page.locator("[data-agent-team-worker]").count()) >= 1,
+              "The main timeline must keep the compact Agent Team batch card and worker row.",
             );
           },
           { page },
@@ -956,8 +1155,9 @@ export default defineSuite({
 
         await ctx.step(
           "S16-C03-S03",
-          "Pin a real Spec/Plan artifact through the API and UI and verify the single Artifacts section",
+          "A card document auto-saves without reload, the Artifacts section lists only card_document rows and pin/unpin persists through the API",
           async ({ check }) => {
+            // A legacy main_session row is persisted first: the panel must ignore it.
             const upserted = await apiRequest(
               page,
               "POST",
@@ -973,7 +1173,33 @@ export default defineSuite({
             );
             check(
               upserted.ok && upserted.data?.artifact_id,
-              `Thread Artifact API must upsert the Spec: HTTP ${upserted.status} ${upserted.text}`,
+              `Thread Artifact API must upsert the legacy Spec: HTTP ${upserted.status} ${upserted.text}`,
+            );
+            await clearComposer(page);
+            await typeComposerText(page, "document card");
+            await submitComposer(page);
+            const card = page.locator("[data-markdown-document-card]").first();
+            await card.waitFor({ state: "visible", timeout: LONG_TIMEOUT });
+            await waitForThreadIdle(page);
+            check(
+              ((await card.textContent()) ?? "").includes("实施方案"),
+              "The formal document reply must render as a Markdown document card titled 实施方案.",
+            );
+            const artifact = await waitForThreadArtifact(
+              page,
+              threadId,
+              (entry) =>
+                entry.source === "card_document" && entry.title === "实施方案",
+              "a card_document titled 实施方案",
+            );
+            check(
+              artifact.kind === "plan",
+              `The auto-saved card document must be classified as a plan, saw ${artifact.kind}.`,
+            );
+            check(
+              typeof artifact.path === "string" &&
+                artifact.path.includes("session-documents"),
+              `The auto-saved card document must live under session-documents, saw ${artifact.path}.`,
             );
             const artifactsSection = page.getByTestId(
               "session-context-artifacts",
@@ -993,56 +1219,84 @@ export default defineSuite({
             }
             const list = page.getByTestId("session-context-artifacts-list");
             await list.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+            const artifactRowSelector = attrSelector(
+              "data-session-context-artifact",
+              artifact.path,
+            );
+            await page
+              .locator(artifactRowSelector)
+              .waitFor({ state: "visible", timeout: LONG_TIMEOUT });
             const listText = (await list.textContent()) ?? "";
             check(
-              listText.includes("acceptance-spec.md") &&
-                listText.includes("Spec"),
-              "The Artifacts section must list the persisted Spec with its kind badge.",
+              listText.includes(artifact.path.split("/").pop()) &&
+                listText.includes("Plan"),
+              `The Artifacts section must list the card document basename with its Plan badge, saw ${listText}.`,
             );
             check(
-              listText.includes("agent-team-report.md"),
-              "The Artifacts section must also merge the worker report artifact.",
+              !listText.includes("acceptance-spec.md") &&
+                !listText.includes("agent-team-report.md"),
+              `The Artifacts section must exclude legacy main_session and agent_worker rows, saw ${listText}.`,
             );
-            const pin = page.locator(
-              '[data-session-context-artifact-pin="docs/acceptance-spec.md"]',
+            const persisted = await hostThreadArtifacts(page, threadId);
+            check(
+              persisted.some(
+                (entry) =>
+                  entry.path === "docs/acceptance-spec.md" &&
+                  entry.source === "main_session",
+              ) &&
+                persisted.some(
+                  (entry) =>
+                    String(entry.path).endsWith("docs/agent-team-report.md") &&
+                    entry.source === "agent_worker",
+                ),
+              "The API must still persist the main_session row and the worker agent_worker row.",
             );
+            const pinSelector = attrSelector(
+              "data-session-context-artifact-pin",
+              artifact.path,
+            );
+            const pin = page.locator(pinSelector);
             await pin.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
             await pin.click();
             await page.waitForFunction(
-              () =>
+              (selector) =>
                 document
-                  .querySelector(
-                    '[data-session-context-artifact-pin="docs/acceptance-spec.md"]',
-                  )
+                  .querySelector(selector)
                   ?.getAttribute("aria-pressed") === "true",
-              undefined,
+              pinSelector,
               { timeout: DEFAULT_TIMEOUT },
             );
             check(
               (await pin.textContent())?.trim() === "Pinned",
-              "Pin must flip the artifact to Pinned.",
+              "Pin must flip the card document to Pinned.",
             );
-            const listed = await apiJson(
-              page,
-              `/api/threads/${threadId}/artifacts`,
-            );
-            const artifacts = Array.isArray(listed)
-              ? listed
-              : (listed.artifacts ?? []);
-            const spec = artifacts.find(
-              (artifact) => artifact.path === "docs/acceptance-spec.md",
+            const listed = await hostThreadArtifacts(page, threadId);
+            const saved = listed.find(
+              (entry) => entry.artifact_id === artifact.artifact_id,
             );
             check(
-              spec?.pinned === true,
+              saved?.pinned === true,
               "The host must persist the UI pin through thread_artifact_set_pinned.",
             );
+            await pin.click();
+            await page.waitForFunction(
+              (selector) =>
+                document
+                  .querySelector(selector)
+                  ?.getAttribute("aria-pressed") === "false",
+              pinSelector,
+              { timeout: DEFAULT_TIMEOUT },
+            );
             check(
-              artifacts.some(
-                (artifact) =>
-                  artifact.path === "docs/agent-team-report.md" &&
-                  artifact.source === "agent_worker",
-              ),
-              "The worker's changed document must be auto-persisted as an agent_worker artifact.",
+              (await pin.textContent())?.trim() === "Pin",
+              "Unpin must flip the card document back to Pin.",
+            );
+            const afterUnpin = await hostThreadArtifacts(page, threadId);
+            check(
+              afterUnpin.find(
+                (entry) => entry.artifact_id === artifact.artifact_id,
+              )?.pinned === false,
+              "The host must persist the UI unpin through thread_artifact_set_pinned.",
             );
           },
           { page },
@@ -1050,11 +1304,36 @@ export default defineSuite({
 
         await ctx.step(
           "S16-C03-S04",
-          "Composer Task Packet links to the pinned artifact",
+          "Composer Task Packet links to the pinned artifact and reports no pinned artifacts after unpin",
           async ({ check }) => {
+            const artifact = await waitForThreadArtifact(
+              page,
+              threadId,
+              (entry) =>
+                entry.source === "card_document" && entry.title === "实施方案",
+              "a card_document titled 实施方案",
+            );
+            const pin = page.locator(
+              attrSelector("data-session-context-artifact-pin", artifact.path),
+            );
+            await pin.waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+            if ((await pin.getAttribute("aria-pressed")) !== "true") {
+              await pin.click();
+              await page.waitForFunction(
+                (selector) =>
+                  document
+                    .querySelector(selector)
+                    ?.getAttribute("aria-pressed") === "true",
+                attrSelector(
+                  "data-session-context-artifact-pin",
+                  artifact.path,
+                ),
+                { timeout: DEFAULT_TIMEOUT },
+              );
+            }
             await typeComposerText(
               page,
-              "@implementer continue from pinned spec",
+              "@implementer continue from pinned plan",
             );
             const capsule = page.getByTestId("task-packet-capsule");
             await capsule.waitFor({
@@ -1067,16 +1346,56 @@ export default defineSuite({
               state: "visible",
               timeout: DEFAULT_TIMEOUT,
             });
-            const artifact = drawer.getByRole("checkbox", {
-              name: "Artifact: Acceptance Spec",
+            const checkbox = drawer.getByRole("checkbox", {
+              name: "Artifact: 实施方案",
             });
-            await artifact.waitFor({
+            await checkbox.waitFor({
               state: "visible",
               timeout: DEFAULT_TIMEOUT,
             });
             check(
-              await artifact.isChecked(),
-              "The Composer Task Packet must pre-check the pinned Acceptance Spec artifact.",
+              await checkbox.isChecked(),
+              "The Composer Task Packet must pre-check the pinned card document.",
+            );
+            check(
+              !((await drawer.textContent()) ?? "").includes(
+                "No pinned artifacts.",
+              ),
+              "The drawer must not claim there are no pinned artifacts while one is pinned.",
+            );
+            await page.keyboard.press("Escape");
+            await drawer.waitFor({ state: "hidden", timeout: DEFAULT_TIMEOUT });
+            await clearComposer(page);
+            await pin.click();
+            await page.waitForFunction(
+              (selector) =>
+                document
+                  .querySelector(selector)
+                  ?.getAttribute("aria-pressed") === "false",
+              attrSelector("data-session-context-artifact-pin", artifact.path),
+              { timeout: DEFAULT_TIMEOUT },
+            );
+            await typeComposerText(
+              page,
+              "@implementer continue without pinned plan",
+            );
+            await capsule.waitFor({
+              state: "visible",
+              timeout: DEFAULT_TIMEOUT,
+            });
+            await capsule.click();
+            await drawer.waitFor({
+              state: "visible",
+              timeout: DEFAULT_TIMEOUT,
+            });
+            await drawer
+              .getByText("No pinned artifacts.", { exact: true })
+              .waitFor({ state: "visible", timeout: DEFAULT_TIMEOUT });
+            check(
+              (await drawer
+                .getByRole("checkbox", { name: "Artifact: 实施方案" })
+                .count()) === 0,
+              "After unpin the Task Packet drawer must no longer offer the card document checkbox.",
             );
             await page.keyboard.press("Escape");
             await drawer.waitFor({ state: "hidden", timeout: DEFAULT_TIMEOUT });
@@ -1144,9 +1463,12 @@ export default defineSuite({
             const row = page.locator(
               `[data-session-context-agent-worker="${workerId}"]`,
             );
+            const rowText = (await row.textContent()) ?? "";
             check(
-              ((await row.textContent()) ?? "").includes("@implementer") &&
-                ((await row.textContent()) ?? "").includes("Completed"),
+              rowText.includes("implementer/") &&
+                (await row.getAttribute(
+                  "data-session-context-agent-worker-status",
+                )) === "completed",
               "The Agent Workers list must show the completed implementer slot.",
             );
             check(
@@ -1614,9 +1936,9 @@ export default defineSuite({
               );
             check(
               tabNames.length === 3 &&
-                tabNames[0] === "Team Agents (4)" &&
+                tabNames[0] === "Built-in Roles" &&
                 tabNames[1] === "Collaboration Policy" &&
-                tabNames[2] === "Playbooks (3)",
+                tabNames[2] === "Automatic Workflow",
               `Core Agent Team settings must render the three core tabs, saw ${JSON.stringify(tabNames)}.`,
             );
             const text = (await dialog.textContent()) ?? "";
@@ -1626,6 +1948,33 @@ export default defineSuite({
                 text.includes("@reviewer") &&
                 text.includes("@orchestrator"),
               "Core Agent Team settings must list the four built-in Team Agents.",
+            );
+            await tabs
+              .getByRole("tab", { name: "Automatic Workflow", exact: true })
+              .click();
+            const workflow = dialog.getByTestId(
+              "agent-team-workflow-orchestrator-delivery",
+            );
+            await workflow.waitFor({
+              state: "visible",
+              timeout: LONG_TIMEOUT,
+            });
+            for (const playbookId of [
+              "feature-flow",
+              "review-gate",
+              "parallel-implement",
+            ]) {
+              await dialog
+                .getByTestId(`agent-team-playbook-${playbookId}`)
+                .waitFor({ state: "visible", timeout: LONG_TIMEOUT });
+            }
+            check(
+              (await dialog
+                .locator(
+                  '[data-testid="agent-team-playbook-orchestrator-delivery"]',
+                )
+                .count()) === 0,
+              "The built-in workflow must not render a duplicate playbook row.",
             );
             await closeSettings(page);
           },

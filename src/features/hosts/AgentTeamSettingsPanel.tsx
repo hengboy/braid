@@ -16,6 +16,11 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { useT } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
+import {
+  playbookLocalizedDescription,
+  playbookLocalizedDisplayName,
+  playbookStageDisplayTitle,
+} from "../thread/playbooks";
 
 /** Client contract used by Settings → Agent Team. */
 export type AgentTeamSettingsClient = {
@@ -965,14 +970,22 @@ export function AgentTeamSettingsPanel({
                         @{playbook.playbook_id}
                       </span>
                       <span className="text-sm font-medium text-foreground">
-                        {playbook.display_name}
+                        {playbookLocalizedDisplayName(
+                          playbook.playbook_id,
+                          playbook,
+                          t,
+                        )}
                       </span>
                       {playbook.builtin ? (
                         <Badge tone="info">{t("Built-in")}</Badge>
                       ) : null}
                     </div>
                     <p className="text-xs text-muted-foreground">
-                      {playbook.description}
+                      {playbookLocalizedDescription(
+                        playbook.playbook_id,
+                        playbook,
+                        t,
+                      )}
                     </p>
                     {playbook.stages.length > 0 ? (
                       <ol className="flex flex-wrap items-center gap-1.5 text-[0.65rem] text-muted-foreground">
@@ -981,7 +994,13 @@ export function AgentTeamSettingsPanel({
                             key={stage.stage_id}
                             className="inline-flex items-center gap-1 rounded border border-border bg-surface-muted px-1.5 py-0.5"
                           >
-                            <span>{stage.title}</span>
+                            <span>
+                              {playbookStageDisplayTitle(
+                                stage.stage_id,
+                                playbook,
+                                t,
+                              )}
+                            </span>
                             <span className="text-foreground">
                               {t(gateLabel(stage.gate))}
                             </span>

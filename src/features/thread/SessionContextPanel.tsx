@@ -65,10 +65,12 @@ import {
 import { WorkerStatusMark } from "./AgentTeamBatchCard";
 import {
   agentWorkerActive,
+  agentWorkerStatusMeta,
   agentWorkerTitle,
   formatCompactTokens,
   formatUsd,
   summarizeSessionCost,
+  workerAtHandle,
   workerCompactStatus,
   workerDisplayHandle,
   workerProgressPercent,
@@ -1570,10 +1572,18 @@ export function SessionContextPanel({
                         t,
                         workerReviewLimit,
                       );
+                      const statusLabel = t(
+                        agentWorkerStatusMeta(worker.status).label,
+                      );
+                      const accessibleStatus =
+                        statusText === statusLabel || statusText === "✓"
+                          ? statusLabel
+                          : `${statusLabel} · ${statusText}`;
                       return (
                         <li key={worker.worker_id}>
                           <button
                             type="button"
+                            aria-label={`${workerAtHandle(worker)} · ${accessibleStatus}`}
                             data-session-context-agent-worker={worker.worker_id}
                             data-session-context-agent-worker-status={
                               worker.status

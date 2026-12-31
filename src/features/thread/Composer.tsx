@@ -901,6 +901,7 @@ export function Composer({
   // Each popup tracks its own trigger and panel so a pointer press anywhere
   // outside that region dismisses it without disturbing option clicks.
   const hostMenuRef = useRef<HTMLDivElement | null>(null);
+  const taskPacketDrawerRef = useRef<HTMLDivElement | null>(null);
   const projectMenuRef = useRef<HTMLDivElement | null>(null);
   const branchMenuRef = useRef<HTMLDivElement | null>(null);
   const modelMenuRef = useRef<HTMLDivElement | null>(null);
@@ -3471,6 +3472,10 @@ export function Composer({
         className="relative flex w-full flex-col gap-2 rounded-xl border border-border bg-surface-raised/95 px-3 py-2.5 shadow-2xl"
         onSubmit={(event) => {
           event.preventDefault();
+          const active = document.activeElement;
+          if (active && taskPacketDrawerRef.current?.contains(active)) {
+            return;
+          }
           send();
         }}
         onKeyDown={(event) => {
@@ -3507,6 +3512,7 @@ export function Composer({
               targetTokens={taskPacketTargets.map((target) => target.token)}
               open={taskPacketOpen}
               onOpenChange={setTaskPacketOpen}
+              containerRef={taskPacketDrawerRef}
               value={taskPacketValue}
               onChange={setTaskPacketValue}
               pinnedArtifacts={pinnedArtifacts}

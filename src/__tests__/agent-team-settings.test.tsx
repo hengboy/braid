@@ -20,7 +20,12 @@ import {
   HostSettingsDialog,
   type SettingsCategory,
 } from "../features/hosts/HostSettingsDialog";
-import { I18nProvider } from "../lib/i18n";
+import {
+  playbookLocalizedDescription,
+  playbookLocalizedDisplayName,
+  playbookStageDisplayTitle,
+} from "../features/thread/playbooks";
+import { I18nProvider, translate } from "../lib/i18n";
 
 function agent(
   overrides: Partial<AgentTeamAgentProfile> = {},
@@ -234,10 +239,11 @@ function renderDialog(
     tab?: string | null;
     availableProviders?: ProviderSummary[];
     agentTeamPolicy?: AgentTeamPolicy | null;
+    language?: "en" | "zh";
   } = {},
 ) {
   return render(
-    <I18nProvider language="en">
+    <I18nProvider language={options.language ?? "en"}>
       <HostSettingsDialog
         open
         onClose={vi.fn()}
@@ -964,5 +970,183 @@ describe("core Agent Team settings", () => {
         "Agent Team settings are unavailable on this host.",
       ),
     ).toBeVisible();
+  });
+
+  it("renders Chinese workflow, playbook names, descriptions, stages and gates", async () => {
+    const user = userEvent.setup();
+    const canonical: AgentTeamPlaybookDefinition[] = [
+      {
+        playbook_id: "feature-flow",
+        display_name: "Feature Flow",
+        description: "Scout, confirm the plan, implement, review and merge.",
+        builtin: true,
+        stages: [
+          {
+            stage_id: "scout",
+            title: "Scout",
+            gate: "automatic",
+            agent_id: "scout",
+            expected_verdict: null,
+          },
+          {
+            stage_id: "plan",
+            title: "Confirm Plan",
+            gate: "human_confirm",
+            agent_id: null,
+            expected_verdict: null,
+          },
+          {
+            stage_id: "merge",
+            title: "Merge",
+            gate: "human_merge",
+            agent_id: null,
+            expected_verdict: null,
+          },
+        ],
+      },
+      {
+        playbook_id: "review-gate",
+        display_name: "Review Gate",
+        description:
+          "Independent read-only review followed by a human merge gate.",
+        builtin: true,
+        stages: [],
+      },
+      {
+        playbook_id: "parallel-implement",
+        display_name: "Parallel Implement",
+        description:
+          "Scout, implement and review one change with a human merge gate.",
+        builtin: true,
+        stages: [],
+      },
+      {
+        playbook_id: "custom-flow",
+        display_name: "Custom Flow",
+        description: "A custom playbook stays in raw English.",
+        builtin: false,
+        stages: [
+          {
+            stage_id: "custom-stage",
+            title: "Custom Stage",
+            gate: "automatic",
+            agent_id: null,
+            expected_verdict: null,
+          },
+        ],
+      },
+    ];
+    const { client } = makeClient(builtinAgents(), {
+      listPlaybooks: vi.fn(async () => canonical),
+    });
+    renderDialog(client, { language: "zh" });
+    await user.click(await screen.findByRole("tab", { name: "全自动工作流" }));
+    const tabs = await screen.findByRole("tablist", { name: "Agent Team" });
+    expect(
+      within(tabs)
+        .getAllByRole("tab")
+        .map((tab) => tab.textContent),
+    ).toEqual(["内置角色", "协作策略", "全自动工作流"]);
+    expect(screen.getByText("团队 Agent、协作策略与协作剧本。")).toBeVisible();
+
+    const workflow = await screen.findByTestId(
+      "agent-team-workflow-orchestrator-delivery",
+    );
+    expect(within(workflow).getByText("· 默认全自动工作流")).toBeVisible();
+    expect(within(workflow).getByText("内置")).toBeVisible();
+    for (const step of [
+      "1. 并行调研",
+      "2. 方案确认（人工门）",
+      "3. 并行实施",
+      "4. 异构评审 ↔ 自动返工",
+      "5. 全自动交付",
+    ]) {
+      expect(within(workflow).getByText(step)).toBeVisible();
+    }
+
+    expect(await screen.findByText("协作剧本")).toBeVisible();
+    const featureFlow = screen.getByTestId("agent-team-playbook-feature-flow");
+    expect(within(featureFlow).getByText("特性交付流程")).toBeVisible();
+    expect(
+      within(featureFlow).getByText("调研、确认方案、实施、评审并合并。"),
+    ).toBeVisible();
+    expect(within(featureFlow).getByText("调研")).toBeVisible();
+    expect(within(featureFlow).getByText("确认方案")).toBeVisible();
+    expect(within(featureFlow).getByText("合并")).toBeVisible();
+    expect(within(featureFlow).getByText("自动")).toBeVisible();
+    expect(within(featureFlow).getByText("人工确认")).toBeVisible();
+    expect(within(featureFlow).getByText("人工合并")).toBeVisible();
+
+    const reviewGate = screen.getByTestId("agent-team-playbook-review-gate");
+    expect(within(reviewGate).getByText("评审门禁")).toBeVisible();
+    expect(
+      within(reviewGate).getByText("独立只读评审，随后进入人工合并门禁。"),
+    ).toBeVisible();
+
+    const parallel = screen.getByTestId(
+      "agent-team-playbook-parallel-implement",
+    );
+    expect(within(parallel).getByText("并行实施")).toBeVisible();
+    expect(
+      within(parallel).getByText(
+        "调研、实施并评审单个变更，最后进入人工合并门禁。",
+      ),
+    ).toBeVisible();
+
+    const custom = screen.getByTestId("agent-team-playbook-custom-flow");
+    expect(within(custom).getByText("Custom Flow")).toBeVisible();
+    expect(
+      within(custom).getByText("A custom playbook stays in raw English."),
+    ).toBeVisible();
+    expect(within(custom).getByText("Custom Stage")).toBeVisible();
+  });
+
+  it("translates playbook metadata by id and falls back to raw sources", () => {
+    const custom: AgentTeamPlaybookDefinition = {
+      playbook_id: "custom-flow",
+      display_name: "Custom Flow",
+      description: "Raw custom description.",
+      builtin: false,
+      stages: [],
+    };
+    const zhT = (source: string) => translate("zh", source);
+    expect(translate("zh", "Playbooks")).toBe("协作剧本");
+    expect(translate("zh", "Loading Playbooks…")).toBe("正在加载协作剧本…");
+    expect(translate("zh", "No Playbooks available.")).toBe(
+      "暂无可用协作剧本。",
+    );
+    expect(translate("zh", "Playbook stage: plan_confirm")).toBe("方案确认");
+    expect(
+      playbookLocalizedDisplayName("orchestrator-delivery", null, zhT),
+    ).toBe("全自动交付");
+    expect(
+      playbookLocalizedDescription("orchestrator-delivery", null, zhT),
+    ).toBe(
+      "调研、确认方案、在隔离 worktree 中实施、独立评审并自动返工，然后自动合并与交付。",
+    );
+    expect(playbookLocalizedDisplayName("custom-flow", custom, zhT)).toBe(
+      "Custom Flow",
+    );
+    expect(playbookLocalizedDescription("custom-flow", custom, zhT)).toBe(
+      "Raw custom description.",
+    );
+    expect(
+      playbookStageDisplayTitle(
+        "custom-stage",
+        {
+          ...custom,
+          stages: [
+            {
+              stage_id: "custom-stage",
+              title: "Custom Stage",
+              gate: "automatic",
+              agent_id: null,
+              expected_verdict: null,
+            },
+          ],
+        },
+        zhT,
+      ),
+    ).toBe("Custom Stage");
   });
 });

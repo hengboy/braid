@@ -1,4 +1,8 @@
-import type { Activity } from "@braid/protocol-ts";
+import type {
+  Activity,
+  AgentTeamAgentProfile,
+  AgentTeamPlaybookDefinition,
+} from "@braid/protocol-ts";
 import {
   act,
   fireEvent,
@@ -7,7 +11,7 @@ import {
   within,
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { AnyRecord } from "./support/app-flow-harness";
 import {
   chooseLabelledOption,
@@ -312,6 +316,85 @@ describe("Braid workbench app flow — part 4", () => {
     expect(stored.some((value) => value?.includes("super-secret-token"))).toBe(
       false,
     );
+  });
+
+  it("gates Agent Team queries until web pairing completes and fills the @ menu", async () => {
+    const user = userEvent.setup();
+    const client = createFakeClient();
+    let paired = false;
+    const agent: AgentTeamAgentProfile = {
+      agent_id: "scout",
+      display_name: "Scout",
+      builtin: true,
+      provider: "opencode",
+      model: "deepseek-v4.1-flash",
+      reasoning_effort: "high",
+      permission_policy: "read_only",
+      prefer_heterogeneous: false,
+      system_prompt: "Inspect the codebase.",
+      updated_at: 1,
+      can_delegate: false,
+      max_child_depth: 0,
+    };
+    const playbook: AgentTeamPlaybookDefinition = {
+      playbook_id: "feature-flow",
+      display_name: "Feature Flow",
+      description: "Scout, confirm plan, implement and review.",
+      builtin: true,
+      stages: [],
+    };
+    const listAgentTeamAgents = vi.fn(async () => {
+      if (!paired) {
+        throw new Error("401 Unauthorized");
+      }
+      return [agent];
+    });
+    const listAgentTeamPlaybooks = vi.fn(async () => {
+      if (!paired) {
+        throw new Error("401 Unauthorized");
+      }
+      return [playbook];
+    });
+    Object.assign(client.http, {
+      listAgentTeamAgents,
+      listAgentTeamPlaybooks,
+    });
+    client.http.pair.mockImplementation(async () => {
+      paired = true;
+      return {
+        token: "super-secret-token",
+        token_id: "tok-1",
+        device_name: "browser",
+      };
+    });
+    client.reconnect.mockImplementation(async () => {
+      client.store.setHostDescriptor(client.hostId, hostDescriptor());
+    });
+
+    renderApp(client);
+
+    await screen.findByLabelText("Pairing code");
+    expect(listAgentTeamAgents).not.toHaveBeenCalled();
+    expect(listAgentTeamPlaybooks).not.toHaveBeenCalled();
+
+    await user.type(screen.getByLabelText("Pairing code"), "ABCD-EFGH");
+    await user.click(screen.getByRole("button", { name: "Pair" }));
+    await waitFor(() => expect(client.reconnect).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(listAgentTeamAgents).toHaveBeenCalled());
+    await waitFor(() => expect(listAgentTeamPlaybooks).toHaveBeenCalled());
+
+    const composer = await screen.findByLabelText("Message");
+    await user.click(composer);
+    await user.keyboard("@");
+    const menu = await screen.findByRole("listbox", {
+      name: "Skills and commands",
+    });
+    const teamAgents = await within(menu).findByRole("group", {
+      name: "Team Agents",
+    });
+    expect(
+      within(teamAgents).getByRole("option", { name: /@scout/ }),
+    ).toBeInTheDocument();
   });
 
   it("result DTO methods return bare payloads without a receipt envelope", async () => {

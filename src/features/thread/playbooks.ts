@@ -125,6 +125,24 @@ export function playbookStageTitle(
   return humanizeId(stageId);
 }
 
+/** Canonical English display names of built-in playbooks, keyed by playbook id. */
+export const PLAYBOOK_DISPLAY_NAME_SOURCES: Record<string, string> = {
+  "feature-flow": "Feature Flow",
+  "review-gate": "Review Gate",
+  "parallel-implement": "Parallel Implement",
+  "orchestrator-delivery": "Orchestrator Delivery",
+};
+
+/** Canonical English descriptions of built-in playbooks, keyed by playbook id. */
+export const PLAYBOOK_DESCRIPTION_SOURCES: Record<string, string> = {
+  "feature-flow": "Scout, confirm the plan, implement, review and merge.",
+  "review-gate": "Independent read-only review followed by a human merge gate.",
+  "parallel-implement":
+    "Scout, implement and review one change with a human merge gate.",
+  "orchestrator-delivery":
+    "Research, confirm plan, implement in isolated worktrees, independent review with automatic rework, then automatic merge and delivery.",
+};
+
 /** Canonical stage ids of the built-in end-to-end workflow. */
 export const PLAYBOOK_CANONICAL_STAGE_IDS = [
   "research",
@@ -134,29 +152,39 @@ export const PLAYBOOK_CANONICAL_STAGE_IDS = [
   "deliver",
 ] as const;
 
-/** Translation keys of the canonical stages. */
-const PLAYBOOK_STAGE_TITLE_KEYS: Record<string, string> = {
-  research: "Research",
-  plan_confirm: "Plan",
-  implement: "Implement",
-  review: "Review",
-  deliver: "Deliver",
-};
+type LocalizedStageTitle = { source: string; key: string };
 
 /**
- * Display title of one stage: the built-in semantic stages keep their stable
- * short names, and any other stage falls back to its definition title.
+ * English source title and localization key of every built-in stage, keyed by
+ * stage id. Namespaced keys keep stage copy clear of generic UI terms.
+ */
+export const PLAYBOOK_STAGE_TITLE_SOURCES: Record<string, LocalizedStageTitle> =
+  {
+    scout: { source: "Scout", key: "Playbook stage: scout" },
+    plan: { source: "Confirm Plan", key: "Playbook stage: plan" },
+    plan_confirm: { source: "Plan", key: "Playbook stage: plan_confirm" },
+    research: { source: "Research", key: "Playbook stage: research" },
+    implement: { source: "Implement", key: "Playbook stage: implement" },
+    review: { source: "Review", key: "Playbook stage: review" },
+    merge: { source: "Merge", key: "Playbook stage: merge" },
+    deliver: { source: "Deliver", key: "Playbook stage: deliver" },
+  };
+
+/**
+ * Display title of one stage: built-in stage ids use the localized copy, and
+ * any other stage falls back to its raw definition title.
  */
 export function playbookStageDisplayTitle(
   stageId: string,
   definition: AgentTeamPlaybookDefinition | null | undefined,
   t: (source: string) => string,
 ): string {
-  const key = PLAYBOOK_STAGE_TITLE_KEYS[stageId];
-  if (key) {
-    return t(key);
+  const entry = PLAYBOOK_STAGE_TITLE_SOURCES[stageId];
+  if (entry) {
+    const translated = t(entry.key);
+    return translated === entry.key ? entry.source : translated;
   }
-  return t(playbookStageTitle(stageId, definition));
+  return playbookStageTitle(stageId, definition);
 }
 
 /** Display name of one playbook, falling back to a readable id. */
@@ -166,6 +194,38 @@ export function playbookDisplayName(
 ): string {
   const name = definition?.display_name.trim();
   return name || humanizeId(playbookId);
+}
+
+/**
+ * Localized display name of one playbook by id, falling back to the raw
+ * backend definition for unknown or custom playbooks.
+ */
+export function playbookLocalizedDisplayName(
+  playbookId: string,
+  definition: AgentTeamPlaybookDefinition | null | undefined,
+  t: (source: string) => string,
+): string {
+  const source = PLAYBOOK_DISPLAY_NAME_SOURCES[playbookId];
+  if (source) {
+    return t(source);
+  }
+  return playbookDisplayName(playbookId, definition);
+}
+
+/**
+ * Localized description of one playbook by id, falling back to the raw
+ * backend description for unknown or custom playbooks.
+ */
+export function playbookLocalizedDescription(
+  playbookId: string,
+  definition: AgentTeamPlaybookDefinition | null | undefined,
+  t: (source: string) => string,
+): string {
+  const source = PLAYBOOK_DESCRIPTION_SOURCES[playbookId];
+  if (source) {
+    return t(source);
+  }
+  return definition?.description.trim() ?? "";
 }
 
 /** English display key for a playbook run status. */
