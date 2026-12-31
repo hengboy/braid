@@ -6,7 +6,6 @@
 // control-braid.mjs. Keeping the supervisor alive is what lets separate CLI
 // invocations drive the same page instead of creating a fresh sandbox per step.
 
-import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import {
   appendFileSync,
@@ -93,7 +92,6 @@ let desktopArtifacts = null;
 let sessionInfo = null;
 let video = null;
 let videoPath = null;
-let gifPath = null;
 let reportInfo = null;
 let sandboxCleaned = false;
 let sandboxKept = false;
@@ -571,7 +569,6 @@ async function cleanupAll({ keepEnv = false } = {}) {
   } catch (error) {
     log(`cleanup error: ${error instanceof Error ? error.stack : String(error)}`);
   }
-  await convertVideoToGif();
   await writeSessionReport();
 }
 
@@ -624,47 +621,6 @@ async function finalizeVideo() {
   }
 }
 
-function findFfmpeg() {
-  const candidates = [
-    process.env.FFMPEG_PATH,
-    "ffmpeg",
-    "/opt/homebrew/bin/ffmpeg",
-    "/usr/local/bin/ffmpeg",
-    "/usr/bin/ffmpeg",
-  ].filter(Boolean);
-  for (const candidate of candidates) {
-    const result = spawnSync(candidate, ["-version"], { encoding: "utf8" });
-    if (result.status === 0) return candidate;
-  }
-  return null;
-}
-
-async function convertVideoToGif() {
-  if (!videoPath) return;
-  const input = path.join(evidenceDir, videoPath);
-  if (!existsSync(input)) return;
-  const ffmpeg = findFfmpeg();
-  if (!ffmpeg) {
-    log("ffmpeg not found; leaving video.webm without video.gif");
-    return;
-  }
-  const output = path.join(evidenceDir, "video.gif");
-  const filter =
-    "fps=6,scale=720:-2:flags=lanczos,split[s0][s1];[s0]palettegen=max_colors=96[p];[s1][p]paletteuse=dither=bayer";
-  const result = spawnSync(
-    ffmpeg,
-    ["-y", "-i", input, "-t", "60", "-vf", filter, "-loop", "0", output],
-    { encoding: "utf8", timeout: 180_000 },
-  );
-  if (result.status === 0 && existsSync(output)) {
-    gifPath = "video.gif";
-  } else {
-    log(
-      `GIF conversion failed (exit ${result.status}): ${String(result.stderr ?? result.error ?? "").slice(-600)}`,
-    );
-  }
-}
-
 function describeAction(record) {
   const args = record.args ?? {};
   const detail = [];
@@ -690,25 +646,14 @@ function describeAction(record) {
 }
 
 function renderMediaSection() {
-  if (!videoPath && !gifPath) return "";
-  const blocks = [];
-  if (videoPath) {
-    blocks.push(
-      `<figure style="margin:0"><figcaption style="margin-bottom:8px;font-size:14px;opacity:.85">WebM 录屏</figcaption><video controls autoplay muted loop playsinline preload="metadata" src="${videoPath}" style="width:100%;height:auto;border:1px solid rgba(128,128,128,.4);border-radius:8px;background:#000"></video></figure>`,
-    );
-  }
-  if (gifPath) {
-    blocks.push(
-      `<figure style="margin:0"><figcaption style="margin-bottom:8px;font-size:14px;opacity:.85">GIF 动图</figcaption><img alt="Recorded verification GIF" src="${gifPath}" style="width:100%;height:auto;border:1px solid rgba(128,128,128,.4);border-radius:8px;background:#000" /></figure>`,
-    );
-  }
-  return `      <section class="card" aria-label="验证录屏与动图" style="margin-bottom:16px">
+  if (!videoPath) return "";
+  return `      <section class="card" aria-label="验证录屏" style="margin-bottom:16px">
         <div class="card-head">
-          <h2>验证录屏与动图</h2>
-          <span class="small muted">${videoPath ? videoPath : ""}${videoPath && gifPath ? " · " : ""}${gifPath ? gifPath : ""}</span>
+          <h2>验证录屏</h2>
+          <span class="small muted">${videoPath}</span>
         </div>
-        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:16px;padding:16px">
-${blocks.join("\n")}
+        <div style="padding:16px">
+          <figure style="margin:0"><figcaption style="margin-bottom:8px;font-size:14px;opacity:.85">WebM 录屏</figcaption><video controls autoplay muted loop playsinline preload="metadata" src="${videoPath}" style="width:100%;height:auto;border:1px solid rgba(128,128,128,.4);border-radius:8px;background:#000"></video></figure>
         </div>
       </section>`;
 }
@@ -794,7 +739,6 @@ async function writeSessionReport() {
         }
       }
       if (
-        record.command === "screenshot" &&
         typeof record.screenshot === "string" &&
         record.screenshot.length > 0
       ) {
@@ -925,7 +869,6 @@ async function writeSessionReport() {
         surface,
         evidence: "evidence.jsonl",
         video: videoPath,
-        gif: gifPath,
       },
     };
     const report = assembleReport({
@@ -965,7 +908,6 @@ async function writeSessionReport() {
       html: indexPath,
       json: reportJsonPath,
       video: videoPath ? path.join(evidenceDir, videoPath) : null,
-      gif: gifPath ? path.join(evidenceDir, gifPath) : null,
       status: suite.status,
       actions: records.length,
       screenshots: screenshots.length,
@@ -1027,6 +969,30 @@ async function screenshotPathFor(requestedPath) {
 function relativeToEvidence(file) {
   const relative = path.relative(evidenceDir, file);
   return relative.startsWith("..") ? file : relative;
+}
+
+async function captureAutoScreenshot(label) {
+  if (!page || page.isClosed()) return null;
+  screenshotCounter += 1;
+  const sequence = String(screenshotCounter).padStart(3, "0");
+  const safeLabel = String(label)
+    .replace(/[^a-zA-Z0-9_-]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 32);
+  const file = path.join(
+    evidenceDir,
+    "screenshots",
+    `auto-${sequence}-${safeLabel || "action"}.png`,
+  );
+  ensureDir(path.dirname(file));
+  try {
+    await page.screenshot({ path: file });
+  } catch {
+    return null;
+  }
+  return nonEmptyFile(file)
+    ? `screenshots/${path.basename(file)}`
+    : null;
 }
 
 async function handleCommand(command, args = {}) {
@@ -1228,6 +1194,8 @@ async function dispatch(command, args) {
   const started = Date.now();
   try {
     const result = await handleCommand(command, args);
+    const autoShot =
+      command === "screenshot" ? null : await captureAutoScreenshot(command);
     const record = {
       timestamp: new Date().toISOString(),
       command,
@@ -1235,14 +1203,16 @@ async function dispatch(command, args) {
       ok: true,
       durationMs: Date.now() - started,
       resultSummary: truncate(result, 4_000),
+      screenshot:
+        command === "screenshot"
+          ? (result.evidencePath ?? result.path ?? null)
+          : autoShot,
     };
-    if (command === "screenshot" && (result?.evidencePath || result?.path)) {
-      record.screenshot = result.evidencePath ?? result.path;
-    }
     appendEvidence(record);
     return { ok: true, result, evidence: "evidence.jsonl" };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
+    const autoShot = await captureAutoScreenshot(`FAIL-${command}`);
     appendEvidence({
       timestamp: new Date().toISOString(),
       command,
@@ -1250,6 +1220,7 @@ async function dispatch(command, args) {
       ok: false,
       durationMs: Date.now() - started,
       error: message,
+      screenshot: autoShot,
     });
     return { ok: false, error: message, evidence: "evidence.jsonl" };
   }

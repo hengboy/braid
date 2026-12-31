@@ -36,12 +36,12 @@ node scripts/verify-braid/control-braid.mjs assert "document.body.innerText.incl
 node scripts/verify-braid/control-braid.mjs wait-settle
 node scripts/verify-braid/control-braid.mjs screenshot
 
-# 4. always clean up; evidence, video/GIF and the HTML report stay under
+# 4. always clean up; evidence, video and the HTML report stay under
 #    target/verify-braid/<run-id>/
 node scripts/verify-braid/control-braid.mjs cleanup
 ```
 
-The session pointer is `target/verify-braid/session.json` (permissions `0600`, ignored by Git). Every command appends to `<evidence-dir>/evidence.jsonl`; screenshots always go under `<evidence-dir>/screenshots/`; host logs go under `<evidence-dir>/logs/`. Cleanup records the page as `video.webm`, converts it to `video.gif` when `ffmpeg` is on PATH, and embeds the WebM/GIF direct in the original Braid E2E HTML report at `index.html` (with `report.json` beside it). There is no separate video HTML page. Pass `--no-video` to `start` when recording is not wanted; `video.webm` still exists if GIF conversion is unavailable.
+The session pointer is `target/verify-braid/session.json` (permissions `0600`, ignored by Git). Every command appends to `<evidence-dir>/evidence.jsonl`; each action automatically captures a page screenshot under `<evidence-dir>/screenshots/` (`auto-NNN-<command>.png`, and `auto-NNN-FAIL-<command>.png` on failure), and an explicit `screenshot [name]` adds a named capture under the same directory. Host logs go under `<evidence-dir>/logs/`. Cleanup records the page as `video.webm` and embeds the video direct in the original Braid E2E HTML report at `index.html` (with `report.json` beside it). There is no separate video HTML page and no GIF output. Pass `--no-video` to `start` when recording is not wanted.
 
 ## Command surface
 
@@ -77,7 +77,7 @@ Do not submit "look, it opens" captures. A proof must exercise the production us
 - Read the relevant file under [`references/features/`](references/features/README.md). Exercise every reachable entry point, mode, enabled gated variant, and the success / cancel / error / empty / persistence paths the change can affect.
 - For broad regression sweeps, walk `references/features/README.md` top to bottom, then `multi-surface-journeys.md`.
 - Show the trigger and the stable end state in the same run. Verify side effects, not just pixels: DOM/ARIA attributes, clipboard, network/RPC log, file contents, SQLite rows, or a reload / restart round trip.
-- The run directory contains the original `braid-e2e-report.v1` HTML report (`index.html`), `report.json`, screenshots, `video.webm` and optional `video.gif`; the report embeds the video/GIF in its overview. Link `index.html` in the final report.
+- The run directory contains the original `braid-e2e-report.v1` HTML report (`index.html`), `report.json`, screenshots and `video.webm`; the report embeds the video in its overview. Link `index.html` in the final report.
 - A session report passes only when it records at least one user-path interaction, at least one screenshot under `screenshots/`, and no failed action or assertion. `cleanup` exits non-zero and prints `Verification: FAILED` otherwise. Never claim "验证通过" without a fresh `index.html` report whose status is `passed` and at least one screenshot; if the driver was not run or no screenshot exists, the only valid conclusion is 未验证/失败 with the reason.
 - Use `assert` (or `wait-text`) for the expected end state. `eval` alone is an observation, not a pass/fail assertion.
 - Deterministic fake provider shims can prove UI and host state flow, but not real provider integration. Use `--live` or the live acceptance runners when provider behavior is under test; if that is unavailable, report it as unverified.

@@ -111,9 +111,9 @@ Interact:
 
 Every interactive command appends a record to <evidence-dir>/evidence.jsonl and
 returns its output as human text or JSON (--json). Cleanup finalizes video.webm
-when a recording engine is available, converts video.gif when ffmpeg is on PATH,
-and writes the original Braid E2E HTML report at <evidence-dir>/index.html
-(embedding video.webm/video.gif in the report) alongside report.json. A session
+when a recording engine is available and writes the original Braid E2E HTML
+report at <evidence-dir>/index.html (embedding video.webm in the report)
+alongside report.json. A session
 passes only when it records at least one user-path interaction, at least one
 screenshot under screenshots/, and no failed action/assertion; cleanup exits
 non-zero otherwise. Pass --no-video to skip recording. The --help flag on the
@@ -599,7 +599,6 @@ async function runCleanup(argv) {
     process.stdout.write(`Evidence preserved at ${session.evidenceDir}\n`);
     if (report?.html) process.stdout.write(`HTML report: ${report.html}\n`);
     if (report?.video) process.stdout.write(`Video: ${report.video}\n`);
-    if (report?.gif) process.stdout.write(`GIF: ${report.gif}\n`);
     if (report) {
       process.stdout.write(
         `Verification: ${reportFailed ? "FAILED" : "PASSED"} (${report.actions} actions, ${report.screenshots} screenshots)\n`,
