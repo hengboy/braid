@@ -31,6 +31,8 @@ node scripts/verify-braid/control-braid.mjs start --project e2e-repo
 node scripts/verify-braid/control-braid.mjs snapshot
 node scripts/verify-braid/control-braid.mjs click --role button --name "New Thread"
 node scripts/verify-braid/control-braid.mjs send "hello"
+node scripts/verify-braid/control-braid.mjs wait-text "hello from fake"
+node scripts/verify-braid/control-braid.mjs assert "document.body.innerText.includes('hello from fake')"
 node scripts/verify-braid/control-braid.mjs wait-settle
 node scripts/verify-braid/control-braid.mjs screenshot
 
@@ -39,7 +41,7 @@ node scripts/verify-braid/control-braid.mjs screenshot
 node scripts/verify-braid/control-braid.mjs cleanup
 ```
 
-The session pointer is `target/verify-braid/session.json` (permissions `0600`, ignored by Git). Every command appends to `<evidence-dir>/evidence.jsonl`; screenshots go under `<evidence-dir>/screenshots/`; host logs go under `<evidence-dir>/logs/`. Cleanup records the page as `video.webm`, converts it to `video.gif` when `ffmpeg` is on PATH, and writes the original Braid E2E HTML viewer at `index.html` alongside `report.json` and `video.html`. Pass `--no-video` to `start` when recording is not wanted; `video.webm` still exists if GIF conversion is unavailable.
+The session pointer is `target/verify-braid/session.json` (permissions `0600`, ignored by Git). Every command appends to `<evidence-dir>/evidence.jsonl`; screenshots always go under `<evidence-dir>/screenshots/`; host logs go under `<evidence-dir>/logs/`. Cleanup records the page as `video.webm`, converts it to `video.gif` when `ffmpeg` is on PATH, and embeds the WebM/GIF direct in the original Braid E2E HTML report at `index.html` (with `report.json` beside it). There is no separate video HTML page. Pass `--no-video` to `start` when recording is not wanted; `video.webm` still exists if GIF conversion is unavailable.
 
 ## Command surface
 
@@ -75,7 +77,9 @@ Do not submit "look, it opens" captures. A proof must exercise the production us
 - Read the relevant file under [`references/features/`](references/features/README.md). Exercise every reachable entry point, mode, enabled gated variant, and the success / cancel / error / empty / persistence paths the change can affect.
 - For broad regression sweeps, walk `references/features/README.md` top to bottom, then `multi-surface-journeys.md`.
 - Show the trigger and the stable end state in the same run. Verify side effects, not just pixels: DOM/ARIA attributes, clipboard, network/RPC log, file contents, SQLite rows, or a reload / restart round trip.
-- The run directory contains the original `braid-e2e-report.v1` HTML report (`index.html`), `report.json`, screenshots, `video.webm`, optional `video.gif` and `video.html`. Link the report and video in the final report; a failed step makes the session report failed.
+- The run directory contains the original `braid-e2e-report.v1` HTML report (`index.html`), `report.json`, screenshots, `video.webm` and optional `video.gif`; the report embeds the video/GIF in its overview. Link `index.html` in the final report.
+- A session report passes only when it records at least one user-path interaction, at least one screenshot under `screenshots/`, and no failed action or assertion. `cleanup` exits non-zero and prints `Verification: FAILED` otherwise. Never claim "验证通过" without a fresh `index.html` report whose status is `passed` and at least one screenshot; if the driver was not run or no screenshot exists, the only valid conclusion is 未验证/失败 with the reason.
+- Use `assert` (or `wait-text`) for the expected end state. `eval` alone is an observation, not a pass/fail assertion.
 - Deterministic fake provider shims can prove UI and host state flow, but not real provider integration. Use `--live` or the live acceptance runners when provider behavior is under test; if that is unavailable, report it as unverified.
 - Mocks count only behind the same production boundary an unavailable external dependency would use. They do not count when they skip the renderer, host RPC, persistence or the tool path under test.
 - When a path is unreachable, name it, say whether account, OS, entitlement, provider or native driver blocks it, and cover the closest real path that remains.

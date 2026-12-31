@@ -27,7 +27,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { chromium } from "playwright-core";
 
 import { createSandbox } from "../e2e/env.js";
-import { writeReport } from "../e2e/html-reporter.js";
+import { renderHtml } from "../e2e/html-reporter.js";
 import { assembleReport, validateReport } from "../e2e/report-schema.js";
 import {
   apiJson,
@@ -102,6 +102,18 @@ const consoleLogs = [];
 const networkLog = [];
 const MAX_DIAGNOSTICS = 600;
 let screenshotCounter = 0;
+const PROOF_INTERACTION_COMMANDS = new Set([
+  "open",
+  "reload",
+  "click",
+  "type",
+  "press",
+  "send",
+  "new-thread",
+  "select-project",
+  "register-project",
+  "open-settings",
+]);
 
 function log(message) {
   process.stderr.write(`[verify-braid ${runId ?? "starting"}] ${message}\n`);
@@ -561,7 +573,6 @@ async function cleanupAll({ keepEnv = false } = {}) {
   }
   await convertVideoToGif();
   await writeSessionReport();
-  writeVideoPage();
 }
 
 function nonEmptyFile(file) {
@@ -678,6 +689,30 @@ function describeAction(record) {
   );
 }
 
+function renderMediaSection() {
+  if (!videoPath && !gifPath) return "";
+  const blocks = [];
+  if (videoPath) {
+    blocks.push(
+      `<figure style="margin:0"><figcaption style="margin-bottom:8px;font-size:14px;opacity:.85">WebM 录屏</figcaption><video controls autoplay muted loop playsinline preload="metadata" src="${videoPath}" style="width:100%;height:auto;border:1px solid rgba(128,128,128,.4);border-radius:8px;background:#000"></video></figure>`,
+    );
+  }
+  if (gifPath) {
+    blocks.push(
+      `<figure style="margin:0"><figcaption style="margin-bottom:8px;font-size:14px;opacity:.85">GIF 动图</figcaption><img alt="Recorded verification GIF" src="${gifPath}" style="width:100%;height:auto;border:1px solid rgba(128,128,128,.4);border-radius:8px;background:#000" /></figure>`,
+    );
+  }
+  return `      <section class="card" aria-label="验证录屏与动图" style="margin-bottom:16px">
+        <div class="card-head">
+          <h2>验证录屏与动图</h2>
+          <span class="small muted">${videoPath ? videoPath : ""}${videoPath && gifPath ? " · " : ""}${gifPath ? gifPath : ""}</span>
+        </div>
+        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:16px;padding:16px">
+${blocks.join("\n")}
+        </div>
+      </section>`;
+}
+
 async function writeSessionReport() {
   try {
     const evidenceFile = path.join(evidenceDir, "evidence.jsonl");
@@ -700,19 +735,6 @@ async function writeSessionReport() {
     let caseIndex = 0;
     let stepIndex = 0;
     let failedMessage = null;
-    if (records.length === 0) {
-      cases.push({
-        id: "S00-C01",
-        title: "Session opened; no commands recorded",
-        tags: ["verify-braid", surface],
-        status: "passed",
-        startedAt: new Date(startedAt).toISOString(),
-        durationMs: 0,
-        steps: [],
-        screenshots: [],
-        error: null,
-      });
-    }
     for (const record of records) {
       if (!currentCase || currentCase.steps.length >= 99) {
         caseIndex += 1;
@@ -774,27 +796,106 @@ async function writeSessionReport() {
       if (
         record.command === "screenshot" &&
         typeof record.screenshot === "string" &&
-        record.screenshot.startsWith("screenshots/") &&
-        existsSync(path.join(evidenceDir, record.screenshot))
+        record.screenshot.length > 0
       ) {
-        step.screenshot = record.screenshot;
-        const shot = {
-          id: stepId,
-          stepId,
-          caseId: currentCase.id,
-          suiteId: "S00",
-          title: step.title,
-          path: record.screenshot,
-          viewport: { width: 1440, height: 900 },
-          takenAt: record.timestamp,
-          status,
-        };
-        screenshots.push(shot);
-        currentCase.screenshots.push(shot);
+        const candidate = path.resolve(evidenceDir, record.screenshot);
+        let reportPath = null;
+        if (nonEmptyFile(candidate)) {
+          const relative = path.relative(evidenceDir, candidate);
+          if (relative.startsWith(`screenshots${path.sep}`)) {
+            reportPath = relative.split(path.sep).join("/");
+          } else {
+            const destination = path.join(
+              evidenceDir,
+              "screenshots",
+              path.basename(candidate),
+            );
+            ensureDir(path.dirname(destination));
+            copyFileSync(candidate, destination);
+            reportPath = `screenshots/${path.basename(candidate)}`;
+          }
+        }
+        if (reportPath) {
+          step.screenshot = reportPath;
+          const shot = {
+            id: stepId,
+            stepId,
+            caseId: currentCase.id,
+            suiteId: "S00",
+            title: step.title,
+            path: reportPath,
+            viewport: { width: 1440, height: 900 },
+            takenAt: record.timestamp,
+            status,
+          };
+          screenshots.push(shot);
+          currentCase.screenshots.push(shot);
+        }
       }
       currentCase.steps.push(step);
       currentCase.durationMs += Number(record.durationMs) || 0;
     }
+    const interactionCount = records.filter(
+      (record) =>
+        record.ok !== false && PROOF_INTERACTION_COMMANDS.has(record.command),
+    ).length;
+    const evidenceProblems = [];
+    if (records.length === 0) {
+      evidenceProblems.push("no verification actions were recorded");
+    }
+    if (interactionCount === 0) {
+      evidenceProblems.push(
+        "no user-path interaction was executed (click/type/press/send/new-thread/reload/open/open-settings)",
+      );
+    }
+    if (screenshots.length === 0) {
+      evidenceProblems.push(
+        "no screenshot was captured under the run screenshots directory",
+      );
+    }
+    function pushEvidenceFailure(message) {
+      if (!currentCase || currentCase.steps.length >= 99) {
+        caseIndex += 1;
+        currentCase = {
+          id: `S00-C${String(caseIndex).padStart(2, "0")}`,
+          title: `Evidence checks (${surface})`,
+          tags: ["verify-braid", surface, "evidence"],
+          status: "failed",
+          startedAt: new Date().toISOString(),
+          durationMs: 0,
+          steps: [],
+          screenshots: [],
+          error: null,
+        };
+        cases.push(currentCase);
+      }
+      const stepId = `${currentCase.id}-S${String(currentCase.steps.length + 1).padStart(2, "0")}`;
+      const step = {
+        id: stepId,
+        title: `Evidence check: ${message}`,
+        status: "failed",
+        startedAt: new Date().toISOString(),
+        durationMs: 0,
+        screenshot: null,
+        viewport: { width: 1440, height: 900 },
+        assertions: [],
+        error: { message, stack: message },
+      };
+      currentCase.steps.push(step);
+      currentCase.status = "failed";
+      failedMessage = failedMessage ?? message;
+      if (!currentCase.error) {
+        currentCase.error = {
+          message,
+          stack: message,
+          pageErrors: [],
+          consoleErrors: [],
+          failedRequests: [],
+          hostLogTail: host?.logTail ? host.logTail(20) : "",
+        };
+      }
+    }
+    for (const problem of evidenceProblems) pushEvidenceFailure(problem);
     const suite = {
       id: "S00",
       title: `Verify Braid · ${surface} ad-hoc session`,
@@ -846,63 +947,35 @@ async function writeSessionReport() {
     if (problems.length > 0) log(`report schema warnings: ${problems.join("; ")}`);
     const reportJsonPath = path.join(evidenceDir, "report.json");
     writeFileSync(reportJsonPath, `${JSON.stringify(report, null, 2)}\n`);
-    const written = await writeReport(report, {
+    let html = renderHtml(report, {
       reportDir: evidenceDir,
       selfContained: false,
       title: "Verify Braid",
     });
+    const media = renderMediaSection();
+    if (media) {
+      const marker = '      <div class="overview-grid">';
+      html = html.includes(marker)
+        ? html.replace(marker, `${media}\n${marker}`)
+        : html.replace("</body>", `${media}\n</body>`);
+    }
+    const indexPath = path.join(evidenceDir, "index.html");
+    writeFileSync(indexPath, html, "utf8");
     reportInfo = {
-      html: written.indexPath,
+      html: indexPath,
       json: reportJsonPath,
       video: videoPath ? path.join(evidenceDir, videoPath) : null,
       gif: gifPath ? path.join(evidenceDir, gifPath) : null,
-      videoPage: null,
       status: suite.status,
       actions: records.length,
       screenshots: screenshots.length,
+      reasons: evidenceProblems,
+      interactionCount,
     };
-    log(`HTML report written: ${written.indexPath}`);
+    log(`HTML report written: ${indexPath}`);
   } catch (error) {
     log(`HTML report failed: ${error instanceof Error ? error.stack : String(error)}`);
   }
-}
-
-function writeVideoPage() {
-  if (!videoPath && !gifPath) return;
-  const videoBlock = videoPath
-    ? `<video controls autoplay muted loop playsinline src="${videoPath}"></video>`
-    : "";
-  const gifBlock = gifPath
-    ? `<h2>GIF</h2><img alt="Recorded verification GIF" src="${gifPath}" />`
-    : "";
-  const html = `<!DOCTYPE html>
-<html lang="zh-CN">
-<head>
-<meta charset="UTF-8" />
-<meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>Verify Braid video · ${runId}</title>
-<style>
-body{margin:0;padding:32px;background:#111;color:#eee;font:16px/1.5 system-ui,sans-serif}
-main{max-width:1100px;margin:0 auto}
-a{color:#7cc4ff}
-video,img{display:block;max-width:100%;height:auto;margin:16px 0;border:1px solid #333;border-radius:8px;background:#000}
-h1{font-size:22px;margin:0 0 8px}
-</style>
-</head>
-<body>
-<main>
-<h1>Verify Braid video · ${runId}</h1>
-<p><a href="index.html">Open the full HTML report</a> · <a href="evidence.jsonl">evidence.jsonl</a></p>
-${videoPath ? "<h2>WebM</h2>" : ""}
-${videoBlock}
-${gifBlock}
-</main>
-</body>
-</html>
-`;
-  const pagePath = path.join(evidenceDir, "video.html");
-  writeFileSync(pagePath, html);
-  if (reportInfo) reportInfo.videoPage = pagePath;
 }
 
 function assertPage() {
@@ -925,16 +998,28 @@ function locatorFor(args) {
   return null;
 }
 
-async function evidencePathFor(requestedPath) {
-  const target = requestedPath
-    ? path.isAbsolute(requestedPath)
-      ? requestedPath
-      : path.resolve(evidenceDir, requestedPath)
-    : path.join(
-        evidenceDir,
-        "screenshots",
-        `${String(++screenshotCounter).padStart(3, "0")}.png`,
-      );
+async function screenshotPathFor(requestedPath) {
+  const screenshotsDir = path.join(evidenceDir, "screenshots");
+  ensureDir(screenshotsDir);
+  let target;
+  if (!requestedPath) {
+    screenshotCounter += 1;
+    target = path.join(
+      screenshotsDir,
+      `${String(screenshotCounter).padStart(3, "0")}.png`,
+    );
+  } else {
+    const raw = String(requestedPath);
+    if (raw.startsWith("screenshots/")) {
+      target = path.resolve(evidenceDir, raw);
+    } else {
+      target = path.join(screenshotsDir, path.basename(raw));
+    }
+    const relative = path.relative(screenshotsDir, target);
+    if (relative.startsWith("..") || path.isAbsolute(relative)) {
+      target = path.join(screenshotsDir, path.basename(raw));
+    }
+  }
   ensureDir(path.dirname(target));
   return target;
 }
@@ -977,7 +1062,7 @@ async function handleCommand(command, args = {}) {
       return { url: activePage.url(), title: await activePage.title(), snapshot };
     }
     case "screenshot": {
-      const file = await evidencePathFor(args.path);
+      const file = await screenshotPathFor(args.path);
       await activePage.screenshot({ path: file, fullPage: Boolean(args.fullPage) });
       return {
         path: file,
@@ -1061,6 +1146,23 @@ async function handleCommand(command, args = {}) {
         args.code,
       );
       return { value };
+    }
+    case "assert": {
+      if (!args.code) throw new Error("assert requires a JavaScript expression");
+      const value = await activePage.evaluate(
+        (source) => {
+          return (0, eval)(source);
+        },
+        args.code,
+      );
+      if (!value) {
+        throw new Error(
+          args.message
+            ? String(args.message)
+            : `assertion failed: ${truncate(String(args.code), 200)}`,
+        );
+      }
+      return { passed: true, value: value === true ? true : value };
     }
     case "api": {
       if (!args.path) throw new Error("api requires an authenticated path");

@@ -63,6 +63,7 @@ const COMMANDS = new Set([
   "wait-settle",
   "wait-thread-idle",
   "wait-text",
+  "assert",
   "eval",
   "api",
   "console",
@@ -89,6 +90,7 @@ Observe:
   reload                      Reload the current page
   snapshot                    Read the page accessibility tree
   screenshot [path] [--full-page]
+  assert <js> [--message <text>]  Require a truthy JS expression
   eval <js>                   Evaluate JS in the page (inspect after a user path)
   api <same-origin path>      Read an authenticated JSON projection
   console [--limit N]
@@ -111,9 +113,12 @@ Every interactive command appends a record to <evidence-dir>/evidence.jsonl and
 returns its output as human text or JSON (--json). Cleanup finalizes video.webm
 when a recording engine is available, converts video.gif when ffmpeg is on PATH,
 and writes the original Braid E2E HTML report at <evidence-dir>/index.html
-alongside report.json and video.html. Pass --no-video to skip recording. The
---help flag on the root command is authoritative; runner options after
-"suite --" go to the existing E2E runner unchanged.
+(embedding video.webm/video.gif in the report) alongside report.json. A session
+passes only when it records at least one user-path interaction, at least one
+screenshot under screenshots/, and no failed action/assertion; cleanup exits
+non-zero otherwise. Pass --no-video to skip recording. The --help flag on the
+root command is authoritative; runner options after "suite --" go to the
+existing E2E runner unchanged.
 `;
 
 function camelCase(key) {
@@ -577,24 +582,32 @@ async function runCleanup(argv) {
   }
   const updated = { ...session, stopped: true, stoppedAt: new Date().toISOString() };
   writeSession(updated);
-  const ok = response?.ok !== false;
+  const report = response?.report ?? null;
+  const reportFailed = report?.status === "failed";
+  const ok = response?.ok !== false && !reportFailed;
   const payload = {
     ok,
     cleaned: true,
     evidenceDir: session.evidenceDir,
     server: response,
   };
-  const report = response?.report ?? null;
   if (flags.json) printJson(payload);
   else {
     process.stdout.write(
-      `Session ${session.runId} cleaned up${ok ? "" : ` (server reported: ${response.error})`}.\n`,
+      `Session ${session.runId} cleaned up${response?.ok === false ? ` (server reported: ${response.error})` : ""}.\n`,
     );
     process.stdout.write(`Evidence preserved at ${session.evidenceDir}\n`);
     if (report?.html) process.stdout.write(`HTML report: ${report.html}\n`);
     if (report?.video) process.stdout.write(`Video: ${report.video}\n`);
     if (report?.gif) process.stdout.write(`GIF: ${report.gif}\n`);
-    if (report?.videoPage) process.stdout.write(`Video page: ${report.videoPage}\n`);
+    if (report) {
+      process.stdout.write(
+        `Verification: ${reportFailed ? "FAILED" : "PASSED"} (${report.actions} actions, ${report.screenshots} screenshots)\n`,
+      );
+      if (reportFailed && Array.isArray(report.reasons)) {
+        for (const reason of report.reasons) process.stdout.write(`  - ${reason}\n`);
+      }
+    }
   }
   return ok ? 0 : 1;
 }
@@ -658,6 +671,10 @@ function commandArgs(command, positional, flags) {
       break;
     case "wait-text":
       args.text = positional.join(" ");
+      break;
+    case "assert":
+      args.code = positional.join(" ");
+      args.message = flags.message;
       break;
     case "eval":
       args.code = positional.join(" ");
