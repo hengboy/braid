@@ -2262,6 +2262,9 @@ function AppContent({
         EMPTY_BACKGROUND_TASKS)
       : EMPTY_BACKGROUND_TASKS,
   );
+  // Web browsers must pair before any authenticated host query; desktop and
+  // already-paired sessions keep querying immediately.
+  const pairingPending = platformMode === "web" && !descriptor && !paired;
   const agentTeamAgentsQuery = useQuery<AgentTeamAgentProfile[]>({
     queryKey: agentTeamKeys.agents(client.hostId).queryKey,
     queryFn: async () => {
@@ -2271,7 +2274,7 @@ function AppContent({
       }
       return await listAgents();
     },
-    enabled: Boolean(client.http.listAgentTeamAgents),
+    enabled: Boolean(client.http.listAgentTeamAgents) && !pairingPending,
   });
   const agentTeamAgents = agentTeamAgentsQuery.data ?? EMPTY_AGENT_TEAM_AGENTS;
   const agentTeamPlaybooksQuery = useQuery<AgentTeamPlaybookDefinition[]>({
@@ -2283,7 +2286,7 @@ function AppContent({
       }
       return await listPlaybooks();
     },
-    enabled: Boolean(client.http.listAgentTeamPlaybooks),
+    enabled: Boolean(client.http.listAgentTeamPlaybooks) && !pairingPending,
   });
   const agentTeamPlaybooks = agentTeamPlaybooksQuery.data ?? [];
   const activeTurn =
@@ -4788,9 +4791,14 @@ function AppContent({
     } catch {
       // The RPC client keeps retrying on its own; pairing already succeeded.
     }
-    await queryClient.invalidateQueries({
-      queryKey: projectKeys.all(client.hostId),
-    });
+    await Promise.all([
+      queryClient.invalidateQueries({
+        queryKey: projectKeys.all(client.hostId),
+      }),
+      queryClient.invalidateQueries({
+        queryKey: agentTeamKeys.all(client.hostId),
+      }),
+    ]);
   };
 
   const openSettingsCategory = useCallback(
@@ -6806,10 +6814,7 @@ function AppContent({
           openNewProject();
         }}
       />
-      <PairDialog
-        open={platformMode === "web" && !descriptor && !paired}
-        onPair={pair}
-      />
+      <PairDialog open={pairingPending} onPair={pair} />
       {showAgentSetup ? (
         <AgentSetupPage
           key={client.hostId}

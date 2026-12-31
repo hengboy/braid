@@ -1132,10 +1132,21 @@ export function ThreadWorkspace({
     return cached.length > 0 ? [...approvals, ...cached] : approvals;
   }, [approvals, resolvedApprovals]);
 
-  // A child-run approval belongs to its run's pane and the global inbox, never
-  // to the parent thread's inline path or sticky question panel.
+  // A child-run or Agent Worker approval belongs to its run's pane, worker
+  // card/panel and the global inbox, never to the parent thread's inline turn
+  // path or sticky question panel.
   const parentApprovals = useMemo(
-    () => timelineApprovals.filter((approval) => !approval.subagent_id),
+    () =>
+      timelineApprovals.filter(
+        (approval) => !approval.subagent_id && !approval.agent_team_worker_id,
+      ),
+    [timelineApprovals],
+  );
+  const workerApprovals = useMemo(
+    () =>
+      timelineApprovals.filter(
+        (approval) => !approval.subagent_id && approval.agent_team_worker_id,
+      ),
     [timelineApprovals],
   );
 
@@ -2043,6 +2054,7 @@ export function ThreadWorkspace({
     hasOlderTurns,
     onLoadOlderTurns,
     approvals: parentApprovals,
+    workerApprovals,
     liveWorkFoldExpanded: liveWorkFoldExpanded[thread.thread_id],
     onLiveWorkFoldExpandedChange: (expanded) =>
       setLiveWorkFoldExpanded((current) => ({

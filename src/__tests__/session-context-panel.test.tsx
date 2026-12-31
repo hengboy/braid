@@ -2786,4 +2786,39 @@ describe("U7 Agent Workers split with preserved context usage", () => {
     );
     expect(screen.getByTestId("session-context-context")).toBeVisible();
   });
+
+  it("exposes the @ handle and localized status of a completed worker row", () => {
+    const completed: AgentTeamWorkerSummary = {
+      ...workerFixtures[0],
+      worker_id: "worker-done",
+      short_id: "impl-3",
+      direction: "ui-panel",
+      status: "completed",
+      finished_at: 5,
+    };
+    renderDirect({
+      agentTeamWorkers: [completed],
+      agentTeamPolicy: teamPolicy,
+      onOpenAgentTeamWorker: vi.fn(),
+    });
+    const row = document.querySelector(
+      '[data-session-context-agent-worker="worker-done"]',
+    ) as HTMLElement | null;
+    expect(row).not.toBeNull();
+    expect(row).toHaveAttribute(
+      "data-session-context-agent-worker-status",
+      "completed",
+    );
+    expect(row).toHaveTextContent("implementer/ui-panel");
+    expect(row).toHaveTextContent("✓");
+    expect(row).toHaveAttribute(
+      "aria-label",
+      "@implementer/ui-panel · Completed",
+    );
+    expect(
+      screen.getByRole("button", {
+        name: /@implementer\/ui-panel.*Completed/,
+      }),
+    ).toBe(row);
+  });
 });

@@ -221,12 +221,12 @@ role/run 线协议与数据库命名以及旧的 role 提及语法全部移除�
 `0042_agent_team_v5.sql` 重命名 profile/worker 表，并新增 `proj_agent_team_worker_turns`、
 `proj_agent_team_playbook_runs` 以及通用宿主的 `proj_thread_artifacts` 表。
 
-- **撰写器提及与快速派发。** `@` 菜单列出 Team Agents、Playbooks、Agent Workers、
-  Artifacts & Files 与 Plugin Mentions；技能与命令改由 `/` 斜杠菜单以裸 `/name` 令牌调用（命令仅
+- **撰写器提及与快速派发。** `@` 菜单列出 Team Agents、Agent Workers、Artifacts & Files 与
+  Plugin Mentions，不再提供 Playbooks 分组（Playbook 已移至 Settings → Automatic Workflow）；技能与命令改由 `/` 斜杠菜单以裸 `/name` 令牌调用（命令仅
   在行首、技能可行内调用、路径样斜杠文本不触发，按所选类型执行且手动输入 `/name` 默认技能，发送
   时展开为各 provider 原生调用，并包含动态 ACP 协议命令）。行首 `@<agent>` 携带编辑后的 Task Packet
   （上下文复选、引擎覆盖、隔离模式、读写范围、验证命令）快速派发 Agent Worker，保留草稿附件并在
-  Main Session 记录轻量委派轮次；行首 `@<playbook>` 启动 playbook；行首 `@worker:<short_id>` 对
+  Main Session 记录轻量委派轮次；手动输入的行首 `@<playbook>` 仍可启动 playbook，但菜单不再展示；行首 `@worker:<short_id>` 对
   运行中 Worker steer 或对终态 Worker 发送 follow-up；行内提及仍作为普通 Main Session 消息处理，
   行内 worker 引用并入 `upstream_worker_ids`。Task Packet 抽屉默认折叠在撰写器上方，按需展开并通过
   共享 Escape 层关闭。
@@ -250,12 +250,14 @@ role/run 线协议与数据库命名以及旧的 role 提及语法全部移除�
   一条去重的宿主定向唤醒轮次，其 `wake_source` 区分 `agent_team_feedback` 与后台任务唤醒，并与
   `agent_team_wait` 消费去重，时间线渲染来源专属提示条。
 - **Artifacts、用量与核心 Agent Team 设置。** 线程 Artifacts（`proj_thread_artifacts`）属于通用宿主：
-  自动推导的与持久化的 Spec/Plan/Report/Doc 条目在唯一 Artifacts 区块合并，可固定为默认交接上下文。
+  只有主会话的正式 Markdown 文档卡片会自动保存为 `card_document` 并进入唯一的 Artifacts 区块（历史
+  `workspace`/`main_session` 与 `agent_worker` 行仍在接口中但不会进入该面板），固定后的行成为默认交接上下文。
   Worker 成本跨 follow-up 累计并合入 `GET /api/usage` 的 `sources` 与 `by_agent`（UsagePanel 在数据
   带有 Agent Team Worker 记录时显示来源筛选与 BY AGENT 卡片）。Team Agents、Agent Workers、Playbooks、
   Task Packet 抽屉、一键接力、异构路由与所有 `agent_team_*` RPC/HTTP/MCP 表面都是 Braid 核心能力，
-  始终可用，不再依赖插件。Settings → Agent Team（位于核心 System 分组）直接提供原生 Team Agents、
-  Collaboration policy 与 Playbooks 三个标签页。
+  始终可用，不再依赖插件。Settings → Agent Team（位于核心 System 分组）直接提供原生 `内置角色`、
+  `协作策略` 与 `全自动工作流` 三个标签页，内置 playbook 与 `orchestrator-delivery` 工作流位于
+  Automatic Workflow 中。
 
 ## 通信架构设计
 
@@ -595,8 +597,8 @@ pnpm --dir desktop pack:win   # Windows x64 NSIS
   Settings 各有无障碍名称与匹配的 title，Updates 的无障碍名称为 `Updates` 并带有动态状态 title；
   审批入口保留在撰写器的主机切换器与命令面板中。Settings 是两栏对话框，System 分组按顺序列出 Appearance、Composer、Agent Team、Shortcuts、
   Notifications、Network、Projects、Providers、Hosts、CLI & Skills、Devices 与 About & Diagnostics，
-  并在 Plugins 分组下挂载已启用插件的设置页；Agent Team 是核心 System 设置分类，内含 Team Agents、
-  Collaboration policy 与 Playbooks 标签页；右栏按需呈现：主题与 Seasonal Effects 开关、新草稿的
+  并在 Plugins 分组下挂载已启用插件的设置页；Agent Team 是核心 System 设置分类，内含内置角色、
+  协作策略与全自动工作流标签页；右栏按需呈现：主题与 Seasonal Effects 开关、新草稿的
   撰写器默认值与收藏模型、键盘快捷键、桌面通知偏好、按项目的 Auto worktree、provider 更新、远程宿主
   管理、带行内撤销确认的已配对设备，以及宿主身份、桌面更新与诊断；Notifications 与 Hosts 分组在
   浏览器构建中显示桌面端专属提示。

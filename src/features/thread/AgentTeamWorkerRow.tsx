@@ -31,6 +31,7 @@ import {
 } from "./agent-team-runs";
 import type { SessionArtifact } from "./session-artifacts";
 import { useApprovalResponder } from "./use-approval-responder";
+import { WorkerVerificationGate } from "./WorkerVerificationGate";
 
 /** Display and status presentation for one Agent Worker. */
 export type AgentTeamWorkerStatusMeta = {
@@ -720,16 +721,6 @@ function changedFileTotals(files: readonly ToolFileChange[]): {
   return { additions, deletions };
 }
 
-function verificationDuration(ms: number): string {
-  if (!Number.isFinite(ms) || ms <= 0) {
-    return "0ms";
-  }
-  if (ms < 1000) {
-    return `${Math.round(ms)}ms`;
-  }
-  return `${(ms / 1000).toFixed(1)}s`;
-}
-
 export type AgentTeamWorkerRowProps = {
   worker: AgentTeamWorkerSummary;
   /** Approvals attached to this thread; the card filters by worker id. */
@@ -799,8 +790,6 @@ export function AgentTeamWorkerRow({
   const files = worker.changed_files ?? [];
   const totals = changedFileTotals(files);
   const verifications = worker.verification_results ?? [];
-  const verificationPassed =
-    verifications.length > 0 && verifications.every((result) => result.passed);
   const routingNote = worker.routing_note?.trim() ?? "";
   const resultSummary = worker.result_summary?.trim() ?? "";
   const executable = agentWorkerTerminal(worker);
@@ -1069,45 +1058,7 @@ export function AgentTeamWorkerRow({
               ))}
             </div>
           ) : null}
-          {verifications.length > 0 ? (
-            <div
-              data-testid="agent-worker-verification"
-              data-verification-passed={verificationPassed ? "true" : "false"}
-              className={cn(
-                "flex flex-wrap items-center gap-2 rounded-md border px-2.5 py-1.5 text-[11px]",
-                verificationPassed
-                  ? "border-success/35 bg-success-surface text-success"
-                  : "border-danger/35 bg-danger-surface text-danger",
-              )}
-            >
-              <strong className="shrink-0">
-                {verificationPassed
-                  ? t("Verification Gate passed")
-                  : t("Verification Gate failed")}
-              </strong>
-              {verifications.map((result, index) => (
-                <span
-                  key={`${result.command}:${index}`}
-                  data-agent-worker-verification-command={result.command}
-                  title={result.output_preview || undefined}
-                  className="min-w-0 font-mono break-all"
-                >
-                  {result.command} {result.passed ? "✓" : "✗"}
-                  {` (${verificationDuration(result.duration_ms)}${
-                    result.passed
-                      ? ""
-                      : `, ${
-                          result.timed_out
-                            ? t("Timed out")
-                            : t("exit {code}", {
-                                code: result.exit_code ?? "?",
-                              })
-                        }`
-                  })`}
-                </span>
-              ))}
-            </div>
-          ) : null}
+          <WorkerVerificationGate results={verifications} />
           <AgentTeamApprovalBars
             approvals={workerApprovals}
             onCommand={onCommand ?? (() => undefined)}

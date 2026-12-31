@@ -58,6 +58,7 @@ import {
 } from "./AgentTeamWorkerRow";
 import { TimelineScrollButtons } from "./TimelineScrollButtons";
 import { useApprovalResponder } from "./use-approval-responder";
+import { WorkerVerificationGate } from "./WorkerVerificationGate";
 
 export type AgentTeamWorkerPanelProps = {
   threadId: string;
@@ -1292,6 +1293,11 @@ export function AgentTeamWorkerPanel({
                   onOpenFile={onOpenFile}
                   onOpenDiff={onOpenDiff}
                   defaultExpanded={false}
+                />
+              ) : null}
+              {worker ? (
+                <WorkerVerificationGate
+                  results={worker.verification_results ?? []}
                 />
               ) : null}
               {actionError ? (

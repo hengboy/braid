@@ -110,6 +110,8 @@ export type VirtualTimelineProps = {
   /** Bumped on each accepted send so the timeline reveals the newest row. */
   scrollToBottomRequest?: number;
   approvals?: Approval[];
+  /** Agent Worker approvals rendered by the inline worker cards, not turns. */
+  workerApprovals?: Approval[];
   hot?: TurnHotSnapshot | null;
   /**
    * Reader's disclosure choice for this conversation's live `Working for`
@@ -1293,6 +1295,7 @@ export function VirtualTimeline({
   threadId,
   scrollToBottomRequest = 0,
   approvals = EMPTY_APPROVALS,
+  workerApprovals = EMPTY_APPROVALS,
   hot,
   liveWorkFoldExpanded,
   onLiveWorkFoldExpandedChange,
@@ -2295,7 +2298,7 @@ export function VirtualTimeline({
           <AgentTeamBatchCard
             batch={row.batch}
             reviewRoundsLimit={reviewRoundsLimit}
-            approvals={approvals}
+            approvals={workerApprovals}
             relatedWorkers={agentTeamWorkers}
             workerArtifacts={workerArtifacts}
             onOpenWorker={onOpenAgentTeamWorker}

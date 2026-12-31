@@ -261,16 +261,17 @@ compatibility shim; migration `0042_agent_team_v5.sql` renames the profile/worke
 `proj_agent_team_worker_turns`, `proj_agent_team_playbook_runs` and the generic host
 `proj_thread_artifacts` table.
 
-- **Composer mentions and quick dispatch.** The `@` menu groups Team Agents, Playbooks, Agent
-  Workers, Artifacts & Files and Plugin Mentions, while skills and commands are invoked as bare
-  `/name` tokens from a `/` slash menu (line-start commands, inline skills, path-like slash text
-  excluded, the chosen kind executes and a manually typed `/name` defaults to the skill, each
-  entry expanded to its provider-native invocation on send, dynamic ACP protocol commands
-  included). A line-start
+- **Composer mentions and quick dispatch.** The `@` menu groups Team Agents, Agent Workers,
+  Artifacts & Files and Plugin Mentions — there is no Playbooks group because Playbooks live in
+  Settings → Automatic Workflow — while skills and commands are invoked as bare `/name` tokens
+  from a `/` slash menu (line-start commands, inline skills, path-like slash text excluded, the
+  chosen kind executes and a manually typed `/name` defaults to the skill, each entry expanded to
+  its provider-native invocation on send, dynamic ACP protocol commands included). A line-start
   `@<agent>` quick-dispatches an Agent Worker with the edited Task Packet (context checkboxes,
   engine override, isolation mode, read/write scope, verify commands), keeps draft attachments and
-  records a lightweight Main Session delegation turn; a line-start `@<playbook>` starts a playbook;
-  a line-start `@worker:<short_id>` steers or follows up a worker; inline mentions stay ordinary
+  records a lightweight Main Session delegation turn; a manually typed line-start
+  `@<playbook>` still starts a playbook without menu discoverability; a line-start
+  `@worker:<short_id>` steers or follows up a worker; inline mentions stay ordinary
   Main Session messages with worker references folded into `upstream_worker_ids`. The Task Packet
   drawer sits collapsed above the composer, expands on demand and dismisses through the shared
   Escape layer.
@@ -299,14 +300,18 @@ compatibility shim; migration `0042_agent_team_v5.sql` renames the profile/worke
   `agent_team_feedback` from background-task wakes and deduplicates against `agent_team_wait`
   consumption, and the timeline renders a source-specific banner.
 - **Artifacts, usage and core Agent Team settings.** Thread Artifacts (`proj_thread_artifacts`) belong to the
-  generic host: auto-derived and persisted Spec/Plan/Report/Doc entries merge in one Artifacts
-  section and pin as default handoff context. Worker cost accumulates across follow-ups and is
+  generic host: only formal Markdown document cards from Main Session turns auto-save as
+  `card_document` rows and enter the one Artifacts section (legacy `workspace`/`main_session` and
+  `agent_worker` rows stay in the API but out of the panel), and pinned rows become the default
+  handoff context. Worker cost accumulates across follow-ups and is
   merged into `GET /api/usage` as `sources` and `by_agent` (with UsagePanel source filtering and
   BY AGENT cards shown when the payload carries Agent Team worker data). Team Agents, Agent Workers,
   Playbooks, the Task Packet drawer, relay actions, heterogeneous routing and every `agent_team_*`
   RPC/HTTP/MCP surface are core Braid features, always available without a plugin dependency.
-  Settings → Agent Team (under the core System group) hosts the native Team Agents, Collaboration
-  policy and Playbooks tabs directly.
+  Settings → Agent Team (under the core System group) hosts the native `Built-in Roles`,
+  `Collaboration Policy` and `Automatic Workflow` tabs directly (zh `内置角色` / `协作策略` /
+  `全自动工作流`), with the built-in playbooks and the `orchestrator-delivery` workflow under
+  Automatic Workflow.
 
 ## Communication architecture design
 
@@ -711,7 +716,7 @@ Archived section above the footer.
   title; approvals stay reachable from the composer host switcher and the command palette. Settings is a two-pane dialog whose System section lists Appearance, Composer, Agent Team, Shortcuts,
   Notifications, Network, Projects, Providers, Hosts, CLI & Skills, Devices and About & Diagnostics,
   plus a Plugins group for active plugin settings sections; Agent Team is a core System settings
-  category with Team Agents, Collaboration policy and Playbooks tabs. It holds the theme and Seasonal Effects
+  category with Built-in Roles, Collaboration Policy and Automatic Workflow tabs. It holds the theme and Seasonal Effects
   switches, new-draft composer defaults and favorite models, keyboard chords, desktop notification
   preferences, per-project Auto worktree, provider updates, remote-host management, paired devices
   with inline revoke confirmation, and host identity, desktop updates and diagnostics; the

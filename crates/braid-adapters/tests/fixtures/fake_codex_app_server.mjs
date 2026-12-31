@@ -65,8 +65,43 @@ const MARKDOWN_SHOWCASE = [
   "```",
 ].join("\n");
 
-// The agent message body for the current turn: the deterministic Markdown
-// showcase when the prompt asks for it, otherwise the plain greeting.
+// A formal Markdown document card reply: the first heading names a formal
+// document (`方案`) without an exclusion keyword and the body carries well over
+// the 400 non-whitespace characters `parseMarkdownDocument` requires.
+const DOCUMENT_CARD = [
+  "# 实施方案",
+  "",
+  "本方案用于验证工作台在真实宿主环境下的文档卡片自动保存与产物交接链路，覆盖主会话回复渲染、会话上下文产物列表、Pin 状态持久化以及任务包交接上下文预选四个环节。",
+  "",
+  "## 一、背景与目标",
+  "",
+  "在长对话中，模型输出的正式文档需要被自动识别为可交接的产物，而不是淹没在普通消息气泡里。本方案要求文档卡片在回复完成时立即出现，并且不需要任何手动保存动作。",
+  "",
+  "目标包括：第一，正式文档在时间线上以卡片形式展示，包含标题、字符数、行数以及预览与原文切换；第二，主会话的文档卡片自动保存为线程产物，来源标记为卡片文档；第三，产物列表只展示卡片文档，历史工作区记录与工作器变更记录不得混入；第四，固定状态可以通过界面切换并持久化到宿主数据库。",
+  "",
+  "## 二、实现要点",
+  "",
+  "1. 解析规则：首个标题必须包含文档类关键词且不包含排除类关键词，正文非空白字符不少于四百个。",
+  "2. 自动保存：工作区在检测到文档卡片后调用宿主命令保存文档，并将来源写为卡片文档。",
+  "3. 列表过滤：会话上下文面板只读取来源为卡片文档的持久化记录，其他来源一律排除。",
+  "4. 交接预选：任务包抽屉默认勾选所有已固定的产物，取消固定后不再出现该产物并显示暂无固定产物的提示。",
+  "",
+  "## 三、验证步骤",
+  "",
+  "首先在主会话中输入触发文档卡片的提示词，等待回合结束；随后轮询产物接口，确认卡片文档已经持久化且标题与类型正确；接着在界面上展开产物区域，确认行内容、类型徽章与路径正确；然后点击固定按钮并读取接口确认固定状态已保存；最后输入智能体提及并展开任务包抽屉，确认固定产物默认勾选，取消固定后确认复选框消失并显示空状态提示。",
+  "",
+  "## 四、风险与应对",
+  "",
+  "如果保存命令失败，界面不会伪造乐观行，下一次内容变化时会重新发送；如果卡片内容没有变化，则不会重复保存。对于自定义或未知的文档标题，类型归类回退为普通文档。",
+  "",
+  "## 五、验收标准",
+  "",
+  "文档卡片无需刷新即可出现在时间线与产物列表中；固定与取消固定都通过宿主接口持久化；任务包抽屉的预选行为与固定状态保持一致；整个流程在确定性假提供方下可以重复执行并通过。",
+].join("\n");
+
+// The agent message body for the current turn: the deterministic document card
+// when the prompt asks for it, the deterministic Markdown showcase when the
+// prompt asks for that, otherwise the plain greeting.
 let turnText = "hello from fake";
 
 function completeTurn() {
@@ -87,9 +122,12 @@ let pendingPermissions = false;
 let pendingElicitation = false;
 
 function handleTurnStart(id, params) {
-  turnText = steerText(params).toLowerCase().includes("markdown showcase")
-    ? MARKDOWN_SHOWCASE
-    : "hello from fake";
+  const prompt = steerText(params).toLowerCase();
+  turnText = prompt.includes("document card")
+    ? DOCUMENT_CARD
+    : prompt.includes("markdown showcase")
+      ? MARKDOWN_SHOWCASE
+      : "hello from fake";
   notify("turn/started", { threadId: THREAD_ID });
   notify("item/started", { item: { id: ITEM_ID, type: "agentMessage" } });
   if (env.FAKE_CODEX_LONG === "1") {
